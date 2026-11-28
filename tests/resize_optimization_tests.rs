@@ -531,3 +531,82 @@ fn test_horizontal_narrowing_grid_integrity() {
         .collect();
     assert_eq!(restored_row.trim_end(), original_text);
 }
+
+#[test]
+fn test_frame_duration_and_full_redraw_fill_consistency() {
+    let _lock = TEST_MUTEX.lock().unwrap();
+    let (pty, _w) = create_test_pipe();
+    let mut ws = WindowState::create_test_window_state(pty, 80, 24);
+
+    ws.fps_limit = Some(60);
+    assert_eq!(
+        ws.frame_duration(),
+        std::time::Duration::from_secs_f64(1.0 / 60.0)
+    );
+    ws.fps_limit = Some(144);
+    assert_eq!(
+        ws.frame_duration(),
+        std::time::Duration::from_secs_f64(1.0 / 144.0)
+    );
+    ws.fps_limit = None;
+    assert_eq!(ws.frame_duration(), std::time::Duration::from_millis(8));
+
+    // Verify draw() after resize clears the entire framebuffer cleanly (including padding)
+    // without requiring a redundant second per-pane fill_span.
+    ws.resize_renderer(823, 617);
+    ws.draw();
+    let expected_bg = ws.renderer.palette.default_bg;
+    let fb = ws.renderer.framebuffer.as_slice();
+    assert_eq!(fb.len(), 823 * 617);
+    // Bottom-right corner pixel in padding must match palette default_bg
+    assert_eq!(fb[fb.len() - 1], expected_bg);
+}
+
+#[test]
+fn test_draw_clears_pending_resize_state_and_height_only_resize_preserves_anchors() {
+    let _lock = TEST_MUTEX.lock().unwrap();
+    let (pty, _w) = create_test_pipe();
+    let mut ws = WindowState::create_test_window_state(pty, 80, 24);
+
+    ws.request_resize(920, 680);
+    assert!(ws.resize_state.is_pending);
+    ws.window.resize_dummy(920, 680);
+    ws.draw();
+    assert!(
+        !ws.resize_state.is_pending,
+        "draw() applying a pending viewport resize must clear resize_state.is_pending"
+    );
+
+    // Height-only resize fast path preserves scrollback, cursor, and prompt/resize anchors
+    let mut config = velox::config::defaults::default_config();
+    config.window.infinite_scrollback = Some(false);
+    config.window.scrollback_limit = Some(4);
+    let mut term = Terminal::with_config(40, 10, &config);
+    for i in 0..8 {
+        term.feed(format!("hist-{}\r\n", i).as_bytes());
+    }
+    term.feed(b"\x1b]133;A\x07prompt> cmd");
+    let initial_anchor = term.grid.active_prompt_start_abs_row;
+    assert_eq!(initial_anchor, Some(8));
+    term.grid.resize_anchor_abs_row = initial_anchor;
+
+    // Shrink height from 10 -> 4 (same width 40): pushes 5 rows to scrollback, evicts 1 from 4-line cap
+    term.resize(40, 4);
+    assert_eq!(term.grid.width, 40);
+    assert_eq!(term.grid.height, 4);
+    assert_eq!(term.grid.scrollback.len(), 4);
+    assert_eq!(term.grid.active_prompt_start_abs_row, Some(7));
+    assert_eq!(term.grid.resize_anchor_abs_row, Some(7));
+    assert_eq!(term.grid.cursor.y, 3);
+
+    // Grow height from 4 -> 12 (same width 40): preserves prompt and scrollback
+    term.resize(40, 12);
+    assert_eq!(term.grid.width, 40);
+    assert_eq!(term.grid.height, 12);
+    let row_offset = term.grid.cursor.y * 40;
+    let prompt_row_text: String = term.grid.cells[row_offset..row_offset + 40]
+        .iter()
+        .map(|c| c.character)
+        .collect();
+    assert_eq!(prompt_row_text.trim_end(), "prompt> cmd");
+}

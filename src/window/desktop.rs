@@ -2,6 +2,176 @@ use crate::window::csd::CsdButtonLayout;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
+
+pub const DESKTOP_CACHE_VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct CachedDesktopSettings {
+    pub cache_version: u32,
+    pub desktop_env: String,
+    pub dconf_mtime_secs: u64,
+    pub dconf_mtime_nanos: u32,
+    pub button_layout: Option<String>,
+    pub is_dark: Option<bool>,
+    pub gtk_theme_name: Option<String>,
+    pub cursor_theme: Option<String>,
+    pub cursor_size: Option<u32>,
+}
+
+static IN_MEMORY_DESKTOP_CACHE: Mutex<Option<CachedDesktopSettings>> = Mutex::new(None);
+
+fn current_desktop_env() -> String {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .or_else(|_| std::env::var("DESKTOP_SESSION"))
+        .unwrap_or_default()
+}
+
+fn current_dconf_mtime() -> (u64, u32) {
+    let dconf_path = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+        .map(|base| base.join("dconf/user"));
+
+    if let Some(path) = dconf_path
+        && let Ok(meta) = fs::metadata(path)
+        && let Ok(mod_time) = meta.modified()
+        && let Ok(dur) = mod_time.duration_since(UNIX_EPOCH)
+    {
+        return (dur.as_secs(), dur.subsec_nanos());
+    }
+    (0, 0)
+}
+
+pub struct DesktopCache;
+
+impl DesktopCache {
+    pub fn cache_path() -> PathBuf {
+        let base = std::env::var("XDG_CACHE_HOME")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        base.join("velox/desktop_cache.bin")
+    }
+
+    pub fn load_valid_from_path(
+        path: &Path,
+        desktop_env: &str,
+        dconf_mtime: (u64, u32),
+    ) -> Option<CachedDesktopSettings> {
+        let bytes = fs::read(path).ok()?;
+        let cached: CachedDesktopSettings = bincode::deserialize(&bytes).ok()?;
+        if cached.cache_version != DESKTOP_CACHE_VERSION {
+            return None;
+        }
+        if cached.desktop_env != desktop_env
+            || cached.dconf_mtime_secs != dconf_mtime.0
+            || cached.dconf_mtime_nanos != dconf_mtime.1
+        {
+            return None;
+        }
+        Some(cached)
+    }
+
+    pub fn store_to_path(path: &Path, settings: &CachedDesktopSettings) {
+        if let Ok(encoded) = bincode::serialize(settings) {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+            if fs::write(&tmp_path, encoded).is_ok() {
+                let _ = fs::rename(&tmp_path, path);
+            }
+        }
+    }
+
+    fn get_or_load() -> CachedDesktopSettings {
+        let desktop_env = current_desktop_env();
+        let dconf_mtime = current_dconf_mtime();
+
+        if let Ok(mut guard) = IN_MEMORY_DESKTOP_CACHE.lock() {
+            if let Some(ref c) = *guard
+                && c.desktop_env == desktop_env
+                && c.dconf_mtime_secs == dconf_mtime.0
+                && c.dconf_mtime_nanos == dconf_mtime.1
+            {
+                return c.clone();
+            }
+            if let Some(loaded) =
+                Self::load_valid_from_path(&Self::cache_path(), &desktop_env, dconf_mtime)
+            {
+                *guard = Some(loaded.clone());
+                return loaded;
+            }
+            let fresh = CachedDesktopSettings {
+                cache_version: DESKTOP_CACHE_VERSION,
+                desktop_env,
+                dconf_mtime_secs: dconf_mtime.0,
+                dconf_mtime_nanos: dconf_mtime.1,
+                ..Default::default()
+            };
+            *guard = Some(fresh.clone());
+            return fresh;
+        }
+
+        CachedDesktopSettings {
+            cache_version: DESKTOP_CACHE_VERSION,
+            desktop_env,
+            dconf_mtime_secs: dconf_mtime.0,
+            dconf_mtime_nanos: dconf_mtime.1,
+            ..Default::default()
+        }
+    }
+
+    fn update<F: FnOnce(&mut CachedDesktopSettings)>(f: F) {
+        let desktop_env = current_desktop_env();
+        let dconf_mtime = current_dconf_mtime();
+        if let Ok(mut guard) = IN_MEMORY_DESKTOP_CACHE.lock() {
+            let entry = guard.get_or_insert_with(|| {
+                Self::load_valid_from_path(&Self::cache_path(), &desktop_env, dconf_mtime)
+                    .unwrap_or_else(|| CachedDesktopSettings {
+                        cache_version: DESKTOP_CACHE_VERSION,
+                        desktop_env: desktop_env.clone(),
+                        dconf_mtime_secs: dconf_mtime.0,
+                        dconf_mtime_nanos: dconf_mtime.1,
+                        ..Default::default()
+                    })
+            });
+            if entry.desktop_env != desktop_env
+                || entry.dconf_mtime_secs != dconf_mtime.0
+                || entry.dconf_mtime_nanos != dconf_mtime.1
+            {
+                *entry = CachedDesktopSettings {
+                    cache_version: DESKTOP_CACHE_VERSION,
+                    desktop_env,
+                    dconf_mtime_secs: dconf_mtime.0,
+                    dconf_mtime_nanos: dconf_mtime.1,
+                    ..Default::default()
+                };
+            }
+            f(entry);
+            Self::store_to_path(&Self::cache_path(), entry);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn reset_memory_cache() {
+        if let Ok(mut guard) = IN_MEMORY_DESKTOP_CACHE.lock() {
+            *guard = None;
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct GtkSettings {
@@ -189,6 +359,11 @@ pub fn detect_button_layout() -> CsdButtonLayout {
     }
 
     // 4. Slow fallback to gsettings only if no flat files provided a layout
+    let cached = DesktopCache::get_or_load();
+    if let Some(ref layout_str) = cached.button_layout {
+        return CsdButtonLayout::parse(layout_str);
+    }
+
     let is_cinnamon = std::env::var("XDG_CURRENT_DESKTOP")
         .map(|d| d.to_lowercase().contains("cinnamon"))
         .unwrap_or(false);
@@ -207,12 +382,19 @@ pub fn detect_button_layout() -> CsdButtonLayout {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout);
                 if s.contains(':') {
-                    return CsdButtonLayout::parse(&s);
+                    let s_owned = s.trim().to_string();
+                    DesktopCache::update(|entry| {
+                        entry.button_layout = Some(s_owned.clone());
+                    });
+                    return CsdButtonLayout::parse(&s_owned);
                 }
             }
         }
     }
 
+    DesktopCache::update(|entry| {
+        entry.button_layout = Some(":minimize,maximize,close".to_string());
+    });
     CsdButtonLayout::default()
 }
 
@@ -261,7 +443,12 @@ pub fn detect_is_dark() -> bool {
         }
     }
 
-    // 5. Fallback to gsettings color-scheme query
+    // 5. Fallback to gsettings color-scheme query (cached via DesktopCache)
+    let cached = DesktopCache::get_or_load();
+    if let Some(is_dark) = cached.is_dark {
+        return is_dark;
+    }
+
     if let Ok(out) = Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "color-scheme"])
         .output()
@@ -269,14 +456,17 @@ pub fn detect_is_dark() -> bool {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
             if s.contains("prefer-dark") {
+                DesktopCache::update(|entry| entry.is_dark = Some(true));
                 return true;
             } else if s.contains("prefer-light") {
+                DesktopCache::update(|entry| entry.is_dark = Some(false));
                 return false;
             }
         }
     }
 
     // Default to dark mode (standard for developer terminals)
+    DesktopCache::update(|entry| entry.is_dark = Some(true));
     true
 }
 
@@ -295,6 +485,15 @@ pub fn detect_gtk_theme_name() -> Option<String> {
     let gtk = read_gtk_settings();
     if let Some(theme) = gtk.theme_name {
         return Some(theme);
+    }
+
+    let cached = DesktopCache::get_or_load();
+    if let Some(ref theme_name) = cached.gtk_theme_name {
+        return if theme_name.is_empty() {
+            None
+        } else {
+            Some(theme_name.clone())
+        };
     }
 
     let is_cinnamon = std::env::var("XDG_CURRENT_DESKTOP")
@@ -316,12 +515,15 @@ pub fn detect_gtk_theme_name() -> Option<String> {
                 let s = String::from_utf8_lossy(&out.stdout);
                 let trimmed = s.trim().trim_matches('\'').trim_matches('"');
                 if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
+                    let owned = trimmed.to_string();
+                    DesktopCache::update(|entry| entry.gtk_theme_name = Some(owned.clone()));
+                    return Some(owned);
                 }
             }
         }
     }
 
+    DesktopCache::update(|entry| entry.gtk_theme_name = Some(String::new()));
     None
 }
 
@@ -485,60 +687,95 @@ pub fn detect_cursor_theme_and_size() -> (String, u32) {
         }
     }
 
-    // 5. Desktop environment gsettings (Cinnamon, GNOME, MATE, etc.)
+    // 5. Desktop environment gsettings (Cinnamon, GNOME, MATE, etc.) via DesktopCache
     if theme.is_none() || size.is_none() {
-        let schemas = if desktop.contains("cinnamon") {
-            vec![
-                "org.cinnamon.desktop.interface",
-                "org.gnome.desktop.interface",
-            ]
-        } else if desktop.contains("mate") {
-            vec![
-                "org.mate.peripherals-mouse",
-                "org.gnome.desktop.interface",
-                "org.cinnamon.desktop.interface",
-            ]
-        } else {
-            vec![
-                "org.gnome.desktop.interface",
-                "org.cinnamon.desktop.interface",
-            ]
-        };
-
-        for schema in schemas {
-            if theme.is_none() {
-                if let Ok(out) = Command::new("gsettings")
-                    .args(["get", schema, "cursor-theme"])
-                    .output()
-                {
-                    if out.status.success() {
-                        let s = String::from_utf8_lossy(&out.stdout);
-                        let cleaned = s.trim().trim_matches('\'').trim_matches('"').trim();
-                        if !cleaned.is_empty() {
-                            theme = Some(cleaned.to_string());
-                        }
-                    }
-                }
+        let cached = DesktopCache::get_or_load();
+        if theme.is_none() {
+            if let Some(ref ct) = cached.cursor_theme
+                && !ct.is_empty()
+            {
+                theme = Some(ct.clone());
             }
+        }
+        if size.is_none() {
+            if let Some(cs) = cached.cursor_size
+                && cs > 0
+            {
+                size = Some(cs);
+            }
+        }
 
-            if size.is_none() {
-                if let Ok(out) = Command::new("gsettings")
-                    .args(["get", schema, "cursor-size"])
-                    .output()
-                {
-                    if out.status.success() {
-                        let s = String::from_utf8_lossy(&out.stdout);
-                        if let Ok(sz) = s.trim().parse::<u32>() {
-                            if sz > 0 {
-                                size = Some(sz);
+        if theme.is_none() || size.is_none() {
+            let schemas = if desktop.contains("cinnamon") {
+                vec![
+                    "org.cinnamon.desktop.interface",
+                    "org.gnome.desktop.interface",
+                ]
+            } else if desktop.contains("mate") {
+                vec![
+                    "org.mate.peripherals-mouse",
+                    "org.gnome.desktop.interface",
+                    "org.cinnamon.desktop.interface",
+                ]
+            } else {
+                vec![
+                    "org.gnome.desktop.interface",
+                    "org.cinnamon.desktop.interface",
+                ]
+            };
+
+            let mut queried_theme: Option<String> = None;
+            let mut queried_size: Option<u32> = None;
+
+            for schema in schemas {
+                if theme.is_none() {
+                    if let Ok(out) = Command::new("gsettings")
+                        .args(["get", schema, "cursor-theme"])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let s = String::from_utf8_lossy(&out.stdout);
+                            let cleaned = s.trim().trim_matches('\'').trim_matches('"').trim();
+                            if !cleaned.is_empty() {
+                                let owned = cleaned.to_string();
+                                theme = Some(owned.clone());
+                                queried_theme = Some(owned);
                             }
                         }
                     }
                 }
+
+                if size.is_none() {
+                    if let Ok(out) = Command::new("gsettings")
+                        .args(["get", schema, "cursor-size"])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let s = String::from_utf8_lossy(&out.stdout);
+                            if let Ok(sz) = s.trim().parse::<u32>() {
+                                if sz > 0 {
+                                    size = Some(sz);
+                                    queried_size = Some(sz);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if theme.is_some() && size.is_some() {
+                    break;
+                }
             }
 
-            if theme.is_some() && size.is_some() {
-                break;
+            if queried_theme.is_some() || queried_size.is_some() {
+                DesktopCache::update(|entry| {
+                    if let Some(t) = queried_theme {
+                        entry.cursor_theme = Some(t);
+                    }
+                    if let Some(s) = queried_size {
+                        entry.cursor_size = Some(s);
+                    }
+                });
             }
         }
     }

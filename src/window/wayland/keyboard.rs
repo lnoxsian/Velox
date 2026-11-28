@@ -21,8 +21,8 @@ pub struct ActiveKeyRepeat {
 
 /// State machine wrapping pure-Rust `kbvm` with an evdev fallback.
 pub struct XkbHandler {
-    context: kbvm::xkb::Context,
     lookup_table: Option<kbvm::lookup::LookupTable>,
+    pending_compile: Option<std::thread::JoinHandle<Option<kbvm::lookup::LookupTable>>>,
     components: kbvm::Components,
 }
 
@@ -35,13 +35,14 @@ impl Default for XkbHandler {
 impl XkbHandler {
     pub fn new() -> Self {
         Self {
-            context: kbvm::xkb::Context::default(),
             lookup_table: None,
+            pending_compile: None,
             components: kbvm::Components::default(),
         }
     }
 
     /// Compile a new keymap from the compositor's shared memory fd using pure-Rust `kbvm`.
+    /// Runs compilation on a background thread so Wayland startup does not block on XKB parsing.
     pub fn update_keymap(&mut self, fd: &std::os::fd::OwnedFd, size: u32) {
         if size == 0 {
             return;
@@ -66,18 +67,29 @@ impl XkbHandler {
             size as usize
         };
 
-        match self.context.keymap_from_bytes(
-            kbvm::xkb::diagnostic::WriteToLog,
-            None,
-            &mmap[..len],
-        ) {
-            Ok(keymap) => {
-                let table = keymap.to_builder().build_lookup_table();
-                self.lookup_table = Some(table);
-            }
-            Err(e) => {
-                log::error!("kbvm failed to compile Wayland keymap: {}", e);
-            }
+        let bytes = mmap[..len].to_vec();
+        self.lookup_table = None;
+        self.pending_compile = std::thread::Builder::new()
+            .name("velox-xkb".into())
+            .spawn(move || {
+                let ctx = kbvm::xkb::Context::default();
+                match ctx.keymap_from_bytes(kbvm::xkb::diagnostic::WriteToLog, None, &bytes) {
+                    Ok(keymap) => Some(keymap.to_builder().build_lookup_table()),
+                    Err(e) => {
+                        log::error!("kbvm failed to compile Wayland keymap: {}", e);
+                        None
+                    }
+                }
+            })
+            .ok();
+    }
+
+    #[inline]
+    fn ensure_lookup_table(&mut self) {
+        if let Some(handle) = self.pending_compile.take()
+            && let Ok(Some(table)) = handle.join()
+        {
+            self.lookup_table = Some(table);
         }
     }
 
@@ -114,10 +126,11 @@ impl XkbHandler {
 
     /// Translate a Linux evdev scancode into a `(Key, Option<String>, repeats, ModifiersState)` tuple.
     pub fn translate_key(
-        &self,
+        &mut self,
         scancode: u32,
         mut modifiers: ModifiersState,
     ) -> (Option<Key>, Option<String>, bool, ModifiersState) {
+        self.ensure_lookup_table();
         if let Some(table) = &self.lookup_table {
             let keycode = kbvm::Keycode::from_evdev(scancode);
             let lookup = table.lookup(self.components.group, self.components.mods, keycode);
@@ -596,7 +609,7 @@ mod tests {
 
     #[test]
     fn test_xkb_handler_initialization() {
-        let handler = XkbHandler::new();
+        let mut handler = XkbHandler::new();
         let (key, text, repeats, _) = handler.translate_key(30, ModifiersState::empty());
         assert!(key.is_some());
         assert_eq!(text, Some("a".to_string()));
@@ -665,7 +678,8 @@ xkb_keymap {
     };
 };
 "#;
-        let res = handler.context.keymap_from_bytes(
+        let ctx = kbvm::xkb::Context::default();
+        let res = ctx.keymap_from_bytes(
             kbvm::xkb::diagnostic::WriteToLog,
             None,
             TEST_KEYMAP.as_bytes(),

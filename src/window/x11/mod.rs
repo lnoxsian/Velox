@@ -12,9 +12,10 @@ use std::collections::VecDeque;
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 use x11rb::connection::Connection;
+use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ColormapAlloc, ConnectionExt as _, CreateWindowAux,
-    EventMask, VisualClass, WindowClass,
+    EventMask, Gravity, VisualClass, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -30,8 +31,15 @@ pub struct X11Window {
     pub depth: u8,
     pub colormap: Option<xproto::Colormap>,
     pub wm_delete_window: xproto::Atom,
+    pub net_wm_sync_request: xproto::Atom,
+    pub sync_counter: Option<sync::Counter>,
+    pub pending_sync_value: Cell<Option<sync::Int64>>,
+    pub has_presented_frame: bool,
+    expose_y_range: Option<(u32, u32)>,
     pub net_wm_name: xproto::Atom,
     pub net_wm_icon_name: xproto::Atom,
+    pub net_wm_icon: xproto::Atom,
+    pub icon_applied: bool,
     pub utf8_string: xproto::Atom,
     pub clipboard_atom: xproto::Atom,
     pub primary_atom: xproto::Atom,
@@ -42,12 +50,13 @@ pub struct X11Window {
     pub modifiers: ModifiersState,
     pub is_visible: bool,
     pub root: xproto::Window,
+    cursor_handle: Option<x11rb::cursor::Handle>,
     cursor_default: Option<xproto::Cursor>,
-    cursor_text: Option<xproto::Cursor>,
-    cursor_pointer: Option<xproto::Cursor>,
-    cursor_col_resize: Option<xproto::Cursor>,
-    cursor_row_resize: Option<xproto::Cursor>,
-    cursor_blank: Option<xproto::Cursor>,
+    cursor_text: Cell<Option<xproto::Cursor>>,
+    cursor_pointer: Cell<Option<xproto::Cursor>>,
+    cursor_col_resize: Cell<Option<xproto::Cursor>>,
+    cursor_row_resize: Cell<Option<xproto::Cursor>>,
+    cursor_blank: Cell<Option<xproto::Cursor>>,
     current_cursor: Cell<CursorIcon>,
     pub cursor_visible: Cell<bool>,
     events: VecDeque<PlatformEvent>,
@@ -55,6 +64,7 @@ pub struct X11Window {
     keysyms_per_keycode: usize,
     min_keycode: u8,
     max_keycode: u8,
+    cached_refresh_rate: Option<u32>,
 }
 
 /// Find a 32-bit TrueColor visual supporting ARGB compositing with per-pixel alpha.
@@ -224,55 +234,58 @@ impl X11Window {
         }
 
         let db = x11rb::resource_manager::new_from_default(&conn).unwrap_or_default();
-        let cursor_handle = x11rb::cursor::Handle::new(&conn, screen_num, &db)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok());
 
+        // Pipeline all initial X11 roundtrip cookies together before awaiting replies.
+        let cursor_handle_cookie = x11rb::cursor::Handle::new(&conn, screen_num, &db).ok();
+        let net_wm_name_cookie = conn.intern_atom(false, b"_NET_WM_NAME")?;
+        let net_wm_icon_name_cookie = conn.intern_atom(false, b"_NET_WM_ICON_NAME")?;
+        let net_wm_icon_cookie = conn.intern_atom(false, b"_NET_WM_ICON")?;
+        let net_wm_pid_cookie = conn.intern_atom(false, b"_NET_WM_PID")?;
+        let utf8_string_cookie = conn.intern_atom(false, b"UTF8_STRING")?;
+        let clipboard_atom_cookie = conn.intern_atom(false, b"CLIPBOARD")?;
+        let targets_atom_cookie = conn.intern_atom(false, b"TARGETS")?;
+        let velox_selection_cookie = conn.intern_atom(false, b"_VELOX_SELECTION")?;
+        let wm_protocols_cookie = conn.intern_atom(false, b"WM_PROTOCOLS")?;
+        let wm_delete_window_cookie = conn.intern_atom(false, b"WM_DELETE_WINDOW")?;
+        let net_wm_sync_request_cookie = conn.intern_atom(false, b"_NET_WM_SYNC_REQUEST")?;
+        let net_wm_sync_request_counter_cookie =
+            conn.intern_atom(false, b"_NET_WM_SYNC_REQUEST_COUNTER")?;
+        let startup_id_opt = std::env::var("DESKTOP_STARTUP_ID").ok();
+        let net_startup_id_cookie = if startup_id_opt.is_some() {
+            conn.intern_atom(false, b"_NET_STARTUP_ID").ok()
+        } else {
+            None
+        };
+        let sync_init_cookie = conn.sync_initialize(3, 1).ok();
+        let shm_query_cookie = {
+            use x11rb::protocol::shm::ConnectionExt as _;
+            conn.shm_query_version().ok()
+        };
+        let min_keycode = conn.setup().min_keycode;
+        let max_keycode = conn.setup().max_keycode;
+        let keycode_count = max_keycode.saturating_sub(min_keycode) + 1;
+        let keymap_cookie = conn.get_keyboard_mapping(min_keycode, keycode_count).ok();
+        let xkb_ext_cookie = {
+            use x11rb::protocol::xkb::ConnectionExt as _;
+            conn.xkb_use_extension(1, 0).ok()
+        };
+        let randr_cookie = {
+            use x11rb::protocol::randr::ConnectionExt as _;
+            conn.randr_get_screen_resources_current(root).ok()
+        };
+
+        let cursor_handle = cursor_handle_cookie.and_then(|cookie| cookie.reply().ok());
+        // Load only the default cursor at startup; secondary cursors lazy-load on first use.
         let cursor_default = load_xcursor_or_fallback(
             &conn,
             cursor_handle.as_ref(),
             &["left_ptr", "default", "arrow", "top_left_arrow"],
             68, // XC_left_ptr
         );
-        let cursor_text = load_xcursor_or_fallback(
-            &conn,
-            cursor_handle.as_ref(),
-            &["xterm", "text", "ibeam"],
-            152, // XC_xterm
-        );
-        let cursor_pointer = load_xcursor_or_fallback(
-            &conn,
-            cursor_handle.as_ref(),
-            &["pointer", "pointing_hand", "hand2", "hand1"],
-            58, // XC_hand2
-        );
-        let cursor_col_resize = load_xcursor_or_fallback(
-            &conn,
-            cursor_handle.as_ref(),
-            &[
-                "col-resize",
-                "sb_h_double_arrow",
-                "ew-resize",
-                "h_double_arrow",
-                "split_h",
-            ],
-            108, // XC_sb_h_double_arrow
-        );
-        let cursor_row_resize = load_xcursor_or_fallback(
-            &conn,
-            cursor_handle.as_ref(),
-            &[
-                "row-resize",
-                "sb_v_double_arrow",
-                "ns-resize",
-                "v_double_arrow",
-                "split_v",
-            ],
-            116, // XC_sb_v_double_arrow
-        );
-        let cursor_blank = create_blank_cursor(&conn, root);
 
-        let mut win_aux = CreateWindowAux::new().event_mask(event_mask);
+        let mut win_aux = CreateWindowAux::new()
+            .event_mask(event_mask)
+            .bit_gravity(Gravity::NORTH_WEST);
         if let Some(c) = cursor_default {
             win_aux = win_aux.cursor(c);
         }
@@ -305,16 +318,16 @@ impl X11Window {
 
         conn.create_gc(gc, window_id, &xproto::CreateGCAux::new())?;
 
-        // Intern atoms for window properties
-        let net_wm_name = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
-        let net_wm_icon_name = conn.intern_atom(false, b"_NET_WM_ICON_NAME")?.reply()?.atom;
-        let net_wm_icon = conn.intern_atom(false, b"_NET_WM_ICON")?.reply()?.atom;
-        let net_wm_pid = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
-        let utf8_string = conn.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
-        let clipboard_atom = conn.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
-        let targets_atom = conn.intern_atom(false, b"TARGETS")?.reply()?.atom;
+        // Collect all pipelined intern_atom replies
+        let net_wm_name = net_wm_name_cookie.reply()?.atom;
+        let net_wm_icon_name = net_wm_icon_name_cookie.reply()?.atom;
+        let net_wm_icon = net_wm_icon_cookie.reply()?.atom;
+        let net_wm_pid = net_wm_pid_cookie.reply()?.atom;
+        let utf8_string = utf8_string_cookie.reply()?.atom;
+        let clipboard_atom = clipboard_atom_cookie.reply()?.atom;
+        let targets_atom = targets_atom_cookie.reply()?.atom;
         let primary_atom = AtomEnum::PRIMARY.into();
-        let velox_selection_atom = conn.intern_atom(false, b"_VELOX_SELECTION")?.reply()?.atom;
+        let velox_selection_atom = velox_selection_cookie.reply()?.atom;
 
         // Set EWMH & ICCCM Title
         conn.change_property8(
@@ -372,18 +385,6 @@ impl X11Window {
             &[pid],
         )?;
 
-        // Set _NET_WM_ICON (embedded multi-resolution ARGB icons)
-        let icon_data = get_net_wm_icon_data();
-        if !icon_data.is_empty() {
-            conn.change_property32(
-                xproto::PropMode::REPLACE,
-                window_id,
-                net_wm_icon,
-                AtomEnum::CARDINAL,
-                icon_data,
-            )?;
-        }
-
         // Set WM_HINTS (input = true, normal state)
         conn.change_property32(
             xproto::PropMode::REPLACE,
@@ -393,45 +394,85 @@ impl X11Window {
             &[3, 1, 1, 0, 0, 0, 0, 0, window_id],
         )?;
 
-        // Handle WM_DELETE_WINDOW
-        let wm_protocols = conn.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
-        let wm_delete_window = conn.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom;
-        conn.change_property32(
-            xproto::PropMode::REPLACE,
-            window_id,
-            wm_protocols,
-            AtomEnum::ATOM,
-            &[wm_delete_window],
-        )?;
+        // Handle WM_DELETE_WINDOW and _NET_WM_SYNC_REQUEST
+        let wm_protocols = wm_protocols_cookie.reply()?.atom;
+        let wm_delete_window = wm_delete_window_cookie.reply()?.atom;
+        let net_wm_sync_request_atom = net_wm_sync_request_cookie.reply()?.atom;
+        let net_wm_sync_request_counter_atom = net_wm_sync_request_counter_cookie.reply()?.atom;
 
-        // Inform window manager of startup notification sequence if launched from desktop launcher
-        if let Ok(startup_id) = std::env::var("DESKTOP_STARTUP_ID") {
-            if let Ok(cookie) = conn.intern_atom(false, b"_NET_STARTUP_ID") {
-                if let Ok(reply) = cookie.reply() {
-                    let _ = conn.change_property8(
-                        xproto::PropMode::REPLACE,
-                        window_id,
-                        reply.atom,
-                        utf8_string,
-                        startup_id.as_bytes(),
-                    );
-                }
-            }
+        let mut sync_counter: Option<sync::Counter> = None;
+        let mut net_wm_sync_request: xproto::Atom = 0;
+
+        let sync_supported = sync_init_cookie
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some();
+        if sync_supported
+            && let Ok(counter) = conn.generate_id()
+            && conn
+                .sync_create_counter(counter, sync::Int64 { hi: 0, lo: 0 })
+                .is_ok()
+        {
+            let _ = conn.change_property32(
+                xproto::PropMode::REPLACE,
+                window_id,
+                net_wm_sync_request_counter_atom,
+                AtomEnum::CARDINAL,
+                &[counter],
+            );
+            sync_counter = Some(counter);
+            net_wm_sync_request = net_wm_sync_request_atom;
         }
 
+        if net_wm_sync_request != 0 {
+            conn.change_property32(
+                xproto::PropMode::REPLACE,
+                window_id,
+                wm_protocols,
+                AtomEnum::ATOM,
+                &[wm_delete_window, net_wm_sync_request],
+            )?;
+        } else {
+            conn.change_property32(
+                xproto::PropMode::REPLACE,
+                window_id,
+                wm_protocols,
+                AtomEnum::ATOM,
+                &[wm_delete_window],
+            )?;
+        }
+
+        // Inform window manager of startup notification sequence if launched from desktop launcher
+        if let Some(reply) = net_startup_id_cookie.and_then(|cookie| cookie.reply().ok())
+            && let Some(startup_id) = startup_id_opt
+        {
+            let _ = conn.change_property8(
+                xproto::PropMode::REPLACE,
+                window_id,
+                reply.atom,
+                utf8_string,
+                startup_id.as_bytes(),
+            );
+        }
+
+        let has_shm = shm_query_cookie
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some();
         // Defer mapping the window until set_visible(true) after initial frame draw
         // to achieve zero-flicker launch without transparent artifacts.
-        let fb = X11Framebuffer::new(&conn, win_width, win_height, depth);
+        let fb = X11Framebuffer::with_shm_support(&conn, win_width, win_height, depth, has_shm);
 
-        let (min_keycode, max_keycode, keysyms_per_keycode, keymap) =
-            Self::load_keyboard_mapping(&conn);
+        let (keysyms_per_keycode, keymap) =
+            if let Some(reply) = keymap_cookie.and_then(|cookie| cookie.reply().ok()) {
+                (reply.keysyms_per_keycode as usize, Some(reply.keysyms))
+            } else {
+                (0, None)
+            };
 
         // Enable XKB detectable auto-repeat so the X server generates clean KeyPress events
         // without synthetic interleaving KeyRelease events during hold-to-repeat.
         {
             use x11rb::protocol::xkb::{self, ConnectionExt as _};
-            if let Ok(reply) = conn.xkb_use_extension(1, 0)
-                && let Ok(reply) = reply.reply()
+            if let Some(reply) = xkb_ext_cookie.and_then(|cookie| cookie.reply().ok())
                 && reply.supported
             {
                 let _ = conn.xkb_per_client_flags(
@@ -444,6 +485,28 @@ impl X11Window {
                 );
             }
         }
+
+        let cached_refresh_rate = randr_cookie
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| {
+                let screen = conn.setup().roots.get(screen_num)?;
+                for mode in &reply.modes {
+                    if mode.width == screen.width_in_pixels
+                        && mode.height == screen.height_in_pixels
+                    {
+                        let htotal = mode.htotal;
+                        let vtotal = mode.vtotal;
+                        if htotal > 0 && vtotal > 0 {
+                            let rate =
+                                (mode.dot_clock as f64) / ((htotal as f64) * (vtotal as f64));
+                            if rate > 30.0 && rate < 1000.0 {
+                                return Some(rate.round() as u32);
+                            }
+                        }
+                    }
+                }
+                None
+            });
 
         let pending_raw_events = Arc::new(Mutex::new(VecDeque::new()));
         let clipboard_provider = Arc::new(clipboard::X11ClipboardProvider::new(
@@ -469,8 +532,15 @@ impl X11Window {
             depth,
             colormap,
             wm_delete_window,
+            net_wm_sync_request,
+            sync_counter,
+            pending_sync_value: Cell::new(None),
+            has_presented_frame: false,
+            expose_y_range: None,
             net_wm_name,
             net_wm_icon_name,
+            net_wm_icon,
+            icon_applied: false,
             utf8_string,
             clipboard_atom,
             primary_atom,
@@ -481,12 +551,13 @@ impl X11Window {
             modifiers: ModifiersState::empty(),
             is_visible: false,
             root,
+            cursor_handle,
             cursor_default,
-            cursor_text,
-            cursor_pointer,
-            cursor_col_resize,
-            cursor_row_resize,
-            cursor_blank,
+            cursor_text: Cell::new(None),
+            cursor_pointer: Cell::new(None),
+            cursor_col_resize: Cell::new(None),
+            cursor_row_resize: Cell::new(None),
+            cursor_blank: Cell::new(None),
             current_cursor: Cell::new(CursorIcon::Default),
             cursor_visible: Cell::new(true),
             events: VecDeque::new(),
@@ -494,6 +565,7 @@ impl X11Window {
             keysyms_per_keycode,
             min_keycode,
             max_keycode,
+            cached_refresh_rate,
         })
     }
 
@@ -567,6 +639,23 @@ impl X11Window {
         let _ = self.conn.flush();
     }
 
+    pub fn finish_deferred_init(&mut self) {
+        if !self.icon_applied {
+            self.icon_applied = true;
+            let icon_data = get_net_wm_icon_data();
+            if !icon_data.is_empty() {
+                let _ = self.conn.change_property32(
+                    xproto::PropMode::REPLACE,
+                    self.window_id,
+                    self.net_wm_icon,
+                    AtomEnum::CARDINAL,
+                    icon_data,
+                );
+                let _ = self.conn.flush();
+            }
+        }
+    }
+
     pub fn set_cursor(&self, icon: CursorIcon) {
         self.current_cursor.set(icon);
         if self.cursor_visible.get() {
@@ -581,22 +670,77 @@ impl X11Window {
         self.cursor_visible.set(visible);
         if visible {
             self.apply_cursor_icon(self.current_cursor.get());
-        } else if let Some(blank) = self.cursor_blank {
-            let aux = ChangeWindowAttributesAux::new().cursor(blank);
-            if let Ok(cookie) = self.conn.change_window_attributes(self.window_id, &aux) {
-                let _ = cookie.check();
+        } else {
+            let blank = self.cursor_blank.get().or_else(|| {
+                let c = create_blank_cursor(&self.conn, self.root);
+                self.cursor_blank.set(c);
+                c
+            });
+            if let Some(blank) = blank {
+                let aux = ChangeWindowAttributesAux::new().cursor(blank);
+                if let Ok(cookie) = self.conn.change_window_attributes(self.window_id, &aux) {
+                    let _ = cookie.check();
+                }
+                let _ = self.conn.flush();
             }
-            let _ = self.conn.flush();
         }
     }
 
     fn apply_cursor_icon(&self, icon: CursorIcon) {
         let cid = match icon {
             CursorIcon::Default => self.cursor_default,
-            CursorIcon::Text => self.cursor_text,
-            CursorIcon::Pointer => self.cursor_pointer,
-            CursorIcon::ColResize => self.cursor_col_resize,
-            CursorIcon::RowResize => self.cursor_row_resize,
+            CursorIcon::Text => self.cursor_text.get().or_else(|| {
+                let c = load_xcursor_or_fallback(
+                    &self.conn,
+                    self.cursor_handle.as_ref(),
+                    &["xterm", "text", "ibeam"],
+                    152,
+                );
+                self.cursor_text.set(c);
+                c
+            }),
+            CursorIcon::Pointer => self.cursor_pointer.get().or_else(|| {
+                let c = load_xcursor_or_fallback(
+                    &self.conn,
+                    self.cursor_handle.as_ref(),
+                    &["pointer", "pointing_hand", "hand2", "hand1"],
+                    58,
+                );
+                self.cursor_pointer.set(c);
+                c
+            }),
+            CursorIcon::ColResize => self.cursor_col_resize.get().or_else(|| {
+                let c = load_xcursor_or_fallback(
+                    &self.conn,
+                    self.cursor_handle.as_ref(),
+                    &[
+                        "col-resize",
+                        "sb_h_double_arrow",
+                        "ew-resize",
+                        "h_double_arrow",
+                        "split_h",
+                    ],
+                    108,
+                );
+                self.cursor_col_resize.set(c);
+                c
+            }),
+            CursorIcon::RowResize => self.cursor_row_resize.get().or_else(|| {
+                let c = load_xcursor_or_fallback(
+                    &self.conn,
+                    self.cursor_handle.as_ref(),
+                    &[
+                        "row-resize",
+                        "sb_v_double_arrow",
+                        "ns-resize",
+                        "v_double_arrow",
+                        "split_v",
+                    ],
+                    116,
+                );
+                self.cursor_row_resize.set(c);
+                c
+            }),
         };
         if let Some(cid) = cid {
             let aux = ChangeWindowAttributesAux::new().cursor(cid);
@@ -629,6 +773,21 @@ impl X11Window {
         }
     }
 
+    /// Acknowledges any pending `_NET_WM_SYNC_REQUEST` counter value to the compositor.
+    #[inline]
+    pub fn ack_pending_sync(&self) {
+        if let (Some(counter), Some(val)) = (self.sync_counter, self.pending_sync_value.take()) {
+            let _ = self.conn.sync_set_counter(counter, val);
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// Frees the inactive SHM back-buffer slot when the window loses focus.
+    pub fn release_memory(&mut self) {
+        self.fb.release_inactive_slot(&self.conn);
+        let _ = self.conn.flush();
+    }
+
     pub fn present_frame(
         &mut self,
         src_pixels: &[u32],
@@ -636,34 +795,54 @@ impl X11Window {
         damage: Option<crate::window::DamageRect>,
     ) {
         let Some(rect) = damage else {
+            self.ack_pending_sync();
             return;
         };
         if rect.width == 0 || rect.height == 0 || self.width == 0 || self.height == 0 {
+            self.ack_pending_sync();
             return;
-        }
-
-        if self.fb.width != self.width || self.fb.height != self.height {
-            if let Err(e) = self.fb.resize(&self.conn, self.width, self.height) {
-                log::warn!("Failed to resize X11 framebuffer: {e}");
-            }
         }
 
         let damaged_y = rect.y.min(self.height);
         let damaged_h = rect.height.min(self.height.saturating_sub(damaged_y));
         if damaged_h == 0 {
+            self.ack_pending_sync();
             return;
         }
 
         let dest_stride = self.width as usize;
-        let dest = self.fb.pixels_mut();
+        let is_full_frame = damaged_y == 0 && damaged_h == self.height;
+        let stride_mismatch = src_stride != dest_stride;
+        let dimension_mismatch = self.fb.width != self.width || self.fb.height != self.height;
 
-        if src_stride == dest_stride {
-            let start_px = (damaged_y as usize) * dest_stride;
-            let num_px = (damaged_h as usize) * dest_stride;
-            let end_px = (start_px + num_px).min(src_pixels.len());
+        // Only double-buffer swap on full-frame / resize / stride-transition presents.
+        // Partial updates (typing, cursor blink) stay on the active slot so only the damaged
+        // rows are copied (KB instead of MB) and the slot remains complete for Expose events.
+        if is_full_frame || stride_mismatch || dimension_mismatch {
+            if let Err(e) = self.fb.prepare_next_slot(&self.conn, self.width, self.height) {
+                log::warn!("Failed to prepare X11 framebuffer slot: {e}");
+            }
+        } else if let Err(e) = self.fb.resize(&self.conn, self.width, self.height) {
+            log::warn!("Failed to ensure X11 framebuffer size: {e}");
+        }
 
-            if start_px < dest.len() && end_px <= dest.len() && end_px <= src_pixels.len() {
-                dest[start_px..end_px].copy_from_slice(&src_pixels[start_px..end_px]);
+        let needs_full_copy =
+            is_full_frame || stride_mismatch || !self.fb.active_slot_has_complete_frame();
+
+        if !stride_mismatch {
+            let dest = self.fb.pixels_mut();
+            if needs_full_copy {
+                let copy_len = dest.len().min(src_pixels.len());
+                dest[..copy_len].copy_from_slice(&src_pixels[..copy_len]);
+                self.fb.set_active_slot_complete_frame(true);
+            } else {
+                let start_px = (damaged_y as usize) * dest_stride;
+                let num_px = (damaged_h as usize) * dest_stride;
+                let end_px = (start_px + num_px).min(src_pixels.len());
+                if start_px < dest.len() && end_px <= dest.len() && end_px <= src_pixels.len() {
+                    dest[start_px..end_px].copy_from_slice(&src_pixels[start_px..end_px]);
+                }
+                self.fb.mark_other_slot_stale();
             }
 
             self.fb.present_damaged(
@@ -678,6 +857,7 @@ impl X11Window {
             // Source stride does not match destination window stride (e.g. during resize transitions).
             // Copy row-by-row with bounds clipping so pixels never shear diagonally!
             let copy_w = src_stride.min(dest_stride);
+            let dest = self.fb.pixels_mut();
             for row in 0..self.height as usize {
                 let src_start = row * src_stride;
                 let dst_start = row * dest_stride;
@@ -686,6 +866,7 @@ impl X11Window {
                         .copy_from_slice(&src_pixels[src_start..src_start + copy_w]);
                 }
             }
+            self.fb.set_active_slot_complete_frame(true);
 
             self.fb.present_damaged(
                 &self.conn,
@@ -697,11 +878,15 @@ impl X11Window {
             );
         }
 
-        let _ = self.conn.flush();
+        self.has_presented_frame = true;
+        self.ack_pending_sync();
     }
 
     #[inline]
     pub fn detect_display_refresh_rate(&self) -> Option<u32> {
+        if let Some(rate) = self.cached_refresh_rate {
+            return Some(rate);
+        }
         use x11rb::protocol::randr::ConnectionExt as _;
         let screen = self.conn.setup().roots.first()?;
         let cookie = self
@@ -786,13 +971,50 @@ impl X11Window {
                 }
             }
             x11rb::protocol::Event::Expose(ev) => {
+                let ey0 = ev.y as u32;
+                let ey1 = ey0.saturating_add(ev.height as u32);
+                self.expose_y_range = Some(match self.expose_y_range {
+                    Some((min_y, max_y)) => (min_y.min(ey0), max_y.max(ey1)),
+                    None => (ey0, ey1),
+                });
                 if ev.count == 0 {
-                    self.events.push_back(PlatformEvent::RedrawRequested);
+                    let (y0, y1) = self.expose_y_range.take().unwrap_or((0, self.height));
+                    let has_pending_resize = self
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, PlatformEvent::Resized { .. }));
+                    if !has_pending_resize {
+                        if self.has_presented_frame
+                            && self.fb.width == self.width
+                            && self.fb.height == self.height
+                            && self.fb.active_slot_has_complete_frame()
+                        {
+                            let h = y1.saturating_sub(y0);
+                            if h > 0 {
+                                self.fb.present_damaged(
+                                    &self.conn,
+                                    self.window_id,
+                                    self.gc,
+                                    self.visual,
+                                    y0,
+                                    h,
+                                );
+                            }
+                        } else {
+                            self.events.push_back(PlatformEvent::RedrawRequested);
+                        }
+                    }
                 }
             }
             x11rb::protocol::Event::ClientMessage(ev) => {
-                if ev.data.as_data32()[0] == self.wm_delete_window {
+                let data32 = ev.data.as_data32();
+                if data32[0] == self.wm_delete_window {
                     self.events.push_back(PlatformEvent::CloseRequested);
+                } else if self.net_wm_sync_request != 0 && data32[0] == self.net_wm_sync_request {
+                    self.pending_sync_value.set(Some(sync::Int64 {
+                        lo: data32[2],
+                        hi: data32[3] as i32,
+                    }));
                 }
             }
             x11rb::protocol::Event::KeyPress(ev) => {
@@ -1142,20 +1364,23 @@ impl Drop for X11Window {
         if let Some(c) = self.cursor_default {
             let _ = self.conn.free_cursor(c);
         }
-        if let Some(c) = self.cursor_text {
+        if let Some(c) = self.cursor_text.get() {
             let _ = self.conn.free_cursor(c);
         }
-        if let Some(c) = self.cursor_pointer {
+        if let Some(c) = self.cursor_pointer.get() {
             let _ = self.conn.free_cursor(c);
         }
-        if let Some(c) = self.cursor_col_resize {
+        if let Some(c) = self.cursor_col_resize.get() {
             let _ = self.conn.free_cursor(c);
         }
-        if let Some(c) = self.cursor_row_resize {
+        if let Some(c) = self.cursor_row_resize.get() {
             let _ = self.conn.free_cursor(c);
         }
-        if let Some(c) = self.cursor_blank {
+        if let Some(c) = self.cursor_blank.get() {
             let _ = self.conn.free_cursor(c);
+        }
+        if let Some(counter) = self.sync_counter.take() {
+            let _ = self.conn.sync_destroy_counter(counter);
         }
         if let Some(cmap) = self.colormap.take() {
             let _ = self.conn.free_colormap(cmap);
@@ -1173,19 +1398,110 @@ mod tests {
     #[test]
     fn test_x11_framebuffer_capacity_retention_across_resizes() {
         if let Ok(mut win) = X11Window::new("Velox SHM Retention Test", 400, 300, None) {
-            let initial_seg = win.fb.shm_seg;
-            let initial_cap = win.fb.shm_capacity_bytes;
+            let initial_seg = win.fb.active_shm_seg();
+            let initial_cap = win.fb.active_shm_capacity_bytes();
             assert!(initial_cap >= 400 * 300 * 4);
 
             // Downward resize should NOT deallocate or re-create SHM segment!
             assert!(win.fb.resize(&win.conn, 350, 250).is_ok());
-            assert_eq!(win.fb.shm_seg, initial_seg);
-            assert_eq!(win.fb.shm_capacity_bytes, initial_cap);
+            assert_eq!(win.fb.active_shm_seg(), initial_seg);
+            assert_eq!(win.fb.active_shm_capacity_bytes(), initial_cap);
 
             // Upward resize within the 25% headroom should ALSO retain SHM segment!
             assert!(win.fb.resize(&win.conn, 410, 310).is_ok());
-            assert_eq!(win.fb.shm_seg, initial_seg);
-            assert_eq!(win.fb.shm_capacity_bytes, initial_cap);
+            assert_eq!(win.fb.active_shm_seg(), initial_seg);
+            assert_eq!(win.fb.active_shm_capacity_bytes(), initial_cap);
+        }
+    }
+
+    #[test]
+    fn test_x11_double_buffered_shm_and_sync_request_ack() {
+        if let Ok(mut win) = X11Window::new("Velox Double Buffer & Sync Test", 320, 240, None) {
+            if win.fb.has_shm {
+                let slot0_initial = win.fb.active_slot;
+                assert_eq!(slot0_initial, 0);
+
+                // Simulate a _NET_WM_SYNC_REQUEST ClientMessage from the WM
+                if win.net_wm_sync_request != 0 {
+                    let sync_ev = xproto::ClientMessageEvent {
+                        response_type: xproto::CLIENT_MESSAGE_EVENT,
+                        format: 32,
+                        sequence: 0,
+                        window: win.window_id,
+                        type_: win.wm_delete_window,
+                        data: xproto::ClientMessageData::from([
+                            win.net_wm_sync_request,
+                            12345,
+                            42,
+                            7,
+                            0,
+                        ]),
+                    };
+                    win.handle_raw_event(x11rb::protocol::Event::ClientMessage(sync_ev));
+                    assert_eq!(
+                        win.pending_sync_value.get().map(|v| (v.lo, v.hi)),
+                        Some((42, 7))
+                    );
+                }
+
+                // Present frame 1 -> swaps to slot 1 and acks pending sync
+                let frame = vec![0xFF112233u32; (win.width * win.height) as usize];
+                let full_damage = Some(crate::window::DamageRect {
+                    x: 0,
+                    y: 0,
+                    width: win.width,
+                    height: win.height,
+                });
+                win.present_frame(&frame, win.width as usize, full_damage);
+                assert_eq!(win.fb.active_slot, 1);
+                assert!(win.has_presented_frame);
+                assert!(win.fb.active_slot_has_complete_frame());
+                assert!(win.pending_sync_value.get().is_none());
+
+                // Expose when complete frame is already in SHM should NOT trigger RedrawRequested
+                win.events.clear();
+                let expose_ev = xproto::ExposeEvent {
+                    response_type: xproto::EXPOSE_EVENT,
+                    sequence: 0,
+                    window: win.window_id,
+                    x: 0,
+                    y: 0,
+                    width: win.width as u16,
+                    height: win.height as u16,
+                    count: 0,
+                };
+                win.handle_raw_event(x11rb::protocol::Event::Expose(expose_ev));
+                assert!(
+                    !win.events
+                        .iter()
+                        .any(|e| matches!(e, PlatformEvent::RedrawRequested))
+                );
+
+                // Present frame 2 -> swaps back to slot 0
+                win.present_frame(&frame, win.width as usize, full_damage);
+                assert_eq!(win.fb.active_slot, 0);
+                assert!(win.fb.slots[0].has_complete_frame);
+                assert!(win.fb.slots[1].has_complete_frame);
+
+                // Partial update (e.g. typing 1 row) stays on slot 0 and keeps it complete,
+                // while marking slot 1 stale.
+                let partial_damage = Some(crate::window::DamageRect {
+                    x: 0,
+                    y: 16,
+                    width: win.width,
+                    height: 16,
+                });
+                win.present_frame(&frame, win.width as usize, partial_damage);
+                assert_eq!(win.fb.active_slot, 0);
+                assert!(win.fb.active_slot_has_complete_frame());
+                assert!(!win.fb.slots[1].has_complete_frame);
+
+                // release_memory() frees the inactive back-buffer SHM segment
+                win.release_memory();
+                assert!(win.fb.slots[0].shm_seg.is_some());
+                assert!(win.fb.slots[1].shm_seg.is_none());
+                assert_eq!(win.fb.slots[1].shm_capacity_bytes, 0);
+            }
         }
     }
 
@@ -1357,22 +1673,22 @@ mod tests {
             let win = X11Window::new("Cursor Test", 200, 200, None);
             if let Ok(win) = win {
                 assert!(win.cursor_default.is_some());
-                assert!(win.cursor_text.is_some());
-                assert!(win.cursor_pointer.is_some());
-                assert!(win.cursor_col_resize.is_some());
-                assert!(win.cursor_row_resize.is_some());
-                assert!(win.cursor_blank.is_some());
 
-                // Test switching cursors
+                // Test lazy loading and switching cursors
                 win.set_cursor(CursorIcon::Text);
+                assert!(win.cursor_text.get().is_some());
                 win.set_cursor(CursorIcon::Pointer);
+                assert!(win.cursor_pointer.get().is_some());
                 win.set_cursor(CursorIcon::ColResize);
+                assert!(win.cursor_col_resize.get().is_some());
                 win.set_cursor(CursorIcon::RowResize);
+                assert!(win.cursor_row_resize.get().is_some());
                 win.set_cursor(CursorIcon::Default);
 
-                // Test cursor visibility toggling
+                // Test cursor visibility toggling (lazy blank cursor)
                 assert!(win.cursor_visible.get());
                 win.set_cursor_visible(false);
+                assert!(win.cursor_blank.get().is_some());
                 assert!(!win.cursor_visible.get());
                 win.set_cursor_visible(true);
                 assert!(win.cursor_visible.get());

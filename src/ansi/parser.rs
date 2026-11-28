@@ -199,6 +199,7 @@ impl AnsiParser {
     pub fn execute(byte: u8, terminal: &mut crate::terminal::terminal::Terminal) {
         match byte {
             0x0a => {
+                terminal.on_line_feed();
                 let bg = terminal.active_grid().default_bg;
                 let active = terminal.active_grid_mut();
                 if active.cursor.x == active.width {
@@ -299,6 +300,7 @@ impl AnsiParser {
             }
 
             terminal.last_char = Some(c);
+            terminal.on_printable_output();
             let fg = terminal.current_fg;
             let bg = terminal.current_bg;
             let uc = terminal.current_underline_color;
@@ -321,6 +323,7 @@ impl AnsiParser {
                 }
 
                 terminal.last_char = Some(c);
+                terminal.on_printable_output();
                 let fg = terminal.current_fg;
                 let bg = terminal.current_bg;
                 let uc = terminal.current_underline_color;

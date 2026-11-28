@@ -327,32 +327,26 @@ const CIRCLE_24PX_SCANLINES: [CircleRow; 25] = [
 
 impl CpuRenderer {
     #[allow(clippy::too_many_arguments)]
-    pub fn try_new_with_line_height(
-        font_family: &str,
-        font_size: f32,
-        font_scale_multiplier: f32,
-        line_height: f32,
+    fn from_glyph_cache_and_theme(
+        glyph_cache: GlyphCache,
+        tab_font_size: f32,
+        preload_tab_glyphs: bool,
         theme: &Theme,
         width: u32,
         height: u32,
         bold_is_bright: bool,
         opacity: f32,
-    ) -> Result<Self, crate::font::resolved::FontError> {
-        let font_size = font_size.max(1.0);
-        let glyph_cache = GlyphCache::try_from_font_family_with_line_height(
-            font_family,
-            font_size,
-            font_scale_multiplier,
-            line_height,
-        )?;
-        let tab_glyph_cache = glyph_cache.create_tab_cache(font_size);
+    ) -> Self {
+        let font_size = glyph_cache.font_size;
+        let tab_glyph_cache =
+            glyph_cache.create_tab_cache_with_preload(tab_font_size, preload_tab_glyphs);
         let framebuffer = Framebuffer::new(width, height);
         let opacity = opacity.clamp(0.0, 1.0);
         let palette = PrecomputedPalette::new(theme, opacity);
         let rows = (height / glyph_cache.cell_height.max(1)).max(1) as usize;
         let default_cell_height = glyph_cache.cell_height as f32;
 
-        Ok(Self {
+        Self {
             framebuffer,
             glyph_cache,
             tab_glyph_cache,
@@ -386,7 +380,73 @@ impl CpuRenderer {
             active_search_index: None,
             scratch_resolved: Vec::new(),
             stats: RenderStats::default(),
-        })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_resolved_parts(
+        font_set: crate::font::resolved::ResolvedFontSet,
+        font_size: f32,
+        font_scale_multiplier: f32,
+        line_height: f32,
+        tab_font_size: f32,
+        metrics: crate::renderer::glyph::FontMetrics,
+        theme: &Theme,
+        width: u32,
+        height: u32,
+        bold_is_bright: bool,
+        opacity: f32,
+    ) -> Self {
+        let font_size = font_size.max(1.0);
+        let glyph_cache = GlyphCache::from_resolved_parts(
+            font_set,
+            font_size,
+            font_scale_multiplier,
+            line_height,
+            metrics,
+            false,
+        );
+        Self::from_glyph_cache_and_theme(
+            glyph_cache,
+            tab_font_size,
+            false,
+            theme,
+            width,
+            height,
+            bold_is_bright,
+            opacity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_line_height(
+        font_family: &str,
+        font_size: f32,
+        font_scale_multiplier: f32,
+        line_height: f32,
+        theme: &Theme,
+        width: u32,
+        height: u32,
+        bold_is_bright: bool,
+        opacity: f32,
+    ) -> Result<Self, crate::font::resolved::FontError> {
+        let font_size = font_size.max(1.0);
+        let glyph_cache = GlyphCache::try_from_font_family_with_line_height(
+            font_family,
+            font_size,
+            font_scale_multiplier,
+            line_height,
+        )?;
+        Ok(Self::from_glyph_cache_and_theme(
+            glyph_cache,
+            font_size,
+            false,
+            theme,
+            width,
+            height,
+            bold_is_bright,
+            opacity,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2025,7 +2085,8 @@ impl CpuRenderer {
 
         let pane_full_redraw =
             self.damage.full_redraw || grid.damage.full_redraw || pane_layout_changed;
-        if pane_full_redraw {
+        let already_cleared = self.damage.full_redraw && default_pane_bg == self.palette.default_bg;
+        if pane_full_redraw && !already_cleared {
             self.framebuffer
                 .fill_span(tile_x, tile_y, tile_w, tile_h, default_pane_bg);
         }

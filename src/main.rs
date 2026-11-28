@@ -4,6 +4,7 @@ use velox::config;
 use velox::ipc;
 
 fn main() {
+    velox::diagnostics::StartupProfiler::start();
     env_logger::init();
 
     let mut cli_opts = CliOptions::parse();
@@ -32,6 +33,7 @@ fn main() {
 
     // Load user configuration with resilient diagnostics
     let (config, diagnostics, config_path) = config::loader::load_with_diagnostics();
+    velox::diagnostics::StartupProfiler::mark("config_loaded");
 
     if cli_opts.doc {
         velox::diagnostics::run_diagnostics(&config, &diagnostics, config_path.as_deref());
@@ -91,7 +93,7 @@ fn main() {
         "Initialized Velox with native pure-Rust zero-C-libraries display backend and CPU software renderer."
     );
 
-    let mut app = match App::new_with_config(cli_opts, config, diagnostics) {
+    let mut app = match App::new_with_config_and_path(cli_opts, config, diagnostics, config_path) {
         Ok(app) => app,
         Err(e) => {
             eprintln!("Error: Failed to initialize display backend: {}", e);

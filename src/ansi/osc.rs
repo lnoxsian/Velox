@@ -238,18 +238,26 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
             let sub_cmd = std::str::from_utf8(params[1]).unwrap_or("").trim();
             match sub_cmd {
                 "A" => {
+                    terminal.apply_resize_prompt_sync_on_osc133_a();
                     terminal
                         .mark_semantic_zone(crate::terminal::terminal::SemanticZone::Prompt, None);
+                    let abs_row =
+                        terminal.active_grid().scrollback.len() + terminal.active_grid().cursor.y;
+                    terminal.active_grid_mut().active_prompt_start_abs_row = Some(abs_row);
                 }
                 "B" => {
                     terminal
                         .mark_semantic_zone(crate::terminal::terminal::SemanticZone::Input, None);
                 }
                 "C" => {
+                    terminal.disarm_resize_prompt_sync();
+                    terminal.active_grid_mut().active_prompt_start_abs_row = None;
                     terminal
                         .mark_semantic_zone(crate::terminal::terminal::SemanticZone::Output, None);
                 }
                 "D" => {
+                    terminal.disarm_resize_prompt_sync();
+                    terminal.active_grid_mut().active_prompt_start_abs_row = None;
                     let exit_code = if params.len() >= 3 {
                         std::str::from_utf8(params[2])
                             .unwrap_or("")

@@ -345,6 +345,14 @@ impl WindowState {
     }
 
     #[inline]
+    pub fn frame_duration(&self) -> std::time::Duration {
+        self.fps_limit
+            .filter(|&l| l > 0)
+            .map(|l| std::time::Duration::from_secs_f64(1.0 / l as f64))
+            .unwrap_or(std::time::Duration::from_millis(8))
+    }
+
+    #[inline]
     pub fn mark_interaction(&mut self) {
         let now = std::time::Instant::now();
         self.last_input_instant = now;
@@ -374,6 +382,7 @@ impl WindowState {
 
     pub fn release_memory(&mut self) {
         self.renderer.release_memory();
+        self.window.release_memory();
         for tab in &mut self.tabs {
             tab.for_each_pane_mut(|pane| {
                 pane.terminal.release_memory();
@@ -1024,6 +1033,7 @@ impl WindowState {
     }
 
     pub fn apply_viewport_resize(&mut self, width: u32, height: u32) {
+        self.resize_state.is_pending = false;
         let width = width.max(1);
         let height = height.max(1);
 
@@ -2022,6 +2032,7 @@ pub struct App {
     pub(crate) pty_reactor: Option<crate::pty::PtyReactor>,
     pub(crate) config: Config,
     pub(crate) config_diagnostics: Vec<crate::config::loader::ConfigDiagnostic>,
+    pub(crate) config_path: Option<std::path::PathBuf>,
     pub(crate) config_watcher: Option<crate::config::watcher::ConfigWatcher>,
 }
 
@@ -2043,6 +2054,15 @@ impl App {
         config: Config,
         diagnostics: Vec<crate::config::loader::ConfigDiagnostic>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_config_and_path(options, config, diagnostics, None)
+    }
+
+    pub fn new_with_config_and_path(
+        options: CliOptions,
+        config: Config,
+        diagnostics: Vec<crate::config::loader::ConfigDiagnostic>,
+        config_path: Option<std::path::PathBuf>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let wake_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if wake_raw < 0 {
@@ -2054,12 +2074,6 @@ impl App {
         let pty_reactor = crate::pty::PtyReactor::new(proxy.clone())?;
         let daemon_mode = options.daemon;
         let single_instance_mode = options.single_instance;
-
-        let config_watcher = if config.live_config_reload() {
-            crate::config::watcher::ConfigWatcher::new()
-        } else {
-            None
-        };
 
         Ok(Self {
             event_loop_proxy: proxy,
@@ -2075,13 +2089,14 @@ impl App {
             pty_reactor: Some(pty_reactor),
             config,
             config_diagnostics: diagnostics,
-            config_watcher,
+            config_path,
+            config_watcher: None,
         })
     }
 
     pub fn new(options: CliOptions) -> Result<Self, Box<dyn std::error::Error>> {
-        let (config, diagnostics, _) = crate::config::loader::load_with_diagnostics();
-        Self::new_with_config(options, config, diagnostics)
+        let (config, diagnostics, config_path) = crate::config::loader::load_with_diagnostics();
+        Self::new_with_config_and_path(options, config, diagnostics, config_path)
     }
 
     pub fn create_window(
@@ -2101,8 +2116,34 @@ impl App {
             },
         };
 
-        let (mut window, mut renderer) =
-            crate::renderer::create_window_and_renderer(&initial_title, 800, 600, &config)?;
+        let opacity = config.opacity();
+        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let default_bg = config
+            .default_bg()
+            .and_then(crate::config::config::parse_hex_color)
+            .unwrap_or(crate::screen::cell::Color {
+                r: 39,
+                g: 40,
+                b: 34,
+            });
+        let bg_pixel =
+            crate::renderer::color::PackedColor::from_premultiplied(default_bg, alpha).to_u32();
+
+        // Parallelize display window creation (X11/Wayland roundtrips) with font/theme resolution.
+        let (window_res, assets_res) = std::thread::scope(|s| {
+            let assets_handle =
+                s.spawn(|| crate::renderer::backend::resolve_startup_assets(&config));
+            let window_res = PlatformWindow::new(&initial_title, 800, 600, Some(bg_pixel));
+            let assets_res = match assets_handle.join() {
+                Ok(r) => r,
+                Err(_) => crate::renderer::backend::resolve_startup_assets(&config),
+            };
+            (window_res, assets_res)
+        });
+
+        let mut window = window_res?;
+        let assets = assets_res?;
+        crate::diagnostics::StartupProfiler::mark("window_and_fonts_ready");
 
         if config.repeat_delay().is_some() || config.repeat_rate().is_some() {
             window.set_key_repeat(config.repeat_delay(), config.repeat_rate());
@@ -2115,17 +2156,17 @@ impl App {
         let scroll_multiplier = config.scroll_multiplier().unwrap_or(1.0);
         let cursor_blink_enabled = config.cursor_blink().unwrap_or(true);
         let hide_mouse_on_typing = config.hide_mouse_on_typing().unwrap_or(true);
-        let detected_refresh_rate = window.detect_refresh_rate();
-        let fps_limit = config.fps_limit().or(detected_refresh_rate).or(Some(120));
+        let fps_limit = config
+            .fps_limit()
+            .or_else(|| window.detect_refresh_rate())
+            .or(Some(120));
 
-        let font_size = config.font_size();
+        let font_size = assets.font_size;
         let padding_x = config.pane_padding_x().unwrap_or(8.0);
         let padding_y = config.pane_padding_y().unwrap_or(4.0);
 
-        let tab_font_size = config.tab_font_size();
-        renderer.tab_glyph_cache.update_font_size(tab_font_size);
-        let base_cell_width = renderer.glyph_cache.cell_width;
-        let base_cell_height = renderer.glyph_cache.cell_height;
+        let base_cell_width = assets.metrics.cell_width;
+        let base_cell_height = assets.metrics.cell_height;
 
         let csd_h = window.csd_title_bar_height() as f32;
         let tab_bar = TabBar::from_config(&config);
@@ -2152,8 +2193,6 @@ impl App {
         let cols = ((avail_w as u32) / base_cell_width.max(1)).max(1);
         let rows = ((avail_h as u32) / base_cell_height.max(1)).max(1);
 
-        let terminal = Terminal::with_config(cols as usize, rows as usize, &config);
-
         let shell_path = config
             .shell
             .clone()
@@ -2162,6 +2201,8 @@ impl App {
 
         let working_directory = working_directory.or_else(|| config.working_directory());
 
+        // Spawn child shell PTY before allocating Framebuffer/GlyphCache/Terminal so the shell
+        // initializes concurrently with renderer setup and first-frame draw.
         let pty_spawn = spawn_terminal_pty_with_size(
             &shell_path,
             command.as_deref(),
@@ -2181,6 +2222,16 @@ impl App {
         if let Some(ref reactor) = self.pty_reactor {
             reactor.register(window_id, tab_id, pane_id, pty_master.clone())?;
         }
+        crate::diagnostics::StartupProfiler::mark("pty_spawned");
+
+        let (renderer, theme) = crate::renderer::backend::create_renderer_from_assets(
+            assets,
+            win_width,
+            win_height,
+            &config,
+        );
+        let terminal =
+            Terminal::with_config_and_theme(cols as usize, rows as usize, &config, theme);
 
         let tab = Tab::new(
             tab_id,
@@ -2197,10 +2248,22 @@ impl App {
         let min_rows = config.pane_minimum_rows();
         let separator_color = config.pane_separator_color().map(String::from);
         let active_separator_color = config.pane_active_separator_color().map(String::from);
-        let csd_palette = crate::window::csd::CsdPalette::resolve(
-            config.decorations_config().as_ref(),
-            &renderer.palette,
-        );
+
+        // Skip expensive desktop CSD/GTK detection on X11 or server-side-decorated windows.
+        let (csd_palette, csd_button_layout) = if csd_h > 0.0 {
+            (
+                crate::window::csd::CsdPalette::resolve(
+                    config.decorations_config().as_ref(),
+                    &renderer.palette,
+                ),
+                crate::window::csd::CsdButtonLayout::detect_system(),
+            )
+        } else {
+            (
+                crate::window::csd::CsdPalette::default(),
+                crate::window::csd::CsdButtonLayout::default(),
+            )
+        };
 
         let mut window_state = WindowState {
             window_id,
@@ -2250,7 +2313,7 @@ impl App {
             last_cursor_blink: std::time::Instant::now(),
             hide_mouse_on_typing,
             mouse_hidden: false,
-            opacity: config.opacity(),
+            opacity,
             window_dim: config.window_dim(),
             shell_path,
             tabs: vec![tab],
@@ -2276,7 +2339,7 @@ impl App {
             separator_color,
             active_separator_color,
             last_separator_drag_sync: None,
-            csd_button_layout: crate::window::csd::CsdButtonLayout::detect_system(),
+            csd_button_layout,
             csd_palette,
             hovered_csd_button: None,
             pressed_csd_button: None,
@@ -2294,10 +2357,12 @@ impl App {
 
         window_state.window.set_opacity(window_state.opacity);
         window_state.draw();
+        crate::diagnostics::StartupProfiler::mark("first_draw");
         window_state.window.set_visible(true);
+        crate::diagnostics::StartupProfiler::mark("window_visible");
+        window_state.window.finish_deferred_init();
 
         self.windows.insert(window_id, window_state);
-        crate::memory::trim_allocator_memory();
         Ok(window_id)
     }
 
@@ -2360,6 +2425,7 @@ impl App {
                     pane_id,
                     data,
                 } => {
+                    crate::diagnostics::StartupProfiler::mark_first_pty_output_once();
                     had_pty_data = true;
                     let key = (window_id, tab_id, pane_id);
                     if let Some(prev) = last_affected_pane {
@@ -2426,6 +2492,7 @@ impl App {
                 pane_id,
                 data,
             } => {
+                crate::diagnostics::StartupProfiler::mark_first_pty_output_once();
                 if let Some(ws) = self.windows.get_mut(&window_id)
                     && let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id)
                     && let Some(pane) = tab.tree.find_pane_mut(pane_id)
@@ -2608,6 +2675,13 @@ impl App {
     pub fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.init()?;
 
+        // Initialize inotify config watcher after the first window is drawn and visible.
+        if self.config_watcher.is_none() && self.config.live_config_reload() {
+            self.config_watcher = crate::config::watcher::ConfigWatcher::from_resolved_path(
+                self.config_path.as_deref(),
+            );
+        }
+
         // Optimize Linux process timer slack to 50 microseconds (50,000 ns) so that
         // kernel wakeups and sub-millisecond ppoll deadlines aren't coalesced into coarse
         // 1-2ms buckets.
@@ -2705,7 +2779,11 @@ impl App {
                 }
 
                 if pending_resize.is_some() {
-                    ws.apply_pending_resize();
+                    let now_resize = std::time::Instant::now();
+                    let next_frame = ws.last_frame_instant + ws.frame_duration();
+                    if now_resize >= next_frame {
+                        ws.apply_pending_resize();
+                    }
                 }
 
                 if ws.should_close && !closed_windows.contains(&window_id) {
@@ -2732,7 +2810,9 @@ impl App {
 
             let now = std::time::Instant::now();
             let is_any_resizing = self.windows.values().any(|ws| {
-                now.duration_since(ws.last_resize_instant) < std::time::Duration::from_millis(150)
+                ws.resize_state.is_pending
+                    || now.duration_since(ws.last_resize_instant)
+                        < std::time::Duration::from_millis(150)
             });
 
             if had_keyboard_input && !is_any_resizing {
@@ -2820,37 +2900,38 @@ impl App {
                         continue;
                     }
 
-                    let frame_duration = ws
-                        .fps_limit
-                        .filter(|&l| l > 0)
-                        .map(|l| std::time::Duration::from_secs_f64(1.0 / l as f64))
-                        .unwrap_or(std::time::Duration::from_millis(8));
+                    let frame_duration = ws.frame_duration();
 
-                    // Zero-latency rendering for keyboard typing and active window resizing:
-                    // bypass frame-rate throttling and redraw immediately!
+                    // Zero-latency rendering for keyboard typing; interactive window resizing is
+                    // paced to display refresh rate (with immediate first-frame response when
+                    // `now >= next_frame`) so rapid resize/SIGWINCH bursts coalesce cleanly.
                     let is_typing = now.duration_since(ws.last_key_instant)
-                        < std::time::Duration::from_millis(150);
-                    let is_resizing = now.duration_since(ws.last_resize_instant)
                         < std::time::Duration::from_millis(150);
 
                     let next_frame = ws.last_frame_instant + frame_duration;
+                    let pacing_blocked = !is_typing && ws.window.is_frame_pacing_blocked();
 
-                    if is_typing || is_resizing || now >= next_frame {
+                    if !pacing_blocked && (is_typing || now >= next_frame) {
                         ws.draw();
                         ws.needs_redraw = false;
-                        if is_typing || is_resizing {
+                        if is_typing {
+                            ws.last_frame_instant = now;
+                        } else if now.duration_since(ws.last_frame_instant) > frame_duration * 2 {
                             ws.last_frame_instant = now;
                         } else {
                             ws.last_frame_instant += frame_duration;
-                            // Clamp to prevent burst frames if render loop fell behind
-                            if now.duration_since(ws.last_frame_instant) > frame_duration * 2 {
-                                ws.last_frame_instant = now;
-                            }
                         }
                     } else {
+                        let wake_target = if pacing_blocked {
+                            now + frame_duration
+                        } else {
+                            next_frame
+                        };
                         min_next_wake =
-                            Some(min_next_wake.map_or(next_frame, |t| t.min(next_frame)));
+                            Some(min_next_wake.map_or(wake_target, |t| t.min(wake_target)));
                     }
+                } else if !ws.resize_state.is_pending {
+                    ws.window.ack_sync_if_idle();
                 }
             }
 
@@ -3080,6 +3161,7 @@ mod tests {
             pty_reactor: None,
             config: Config::default(),
             config_diagnostics: Vec::new(),
+            config_path: None,
             config_watcher: None,
         };
 
@@ -3122,6 +3204,7 @@ mod tests {
             pty_reactor: None,
             config: Config::default(),
             config_diagnostics: Vec::new(),
+            config_path: None,
             config_watcher: None,
         };
 
@@ -3163,6 +3246,7 @@ mod tests {
             pty_reactor: None,
             config: Config::default(),
             config_diagnostics: Vec::new(),
+            config_path: None,
             config_watcher: None,
         };
 

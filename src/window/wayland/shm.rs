@@ -387,34 +387,31 @@ impl Drop for ShmBufferInitGuard {
     }
 }
 
-pub struct WaylandShmBuffer {
+/// Reusable memfd + mmap + `wl_shm_pool` backing that can be retained across resizes
+/// to avoid per-pixel `memfd_create`/`mmap` syscalls.
+pub struct ShmPoolBacking {
     pub pool: wl_shm_pool::WlShmPool,
-    pub buffer: wl_buffer::WlBuffer,
     pub mem: *mut u32,
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-    pub pixel_count: usize,
-    pub size_bytes: usize,
+    pub capacity_bytes: usize,
     pub fd: RawFd,
 }
 
-impl WaylandShmBuffer {
-    pub fn new<D>(
+impl ShmPoolBacking {
+    fn new<D>(
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<D>,
-        width: u32,
-        height: u32,
+        alloc_bytes: usize,
     ) -> Result<Self, WaylandBufferError>
     where
-        D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+        D: Dispatch<wl_shm_pool::WlShmPool, ()> + 'static,
     {
-        let layout = validate_buffer_dimensions(width, height)?;
+        let i32_alloc = i32::try_from(alloc_bytes)
+            .map_err(|_| WaylandBufferError::ProtocolLimitExceeded("pool size exceeds i32::MAX"))?;
 
         let mut guard = ShmBufferInitGuard {
             fd: -1,
             mem: std::ptr::null_mut(),
-            size_bytes: layout.size_bytes,
+            size_bytes: alloc_bytes,
             pool: None,
             buffer: None,
         };
@@ -430,10 +427,10 @@ impl WaylandShmBuffer {
         }
         guard.fd = fd;
 
-        let trunc_res = unsafe { libc::ftruncate(fd, layout.size_bytes as libc::off_t) };
+        let trunc_res = unsafe { libc::ftruncate(fd, alloc_bytes as libc::off_t) };
         if trunc_res < 0 {
             return Err(WaylandBufferError::Ftruncate {
-                size: layout.size_bytes,
+                size: alloc_bytes,
                 source: std::io::Error::last_os_error(),
             });
         }
@@ -441,7 +438,7 @@ impl WaylandShmBuffer {
         let mem = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                layout.size_bytes,
+                alloc_bytes,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 fd,
@@ -450,63 +447,86 @@ impl WaylandShmBuffer {
         };
         if mem == libc::MAP_FAILED || mem.is_null() {
             return Err(WaylandBufferError::Mmap {
-                size: layout.size_bytes,
+                size: alloc_bytes,
                 source: std::io::Error::last_os_error(),
             });
         }
         guard.mem = mem;
 
         let borrowed_fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        let pool = shm.create_pool(borrowed_fd, layout.i32_size, qh, ());
+        let pool = shm.create_pool(borrowed_fd, i32_alloc, qh, ());
         guard.pool = Some(pool);
 
-        let buffer = guard.pool.as_ref().unwrap().create_buffer(
-            0,
-            layout.i32_width,
-            layout.i32_height,
-            layout.i32_stride,
-            wl_shm::Format::Argb8888,
-            qh,
-            (),
-        );
-        guard.buffer = Some(buffer);
-
-        // Disarm guard and transfer ownership to WaylandShmBuffer
         let final_fd = guard.fd;
         let final_mem = guard.mem;
         guard.fd = -1;
         guard.mem = std::ptr::null_mut();
         let final_pool = guard.pool.take().expect("pool was set");
-        let final_buffer = guard.buffer.take().expect("buffer was set");
 
         Ok(Self {
             pool: final_pool,
-            buffer: final_buffer,
             mem: final_mem as *mut u32,
-            width: layout.width,
-            height: layout.height,
-            stride: layout.stride,
-            pixel_count: layout.pixel_count,
-            size_bytes: layout.size_bytes,
+            capacity_bytes: alloc_bytes,
             fd: final_fd,
         })
     }
 
-    #[inline(always)]
-    pub fn pixels_mut(&mut self) -> &mut [u32] {
-        unsafe { std::slice::from_raw_parts_mut(self.mem, self.pixel_count) }
+    fn ensure_capacity(&mut self, required_bytes: usize) -> Result<(), WaylandBufferError> {
+        if self.capacity_bytes >= required_bytes {
+            return Ok(());
+        }
+        let alloc_bytes = required_bytes
+            .checked_mul(5)
+            .map(|v| v / 4)
+            .unwrap_or(required_bytes)
+            .min(MAX_WAYLAND_BUFFER_BYTES)
+            .max(required_bytes);
+        let i32_alloc = i32::try_from(alloc_bytes)
+            .map_err(|_| WaylandBufferError::ProtocolLimitExceeded("pool size exceeds i32::MAX"))?;
+
+        let trunc_res = unsafe { libc::ftruncate(self.fd, alloc_bytes as libc::off_t) };
+        if trunc_res < 0 {
+            return Err(WaylandBufferError::Ftruncate {
+                size: alloc_bytes,
+                source: std::io::Error::last_os_error(),
+            });
+        }
+
+        let new_mem = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                alloc_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                self.fd,
+                0,
+            )
+        };
+        if new_mem == libc::MAP_FAILED || new_mem.is_null() {
+            return Err(WaylandBufferError::Mmap {
+                size: alloc_bytes,
+                source: std::io::Error::last_os_error(),
+            });
+        }
+
+        if !self.mem.is_null() && self.mem != (libc::MAP_FAILED as *mut u32) {
+            let _ = unsafe { libc::munmap(self.mem as *mut libc::c_void, self.capacity_bytes) };
+        }
+        self.mem = new_mem as *mut u32;
+        self.capacity_bytes = alloc_bytes;
+        self.pool.resize(i32_alloc);
+        Ok(())
     }
 }
 
-impl Drop for WaylandShmBuffer {
+impl Drop for ShmPoolBacking {
     fn drop(&mut self) {
-        self.buffer.destroy();
         self.pool.destroy();
         if !self.mem.is_null() && self.mem != (libc::MAP_FAILED as *mut u32) {
-            let ret = unsafe { libc::munmap(self.mem as *mut libc::c_void, self.size_bytes) };
+            let ret = unsafe { libc::munmap(self.mem as *mut libc::c_void, self.capacity_bytes) };
             if ret < 0 {
                 log::warn!(
-                    "WaylandShmBuffer munmap failed: {}",
+                    "ShmPoolBacking munmap failed: {}",
                     std::io::Error::last_os_error()
                 );
             }
@@ -517,10 +537,93 @@ impl Drop for WaylandShmBuffer {
             if ret < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EBADF) {
-                    log::warn!("WaylandShmBuffer close fd {} failed: {}", self.fd, err);
+                    log::warn!("ShmPoolBacking close fd {} failed: {}", self.fd, err);
                 }
             }
             self.fd = -1;
+        }
+    }
+}
+
+pub struct WaylandShmBuffer {
+    pub backing: Option<ShmPoolBacking>,
+    pub buffer: wl_buffer::WlBuffer,
+    pub mem: *mut u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub pixel_count: usize,
+    pub size_bytes: usize,
+}
+
+impl WaylandShmBuffer {
+    pub fn new<D>(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<D>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, WaylandBufferError>
+    where
+        D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+    {
+        let layout = validate_buffer_dimensions(width, height)?;
+        let alloc_bytes = layout
+            .size_bytes
+            .checked_mul(5)
+            .map(|v| v / 4)
+            .unwrap_or(layout.size_bytes)
+            .min(MAX_WAYLAND_BUFFER_BYTES)
+            .max(layout.size_bytes);
+        let backing = ShmPoolBacking::new(shm, qh, alloc_bytes)?;
+        Self::from_backing(backing, qh, layout)
+    }
+
+    fn from_backing<D>(
+        mut backing: ShmPoolBacking,
+        qh: &QueueHandle<D>,
+        layout: BufferLayout,
+    ) -> Result<Self, WaylandBufferError>
+    where
+        D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+    {
+        backing.ensure_capacity(layout.size_bytes)?;
+        let buffer = backing.pool.create_buffer(
+            0,
+            layout.i32_width,
+            layout.i32_height,
+            layout.i32_stride,
+            wl_shm::Format::Argb8888,
+            qh,
+            (),
+        );
+        let mem = backing.mem;
+        Ok(Self {
+            backing: Some(backing),
+            buffer,
+            mem,
+            width: layout.width,
+            height: layout.height,
+            stride: layout.stride,
+            pixel_count: layout.pixel_count,
+            size_bytes: layout.size_bytes,
+        })
+    }
+
+    fn into_recycled_backing(mut self) -> Option<ShmPoolBacking> {
+        self.buffer.destroy();
+        self.backing.take()
+    }
+
+    #[inline(always)]
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.mem, self.pixel_count) }
+    }
+}
+
+impl Drop for WaylandShmBuffer {
+    fn drop(&mut self) {
+        if self.backing.is_some() {
+            self.buffer.destroy();
         }
     }
 }
@@ -530,6 +633,7 @@ impl Drop for WaylandShmBuffer {
 pub struct WaylandBufferPool {
     pub lifecycle: BufferLifecycleState<ObjectId>,
     buffers: HashMap<ObjectId, WaylandShmBuffer>,
+    recycled_pools: Vec<ShmPoolBacking>,
 }
 
 impl WaylandBufferPool {
@@ -537,6 +641,20 @@ impl WaylandBufferPool {
         Self {
             lifecycle: BufferLifecycleState::new(max_buffers),
             buffers: HashMap::new(),
+            recycled_pools: Vec::new(),
+        }
+    }
+
+    pub fn release_recycled_pools(&mut self) {
+        self.recycled_pools.clear();
+        self.recycled_pools.shrink_to_fit();
+    }
+
+    fn recycle_buffer(&mut self, buf: WaylandShmBuffer) {
+        if let Some(backing) = buf.into_recycled_backing()
+            && self.recycled_pools.len() < self.lifecycle.max_buffers
+        {
+            self.recycled_pools.push(backing);
         }
     }
 
@@ -554,25 +672,59 @@ impl WaylandBufferPool {
     {
         let (action, immediate_destroys) = self.lifecycle.acquire(width, height);
 
-        // Destroy any obsolete available buffers immediately
+        // Recycle any obsolete available buffers' pools immediately so resizing reuses memfd/mmap!
         for id in immediate_destroys {
-            self.buffers.remove(&id);
+            if let Some(old_buf) = self.buffers.remove(&id) {
+                self.recycle_buffer(old_buf);
+            }
         }
 
         match action {
             AcquireAction::Reuse(id) => self.buffers.get_mut(&id),
-            AcquireAction::AllocateNew => match WaylandShmBuffer::new(shm, qh, width, height) {
-                Ok(new_buf) => {
-                    let id = new_buf.buffer.id();
-                    self.lifecycle.register_new(id.clone(), width, height);
-                    self.buffers.insert(id.clone(), new_buf);
-                    self.buffers.get_mut(&id)
+            AcquireAction::AllocateNew => {
+                let layout = match validate_buffer_dimensions(width, height) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        log::error!("Invalid Wayland buffer dimensions ({width}x{height}): {e}");
+                        return None;
+                    }
+                };
+                let max_retained_bytes = layout
+                    .size_bytes
+                    .checked_mul(5)
+                    .map(|v| v / 4)
+                    .unwrap_or(layout.size_bytes)
+                    .saturating_mul(2);
+
+                // Drop pools that are >2x oversized for the new size (e.g. un-maximizing from 4K)
+                self.recycled_pools
+                    .retain(|p| p.capacity_bytes <= max_retained_bytes);
+
+                let new_buf_res = if let Some(pos) = self
+                    .recycled_pools
+                    .iter()
+                    .position(|p| p.capacity_bytes >= layout.size_bytes)
+                    .or_else(|| (!self.recycled_pools.is_empty()).then_some(0))
+                {
+                    let backing = self.recycled_pools.swap_remove(pos);
+                    WaylandShmBuffer::from_backing(backing, qh, layout)
+                } else {
+                    WaylandShmBuffer::new(shm, qh, width, height)
+                };
+
+                match new_buf_res {
+                    Ok(new_buf) => {
+                        let id = new_buf.buffer.id();
+                        self.lifecycle.register_new(id.clone(), width, height);
+                        self.buffers.insert(id.clone(), new_buf);
+                        self.buffers.get_mut(&id)
+                    }
+                    Err(e) => {
+                        log::error!("Failed to allocate new WaylandShmBuffer: {}", e);
+                        None
+                    }
                 }
-                Err(e) => {
-                    log::error!("Failed to allocate new WaylandShmBuffer: {}", e);
-                    None
-                }
-            },
+            }
             AcquireAction::NoAvailableBuffer => None,
         }
     }
@@ -586,7 +738,9 @@ impl WaylandBufferPool {
     pub fn release(&mut self, buffer: &wl_buffer::WlBuffer) -> ReleaseAction {
         let action = self.lifecycle.on_release(&buffer.id());
         if action == ReleaseAction::Destroy {
-            self.buffers.remove(&buffer.id());
+            if let Some(old_buf) = self.buffers.remove(&buffer.id()) {
+                self.recycle_buffer(old_buf);
+            }
         }
         action
     }

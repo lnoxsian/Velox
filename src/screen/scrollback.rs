@@ -891,6 +891,16 @@ impl Scrollback {
     }
 
     pub fn push_line(&mut self, cells: &[Cell], wrapped: bool) {
+        self.push_line_inner(cells, wrapped, None);
+    }
+
+    /// Pushes a line into scrollback while recycling `Row` allocations from `recycled`
+    /// to avoid heap allocation churn during terminal resize/reflow.
+    pub fn push_line_recycled(&mut self, cells: &[Cell], wrapped: bool, recycled: &mut Vec<Row>) {
+        self.push_line_inner(cells, wrapped, Some(recycled));
+    }
+
+    fn push_line_inner(&mut self, cells: &[Cell], wrapped: bool, mut recycled: Option<&mut Vec<Row>>) {
         if self.max_lines == 0 && !self.infinite {
             return;
         }
@@ -904,6 +914,23 @@ impl Scrollback {
         let is_storage_active = self.infinite
             && self.persistence_state == PersistenceState::Active
             && self.storage.as_ref().is_some_and(|s| s.is_active());
+
+        let make_row = |recycled: &mut Option<&mut Vec<Row>>| -> Row {
+            if let Some(mut r) = recycled.as_deref_mut().and_then(|pool| pool.pop()) {
+                r.cells.clear();
+                r.cells.extend_from_slice(target_cells);
+                if r.cells.capacity() > target_cells.len().max(80) * 2 {
+                    r.cells.shrink_to_fit();
+                }
+                r.wrapped = wrapped;
+                r
+            } else {
+                Row {
+                    cells: target_cells.to_vec(),
+                    wrapped,
+                }
+            }
+        };
 
         if is_storage_active {
             if self.max_lines == 0 {
@@ -946,10 +973,8 @@ impl Scrollback {
                 oldest.wrapped = wrapped;
                 self.hot_rows.push_back(oldest);
             } else {
-                self.hot_rows.push_back(Row {
-                    cells: target_cells.to_vec(),
-                    wrapped,
-                });
+                let row = make_row(&mut recycled);
+                self.hot_rows.push_back(row);
             }
         } else {
             // Finite mode OR Bounded Fallback mode (when infinite storage disabled/failed)
@@ -971,10 +996,8 @@ impl Scrollback {
                 self.hot_rows.push_back(reused);
                 return;
             }
-            self.hot_rows.push_back(Row {
-                cells: target_cells.to_vec(),
-                wrapped,
-            });
+            let row = make_row(&mut recycled);
+            self.hot_rows.push_back(row);
         }
     }
 
@@ -1141,6 +1164,129 @@ impl Scrollback {
         self.hot_rows.clear();
         if let Some(storage) = self.storage.as_mut() {
             storage.pending_chunk.clear();
+        }
+    }
+
+    /// Truncates the scrollback buffer so that only the oldest `keep_len` rows remain.
+    pub fn truncate(&mut self, keep_len: usize) {
+        self.truncate_inner(keep_len, None);
+    }
+
+    /// Truncates scrollback to `keep_len` while retaining `hot_rows` capacity and moving
+    /// truncated `Row` buffers into `recycled` for zero-allocation reflow reuse.
+    pub fn truncate_for_reflow(&mut self, keep_len: usize, recycled: &mut Vec<Row>) {
+        self.truncate_inner(keep_len, Some(recycled));
+    }
+
+    fn truncate_inner(&mut self, keep_len: usize, mut recycled: Option<&mut Vec<Row>>) {
+        if keep_len == 0 {
+            if let Some(pool) = recycled.as_deref_mut() {
+                pool.extend(self.hot_rows.drain(..));
+                let has_disk_or_pending = self
+                    .storage
+                    .as_ref()
+                    .is_some_and(|s| s.total_disk_lines > 0 || !s.pending_chunk.is_empty());
+                if has_disk_or_pending {
+                    self.clear();
+                }
+            } else {
+                self.clear();
+            }
+            return;
+        }
+        if keep_len >= self.len() {
+            return;
+        }
+
+        let Some(storage) = self.storage.as_mut() else {
+            if let Some(pool) = recycled.as_deref_mut() {
+                pool.extend(self.hot_rows.drain(keep_len..));
+            } else {
+                self.hot_rows.truncate(keep_len);
+            }
+            return;
+        };
+
+        let total_disk = storage.total_disk_lines as usize;
+        let pending_len = storage.pending_chunk.len();
+
+        if keep_len >= total_disk + pending_len {
+            let hot_keep = keep_len - (total_disk + pending_len);
+            if let Some(pool) = recycled.as_deref_mut() {
+                pool.extend(self.hot_rows.drain(hot_keep..));
+            } else {
+                self.hot_rows.truncate(hot_keep);
+            }
+            return;
+        }
+
+        if let Some(pool) = recycled.as_deref_mut() {
+            pool.extend(self.hot_rows.drain(..));
+        } else {
+            self.hot_rows.clear();
+        }
+
+        if keep_len >= total_disk {
+            let pending_keep = keep_len - total_disk;
+            if pending_keep == 0 {
+                storage.pending_chunk.clear();
+            } else if pending_keep < storage.pending_chunk.rows.len() {
+                let cell_end = storage.pending_chunk.rows[pending_keep].start as usize;
+                storage.pending_chunk.rows.truncate(pending_keep);
+                storage.pending_chunk.cells.truncate(cell_end);
+            }
+            return;
+        }
+
+        // keep_len < total_disk: drop disk chunks at or beyond keep_len,
+        // copying any partial prefix of the boundary chunk back into pending_chunk.
+        storage.pending_chunk.clear();
+        let target = keep_len as u64;
+        let mut cut_chunk_idx = storage.chunks.len();
+        for (idx, chunk) in storage.chunks.iter().enumerate() {
+            if chunk.first_line + (chunk.line_count as u64) > target {
+                cut_chunk_idx = idx;
+                break;
+            }
+        }
+
+        if cut_chunk_idx < storage.chunks.len() {
+            let boundary = storage.chunks[cut_chunk_idx];
+            let keep_in_chunk = target.saturating_sub(boundary.first_line) as usize;
+            if keep_in_chunk > 0 {
+                let mut copied = Vec::with_capacity(keep_in_chunk);
+                for r in 0..keep_in_chunk {
+                    if let Some(row) =
+                        storage.with_disk_row_slice(cut_chunk_idx, r, |cells, wrapped| Row {
+                            cells: cells.to_vec(),
+                            wrapped,
+                        })
+                    {
+                        copied.push(row);
+                    }
+                }
+                for row in copied {
+                    storage.pending_chunk.push_row(&row.cells, row.wrapped);
+                }
+            }
+
+            storage.chunks.truncate(cut_chunk_idx);
+            storage.total_disk_lines = boundary.first_line;
+            storage
+                .local_cache
+                .borrow_mut()
+                .retain(|c| c.chunk_id < cut_chunk_idx);
+            if let Ok(mut global_cache) = get_global_scrollback_cache().lock() {
+                global_cache.invalidate_storage(storage.id);
+            }
+            let new_file_len = storage
+                .chunks
+                .last()
+                .map_or(0, |c| c.file_offset + c.byte_len as u64);
+            if let Ok(mut file) = storage.file.try_borrow_mut() {
+                let _ = file.set_len(new_file_len);
+                let _ = file.seek(SeekFrom::Start(new_file_len));
+            }
         }
     }
 

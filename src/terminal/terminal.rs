@@ -141,6 +141,8 @@ pub struct Terminal {
     pub alt_kitty_keyboard_stack: smallvec::SmallVec<[u16; 8]>,
     pub kitty_keyboard_flags: u16,
     pub kitty_keyboard_stack: smallvec::SmallVec<[u16; 8]>,
+    pub last_width_resize_at: Option<std::time::Instant>,
+    pub min_cuu_y: Option<usize>,
 }
 
 impl Terminal {
@@ -150,6 +152,15 @@ impl Terminal {
         config: &crate::config::config::Config,
     ) -> Self {
         let theme = Theme::from_config(config);
+        Self::with_config_and_theme(width, height, config, theme)
+    }
+
+    pub fn with_config_and_theme(
+        width: usize,
+        height: usize,
+        config: &crate::config::config::Config,
+        theme: Theme,
+    ) -> Self {
 
         let default_fg = theme.default_fg;
         let default_bg = theme.default_bg;
@@ -241,6 +252,8 @@ impl Terminal {
             alt_kitty_keyboard_stack: smallvec::SmallVec::new(),
             kitty_keyboard_flags: 0,
             kitty_keyboard_stack: smallvec::SmallVec::new(),
+            last_width_resize_at: None,
+            min_cuu_y: None,
         }
     }
 
@@ -380,6 +393,10 @@ impl Terminal {
             self.outgoing.shrink_to_fit();
         }
         self.parser.shrink_buffers();
+        let needed_cells = self.grid.width.saturating_mul(self.grid.height);
+        if self.grid.cells.capacity() > needed_cells.saturating_mul(2).max(80 * 24) {
+            self.grid.cells.shrink_to_fit();
+        }
         self.grid.scrollback.trim_memory();
         self.alt_grid.scrollback.trim_memory();
         if !self.is_alt_screen {
@@ -474,8 +491,13 @@ impl Terminal {
     }
 
     pub fn feed(&mut self, data: &[u8]) {
-        if self.scroll_on_output {
+        if self.scroll_on_output && self.grid.scroll_offset != 0 {
             self.grid.scroll_offset = 0;
+        }
+        if let Some(t) = self.last_width_resize_at
+            && t.elapsed() >= std::time::Duration::from_millis(500)
+        {
+            self.disarm_resize_prompt_sync();
         }
         let mut parser = std::mem::take(&mut self.parser);
         let mut i = 0;
@@ -518,15 +540,20 @@ impl Terminal {
                         if let Some(&last_b) = ascii_slice.last() {
                             self.last_char = Some(last_b as char);
                         }
+                        self.on_printable_output();
                         let grid = self.active_grid_mut();
                         grid.put_ascii_slice(ascii_slice, fg, bg, uc, flags);
                         continue;
                     }
                 } else if byte == b'\r' {
                     let bg = self.current_bg;
+                    let has_lf = i + 1 < len && data[i + 1] == b'\n';
+                    if has_lf {
+                        self.on_line_feed();
+                    }
                     let grid = self.active_grid_mut();
                     grid.cursor.x = 0;
-                    if i + 1 < len && data[i + 1] == b'\n' {
+                    if has_lf {
                         grid.scroll_or_move_down(bg);
                         i += 2;
                     } else {
@@ -534,6 +561,7 @@ impl Terminal {
                     }
                     continue;
                 } else if byte == b'\n' {
+                    self.on_line_feed();
                     let bg = self.current_bg;
                     let grid = self.active_grid_mut();
                     if grid.cursor.x == grid.width {
@@ -651,6 +679,7 @@ impl Terminal {
     }
 
     pub fn restore_cursor(&mut self) {
+        self.disarm_resize_prompt_sync();
         let (
             saved_fg,
             saved_bg,
@@ -718,6 +747,7 @@ impl Terminal {
         self.alt_saved_dec_modes.clear();
 
         if !soft {
+            self.disarm_resize_prompt_sync();
             self.set_alt_screen(false);
             self.theme.ansi_colors = self.theme.initial_ansi_colors;
             self.theme.palette_256 = std::sync::Arc::clone(&self.theme.initial_palette_256);
@@ -818,6 +848,7 @@ impl Terminal {
 
     pub fn set_alt_screen(&mut self, active: bool) {
         if self.is_alt_screen != active {
+            self.disarm_resize_prompt_sync();
             if active {
                 self.alt_grid.ensure_allocated();
                 if self.alt_grid.width != self.grid.width
@@ -861,6 +892,116 @@ impl Terminal {
         }
     }
 
+    #[inline(always)]
+    pub fn is_resize_burst_active(&self) -> bool {
+        self.last_width_resize_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500))
+    }
+
+    #[inline(always)]
+    pub fn disarm_resize_prompt_sync(&mut self) {
+        if self.last_width_resize_at.is_some()
+            || self.min_cuu_y.is_some()
+            || self.grid.resize_anchor_abs_row.is_some()
+        {
+            self.last_width_resize_at = None;
+            self.min_cuu_y = None;
+            self.grid.resize_anchor_abs_row = None;
+        }
+    }
+
+    #[inline(always)]
+    pub fn on_printable_output(&mut self) {
+        if self.min_cuu_y.is_some() {
+            self.min_cuu_y = None;
+        }
+    }
+
+    #[inline(always)]
+    pub fn on_line_feed(&mut self) {
+        self.disarm_resize_prompt_sync();
+        if !self.is_alt_screen
+            && self.semantic_zone != SemanticZone::Prompt
+            && self.grid.active_prompt_start_abs_row.is_some()
+        {
+            self.grid.active_prompt_start_abs_row = None;
+        }
+    }
+
+    fn active_line_or_prompt_start_abs_row(&self) -> usize {
+        let history = self.grid.scrollback.len();
+        let cursor_abs = history + self.grid.cursor.y;
+        if let Some(p_abs) = self.grid.active_prompt_start_abs_row
+            && p_abs <= cursor_abs
+            && self.semantic_zone != SemanticZone::Output
+        {
+            p_abs
+        } else {
+            self.grid
+                .logical_line_range(cursor_abs, history + self.grid.height)
+                .0
+        }
+    }
+
+    /// Realigns cursor and clears stale wrapped rows when a shell starts erasing
+    /// its prompt/command line during a resize burst.
+    pub fn apply_resize_prompt_sync_on_erase(&mut self, clear_full_line_or_below: bool) {
+        if self.is_alt_screen || !clear_full_line_or_below || !self.is_resize_burst_active() {
+            return;
+        }
+        let Some(anchor_abs) = self.grid.resize_anchor_abs_row else {
+            return;
+        };
+        let history = self.grid.scrollback.len();
+        if anchor_abs < history {
+            let clear_bot = self
+                .grid
+                .cursor
+                .y
+                .min(self.grid.height.saturating_sub(1));
+            self.grid
+                .clear_rows_range(0, clear_bot, self.current_fg, self.current_bg);
+            self.grid.cursor.y = 0;
+            self.min_cuu_y = Some(0);
+            return;
+        }
+        let anchor_y = (anchor_abs - history).min(self.grid.height.saturating_sub(1));
+        let cur_y = self.grid.cursor.y;
+        if cur_y >= anchor_y {
+            let clear_bot = cur_y.min(self.grid.height.saturating_sub(1));
+            self.grid
+                .clear_rows_range(anchor_y, clear_bot, self.current_fg, self.current_bg);
+            self.grid.cursor.y = anchor_y;
+            self.min_cuu_y = Some(anchor_y);
+        }
+    }
+
+    /// Realigns cursor and clears stale wrapped prompt rows when a shell emits
+    /// `OSC 133;A` to repaint an active prompt during a resize burst.
+    pub fn apply_resize_prompt_sync_on_osc133_a(&mut self) {
+        if !self.is_alt_screen
+            && self.semantic_zone != SemanticZone::Output
+            && self.is_resize_burst_active()
+            && let Some(p_abs) = self.grid.active_prompt_start_abs_row
+        {
+            let history = self.grid.scrollback.len();
+            let anchor_y = p_abs
+                .saturating_sub(history)
+                .min(self.grid.height.saturating_sub(1));
+            let clear_bot = self
+                .grid
+                .cursor
+                .y
+                .max(anchor_y)
+                .min(self.grid.height.saturating_sub(1));
+            self.grid
+                .clear_rows_range(anchor_y, clear_bot, self.current_fg, self.current_bg);
+            self.grid.cursor.y = anchor_y;
+            self.grid.cursor.x = 0;
+        }
+        self.min_cuu_y = None;
+    }
+
     pub fn resize(&mut self, cols: u32, rows: u32) {
         let new_w = (cols as usize).max(1);
         let new_h = (rows as usize).max(1);
@@ -875,6 +1016,16 @@ impl Terminal {
         crate::diagnostics::ResizeStats::record_terminal_resize();
 
         if normal_changed {
+            let width_changed = self.grid.width != new_w;
+            if !self.is_alt_screen && width_changed {
+                if !self.is_resize_burst_active() || self.grid.resize_anchor_abs_row.is_none() {
+                    self.grid.resize_anchor_abs_row =
+                        Some(self.active_line_or_prompt_start_abs_row());
+                }
+                self.last_width_resize_at = Some(std::time::Instant::now());
+                self.min_cuu_y = None;
+            }
+
             crate::diagnostics::ResizeStats::record_normal_grid_reflow();
             self.grid.resize(new_w as u32, new_h as u32);
         }
@@ -1864,5 +2015,209 @@ mod tests {
             0,
         );
         assert_eq!(dead_tilde.as_deref(), Some(&b"~"[..]));
+    }
+
+    fn collect_non_empty_rows(t: &Terminal) -> Vec<String> {
+        (0..t.grid.height)
+            .filter_map(|y| {
+                let s: String = (0..t.grid.width)
+                    .map(|x| t.grid.cells[y * t.grid.width + x].character)
+                    .collect();
+                let trimmed = s.trim_end().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_narrow_and_widen_bash_sigwinch_redraw_no_duplication() {
+        let mut term = Terminal::new(80, 24);
+        term.feed(b"previous output line\r\n");
+        let prompt_and_cmd =
+            b"user@host:~/some/long/directory/path$ echo 'this is a long command'";
+        term.feed(prompt_and_cmd);
+
+        // 1. Rapid coalesced narrow 80 -> 35 -> 25 before bash processes SIGWINCH
+        term.resize(35, 24);
+        term.resize(25, 24);
+        // Bash responds with \r\x1b[K\r<prompt+cmd>
+        term.feed(b"\r\x1b[K\r");
+        term.feed(prompt_and_cmd);
+
+        let at_25 = collect_non_empty_rows(&term);
+        assert_eq!(
+            at_25,
+            vec![
+                "previous output line",
+                "user@host:~/some/long/dir",
+                "ectory/path$ echo 'this i",
+                "s a long command'",
+            ]
+        );
+
+        // 2. Widen back 25 -> 80: bash sends 2x (\x1b[A\x1b[K) assuming old 3-row layout.
+        // Previous output line must NOT be erased!
+        term.resize(80, 24);
+        term.feed(b"\r\x1b[K\r\x1b[A\x1b[K\r\x1b[A\x1b[K\r");
+        term.feed(prompt_and_cmd);
+
+        let at_80 = collect_non_empty_rows(&term);
+        assert_eq!(
+            at_80,
+            vec![
+                "previous output line",
+                "user@host:~/some/long/directory/path$ echo 'this is a long command'",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_narrow_and_widen_fish_osc133_redraw_no_duplication() {
+        let mut term = Terminal::new(60, 24);
+        term.feed(b"prev command output\r\n");
+        let prompt = b"\x1b]133;A;click_events=1\x1b\\lnoxsian@sandbox ~/l/p/Velox (main)> \x1b]133;B\x1b\\";
+        let cmd = b"echo hello_world_this_is_a_very_long_command_line_for_testing_resize";
+        term.feed(prompt);
+        term.feed(cmd);
+
+        // At 60 cols: prompt+cmd is 2 rows (rel_y = 1). Narrow to 40 cols (3 rows, rel_y = 2).
+        term.resize(40, 24);
+        // Fish sends 1x \x1b[A (old rel_y=1) then OSC 133;A + prompt + cmd + \x1b[J
+        term.feed(b"\x1b[?2004l\r\r\x1b[A");
+        term.feed(prompt);
+        term.feed(cmd);
+        term.feed(b"\x1b[J\r\x1b[25C");
+
+        let at_40 = collect_non_empty_rows(&term);
+        assert_eq!(
+            at_40,
+            vec![
+                "prev command output",
+                "lnoxsian@sandbox ~/l/p/Velox (main)> ech",
+                "o hello_world_this_is_a_very_long_comman",
+                "d_line_for_testing_resize",
+            ]
+        );
+
+        // Narrow further 40 -> 30 (4 rows). Fish sends 2x \x1b[A then OSC 133;A.
+        term.resize(30, 24);
+        term.feed(b"\x1b[?2004l\r\r\x1b[A\x1b[A");
+        term.feed(prompt);
+        term.feed(cmd);
+        term.feed(b"\x1b[J\r\x1b[15C");
+
+        let at_30 = collect_non_empty_rows(&term);
+        assert_eq!(
+            at_30,
+            vec![
+                "prev command output",
+                "lnoxsian@sandbox ~/l/p/Velox (",
+                "main)> echo hello_world_this_i",
+                "s_a_very_long_command_line_for",
+                "_testing_resize",
+            ]
+        );
+
+        // Widen back 30 -> 80 (2 rows). Fish sends 3x \x1b[A then OSC 133;A.
+        // Previous command output must remain intact!
+        term.resize(80, 24);
+        term.feed(b"\x1b[?2004l\r\r\x1b[A\x1b[A\x1b[A");
+        term.feed(prompt);
+        term.feed(cmd);
+        term.feed(b"\x1b[J\r\x1b[25C");
+
+        let at_80 = collect_non_empty_rows(&term);
+        assert_eq!(
+            at_80,
+            vec![
+                "prev command output",
+                "lnoxsian@sandbox ~/l/p/Velox (main)> echo hello_world_this_is_a_very_long_comman",
+                "d_line_for_testing_resize",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_fish_rapid_resize_burst_stale_sigwinch() {
+        let mut term = Terminal::new(80, 24);
+        term.feed(b"prev command output\r\n");
+
+        let prompt = b"\x1b]133;A\x07lnoxsian@sandbox ~/l/p/Velox (main)> ";
+        let cmd = b"echo hello_world_this_is_a_very_long_command_line_for_testing_resize";
+        term.feed(prompt);
+        term.feed(cmd);
+
+        // Rapid burst resize 80 -> 36 -> 24 before any SIGWINCH output arrives.
+        term.resize(36, 24);
+        term.resize(24, 24);
+
+        // SIGWINCH #1 formatted for width 36 arrives on width 24 grid (len 104 -> 3 rows at 36 -> 2 CUU).
+        term.feed(b"\x1b[?2004l\r\r\x1b[A\x1b[A");
+        term.feed(prompt);
+        term.feed(cmd);
+        term.feed(b"\x1b[J\r\x1b[8C");
+
+        // SIGWINCH #2 formatted for width 24 arrives next (len 104 -> 5 rows at 24 -> 4 CUU).
+        term.feed(b"\x1b[?2004l\r\r\x1b[A\x1b[A\x1b[A\x1b[A");
+        term.feed(prompt);
+        term.feed(cmd);
+        term.feed(b"\x1b[J\r\x1b[8C");
+
+        let rows = collect_non_empty_rows(&term);
+        assert_eq!(rows[0], "prev command output");
+        let combined = rows[1..].concat();
+        assert_eq!(
+            combined,
+            "lnoxsian@sandbox ~/l/p/Velox (main)> echo hello_world_this_is_a_very_long_command_line_for_testing_resize"
+        );
+        assert_eq!(rows.len(), 6);
+    }
+
+    #[test]
+    fn test_bash_rapid_resize_burst_stale_sigwinch() {
+        let mut term = Terminal::new(80, 24);
+        term.feed(b"prev command output\r\n");
+
+        let line = b"user@host:~/velox$ echo some_fairly_long_bash_command_for_resize_burst_testing_12345";
+        term.feed(line);
+
+        // Rapid burst resize 80 -> 35 -> 25 before bash redraws arrive.
+        term.resize(35, 24);
+        term.resize(25, 24);
+
+        // SIGWINCH #1 formatted for width 35 (85 chars -> 3 rows -> 2x \r\x1b[A\x1b[K)
+        term.feed(b"\r\x1b[K\r\x1b[A\x1b[K\r\x1b[A\x1b[K");
+        term.feed(line);
+
+        // SIGWINCH #2 formatted for width 25 (85 chars -> 4 rows -> 3x \r\x1b[A\x1b[K)
+        term.feed(b"\r\x1b[K\r\x1b[A\x1b[K\r\x1b[A\x1b[K\r\x1b[A\x1b[K");
+        term.feed(line);
+
+        let rows = collect_non_empty_rows(&term);
+        assert_eq!(rows[0], "prev command output");
+        assert_eq!(rows[1..].concat(), std::str::from_utf8(line).unwrap());
+        assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn test_fish_empty_enter_clears_active_prompt_anchor() {
+        let mut term = Terminal::new(80, 24);
+        term.feed(b"\x1b]133;A\x07user@host ~> \x1b]133;B\x07");
+        assert!(term.grid.active_prompt_start_abs_row.is_some());
+
+        // User presses Enter on empty prompt: fish emits LF without 133;C / 133;D.
+        term.feed(b"\r\n");
+        assert_eq!(term.grid.active_prompt_start_abs_row, None);
+
+        // New prompt emitted via OSC 133;A
+        term.feed(b"\x1b]133;A\x07user@host ~> echo ok\x1b]133;B\x07");
+        assert_eq!(term.grid.active_prompt_start_abs_row, Some(1));
+
+        term.resize(15, 24);
+        let rows = collect_non_empty_rows(&term);
+        assert_eq!(
+            rows,
+            vec!["user@host ~>", "user@host ~> ec", "ho ok"]
+        );
     }
 }

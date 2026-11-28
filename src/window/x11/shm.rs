@@ -164,15 +164,72 @@ impl Drop for ShmSegmentGuard {
     }
 }
 
-/// Manages an X11 MIT-SHM shared memory segment or fallbacks to standard put_image.
-pub struct X11Framebuffer {
-    pub width: u32,
-    pub height: u32,
-    pub depth: u8,
+/// A single MIT-SHM shared memory slot for double-buffered X11 presentation.
+#[derive(Debug)]
+pub(crate) struct X11ShmSlot {
     pub(crate) shm_seg: Option<shm::Seg>,
     pub(crate) shm_id: i32,
     pub(crate) shm_addr: *mut u32,
     pub(crate) shm_capacity_bytes: usize,
+    pub(crate) has_complete_frame: bool,
+}
+
+impl Default for X11ShmSlot {
+    fn default() -> Self {
+        Self {
+            shm_seg: None,
+            shm_id: -1,
+            shm_addr: ptr::null_mut(),
+            shm_capacity_bytes: 0,
+            has_complete_frame: false,
+        }
+    }
+}
+
+impl X11ShmSlot {
+    fn cleanup(&mut self, conn: Option<&RustConnection>) {
+        if let Some(seg) = self.shm_seg.take()
+            && let Some(c) = conn
+        {
+            let _ = c.shm_detach(seg);
+        }
+        if !self.shm_addr.is_null() {
+            let ret = unsafe { libc::shmdt(self.shm_addr as *mut libc::c_void) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINVAL) {
+                    log::warn!("X11Framebuffer cleanup_shm libc::shmdt failed: {}", err);
+                }
+            }
+            self.shm_addr = ptr::null_mut();
+        }
+        if self.shm_id >= 0 {
+            let ret = unsafe { libc::shmctl(self.shm_id, libc::IPC_RMID, ptr::null_mut()) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINVAL) {
+                    log::warn!(
+                        "X11Framebuffer cleanup_shm libc::shmctl IPC_RMID failed for id {}: {}",
+                        self.shm_id,
+                        err
+                    );
+                }
+            }
+            self.shm_id = -1;
+        }
+        self.shm_capacity_bytes = 0;
+        self.has_complete_frame = false;
+    }
+}
+
+/// Manages a double-buffered X11 MIT-SHM shared memory ring or falls back to standard put_image.
+pub struct X11Framebuffer {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u8,
+    pub(crate) slots: [X11ShmSlot; 2],
+    pub(crate) active_slot: usize,
+    pub(crate) shm_verified: bool,
     pub pixel_count: usize,
     pub buffer: Vec<u32>,
     pub(crate) has_shm: bool,
@@ -185,15 +242,24 @@ impl X11Framebuffer {
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .is_some();
+        Self::with_shm_support(conn, width, height, depth, has_shm)
+    }
+
+    pub fn with_shm_support(
+        conn: &RustConnection,
+        width: u32,
+        height: u32,
+        depth: u8,
+        has_shm: bool,
+    ) -> Self {
 
         let mut fb = Self {
             width: 0,
             height: 0,
             depth,
-            shm_seg: None,
-            shm_id: -1,
-            shm_addr: ptr::null_mut(),
-            shm_capacity_bytes: 0,
+            slots: [X11ShmSlot::default(), X11ShmSlot::default()],
+            active_slot: 0,
+            shm_verified: false,
             pixel_count: 0,
             buffer: Vec::new(),
             has_shm,
@@ -222,17 +288,80 @@ impl X11Framebuffer {
             width: layout.width,
             height: layout.height,
             depth,
-            shm_seg: None,
-            shm_id: -1,
-            shm_addr: ptr::null_mut(),
-            shm_capacity_bytes: 0,
+            slots: [X11ShmSlot::default(), X11ShmSlot::default()],
+            active_slot: 0,
+            shm_verified: false,
             pixel_count: layout.pixel_count,
             buffer,
             has_shm: false,
         })
     }
 
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn active_shm_seg(&self) -> Option<shm::Seg> {
+        self.slots[self.active_slot].shm_seg
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn active_shm_capacity_bytes(&self) -> usize {
+        self.slots[self.active_slot].shm_capacity_bytes
+    }
+
+    #[inline(always)]
+    pub(crate) fn active_slot_has_complete_frame(&self) -> bool {
+        if self.has_shm && self.slots[self.active_slot].shm_seg.is_some() {
+            self.slots[self.active_slot].has_complete_frame
+        } else {
+            !self.buffer.is_empty()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_active_slot_complete_frame(&mut self, complete: bool) {
+        if self.has_shm {
+            self.slots[self.active_slot].has_complete_frame = complete;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_other_slot_stale(&mut self) {
+        if self.has_shm {
+            self.slots[1 - self.active_slot].has_complete_frame = false;
+        }
+    }
+
+    /// Releases the inactive back-buffer SHM segment to cut shared memory usage in half when idle/unfocused.
+    pub(crate) fn release_inactive_slot(&mut self, conn: &RustConnection) {
+        if self.has_shm {
+            self.slots[1 - self.active_slot].cleanup(Some(conn));
+        }
+    }
+
+    /// Advances to the back SHM buffer slot before writing a new frame and ensures it matches `(width, height)`.
+    pub(crate) fn prepare_next_slot(
+        &mut self,
+        conn: &RustConnection,
+        width: u32,
+        height: u32,
+    ) -> Result<(), X11BufferError> {
+        if self.has_shm {
+            self.active_slot = 1 - self.active_slot;
+        }
+        self.ensure_active_slot_size(conn, width, height)
+    }
+
     pub fn resize(
+        &mut self,
+        conn: &RustConnection,
+        width: u32,
+        height: u32,
+    ) -> Result<(), X11BufferError> {
+        self.ensure_active_slot_size(conn, width, height)
+    }
+
+    fn ensure_active_slot_size(
         &mut self,
         conn: &RustConnection,
         width: u32,
@@ -250,23 +379,28 @@ impl X11Framebuffer {
             }
         };
 
-        if self.width == layout.width && self.height == layout.height {
-            return Ok(());
-        }
+        let slot_idx = self.active_slot;
 
-        // If existing SHM segment fits and isn't >2x oversized for the new dimensions, retain it.
+        // If existing SHM segment in this slot fits and isn't >2x oversized, retain it.
         if self.has_shm
-            && self.shm_seg.is_some()
-            && layout.num_bytes <= self.shm_capacity_bytes
-            && self.shm_capacity_bytes <= layout.alloc_bytes.saturating_mul(2)
+            && self.slots[slot_idx].shm_seg.is_some()
+            && layout.num_bytes <= self.slots[slot_idx].shm_capacity_bytes
+            && self.slots[slot_idx].shm_capacity_bytes <= layout.alloc_bytes.saturating_mul(2)
         {
+            if self.width != layout.width || self.height != layout.height {
+                self.slots[slot_idx].has_complete_frame = false;
+            }
             self.width = layout.width;
             self.height = layout.height;
             self.pixel_count = layout.pixel_count;
             return Ok(());
         }
 
-        self.cleanup_shm(conn);
+        if !self.has_shm && self.width == layout.width && self.height == layout.height {
+            return Ok(());
+        }
+
+        self.slots[slot_idx].cleanup(Some(conn));
 
         let mut shm_success = false;
         if self.has_shm {
@@ -290,22 +424,31 @@ impl X11Framebuffer {
                     guard.addr = addr;
 
                     if let Ok(seg) = conn.generate_id() {
-                        let attach_res = conn
-                            .shm_attach(seg, shm_id as u32, false)
-                            .map_err(|e| e.to_string())
-                            .and_then(|cookie| cookie.check().map_err(|e| e.to_string()));
+                        let attach_res = if !self.shm_verified {
+                            conn.shm_attach(seg, shm_id as u32, false)
+                                .map_err(|e| e.to_string())
+                                .and_then(|cookie| cookie.check().map_err(|e| e.to_string()))
+                        } else {
+                            conn.shm_attach(seg, shm_id as u32, false)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        };
 
                         match attach_res {
                             Ok(_) => {
-                                let _ = conn.flush();
-                                // Disarm guard: successfully attached and verified
+                                if !self.shm_verified {
+                                    let _ = conn.flush();
+                                    self.shm_verified = true;
+                                }
+                                // Disarm guard: successfully attached
                                 guard.shm_id = -1;
                                 guard.addr = ptr::null_mut();
 
-                                self.shm_seg = Some(seg);
-                                self.shm_id = shm_id;
-                                self.shm_addr = addr as *mut u32;
-                                self.shm_capacity_bytes = layout.alloc_bytes;
+                                self.slots[slot_idx].shm_seg = Some(seg);
+                                self.slots[slot_idx].shm_id = shm_id;
+                                self.slots[slot_idx].shm_addr = addr as *mut u32;
+                                self.slots[slot_idx].shm_capacity_bytes = layout.alloc_bytes;
+                                self.slots[slot_idx].has_complete_frame = false;
                                 self.width = layout.width;
                                 self.height = layout.height;
                                 self.pixel_count = layout.pixel_count;
@@ -316,7 +459,7 @@ impl X11Framebuffer {
                                     "X11 shm_attach failed: {e}. Disabling SHM and falling back to heap buffer."
                                 );
                                 self.has_shm = false;
-                                // guard will drop here and clean up addr & shm_id exactly once
+                                self.cleanup_shm(conn);
                             }
                         }
                     } else {
@@ -336,7 +479,7 @@ impl X11Framebuffer {
         }
 
         if !shm_success {
-            self.shm_capacity_bytes = 0;
+            self.slots[slot_idx].shm_capacity_bytes = 0;
             self.buffer.clear();
             if self.buffer.try_reserve_exact(layout.pixel_count).is_err() {
                 return Err(X11BufferError::AllocationFailed(
@@ -354,8 +497,9 @@ impl X11Framebuffer {
 
     #[inline(always)]
     pub fn pixels_mut(&mut self) -> &mut [u32] {
-        if !self.shm_addr.is_null() {
-            unsafe { std::slice::from_raw_parts_mut(self.shm_addr, self.pixel_count) }
+        let slot = &self.slots[self.active_slot];
+        if !slot.shm_addr.is_null() {
+            unsafe { std::slice::from_raw_parts_mut(slot.shm_addr, self.pixel_count) }
         } else {
             &mut self.buffer
         }
@@ -405,7 +549,7 @@ impl X11Framebuffer {
             return;
         };
 
-        if let Some(seg) = self.shm_seg {
+        if let Some(seg) = self.slots[self.active_slot].shm_seg {
             let _ = conn.shm_put_image(
                 drawable,
                 gc,
@@ -464,62 +608,16 @@ impl X11Framebuffer {
     }
 
     fn cleanup_shm(&mut self, conn: &RustConnection) {
-        if let Some(seg) = self.shm_seg.take() {
-            let _ = conn.shm_detach(seg);
+        for slot in &mut self.slots {
+            slot.cleanup(Some(conn));
         }
-        if !self.shm_addr.is_null() {
-            let ret = unsafe { libc::shmdt(self.shm_addr as *mut libc::c_void) };
-            if ret < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::EINVAL) {
-                    log::warn!("X11Framebuffer cleanup_shm libc::shmdt failed: {}", err);
-                }
-            }
-            self.shm_addr = ptr::null_mut();
-        }
-        if self.shm_id >= 0 {
-            let ret = unsafe { libc::shmctl(self.shm_id, libc::IPC_RMID, ptr::null_mut()) };
-            if ret < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::EINVAL) {
-                    log::warn!(
-                        "X11Framebuffer cleanup_shm libc::shmctl IPC_RMID failed for id {}: {}",
-                        self.shm_id,
-                        err
-                    );
-                }
-            }
-            self.shm_id = -1;
-        }
-        self.shm_capacity_bytes = 0;
     }
 }
 
 impl Drop for X11Framebuffer {
     fn drop(&mut self) {
-        if !self.shm_addr.is_null() {
-            let ret = unsafe { libc::shmdt(self.shm_addr as *mut libc::c_void) };
-            if ret < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::EINVAL) {
-                    log::warn!("X11Framebuffer drop libc::shmdt failed: {}", err);
-                }
-            }
-            self.shm_addr = ptr::null_mut();
-        }
-        if self.shm_id >= 0 {
-            let ret = unsafe { libc::shmctl(self.shm_id, libc::IPC_RMID, ptr::null_mut()) };
-            if ret < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::EINVAL) {
-                    log::warn!(
-                        "X11Framebuffer drop libc::shmctl IPC_RMID failed for id {}: {}",
-                        self.shm_id,
-                        err
-                    );
-                }
-            }
-            self.shm_id = -1;
+        for slot in &mut self.slots {
+            slot.cleanup(None);
         }
     }
 }

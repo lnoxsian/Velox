@@ -18,6 +18,9 @@ pub struct LoadedCursor {
 
 pub struct WaylandCursorManager {
     pub cursor_surface: wl_surface::WlSurface,
+    pub shm: wl_shm::WlShm,
+    pub qh: QueueHandle<WaylandState>,
+    pub theme_and_size: Option<(String, u32)>,
     pub cursors: HashMap<CursorIcon, LoadedCursor>,
     pub active_icon: CursorIcon,
 }
@@ -29,73 +32,71 @@ impl WaylandCursorManager {
         qh: &QueueHandle<WaylandState>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let cursor_surface = compositor.create_surface(qh, ());
-        let (theme_name, target_size) = detect_cursor_theme_and_size();
-
-        let icons = [
-            (
-                CursorIcon::Default,
-                &["left_ptr", "default", "arrow", "top_left_arrow"][..],
-            ),
-            (CursorIcon::Text, &["xterm", "text", "ibeam"][..]),
-            (
-                CursorIcon::Pointer,
-                &["pointer", "pointing_hand", "hand2", "hand1"][..],
-            ),
-            (
-                CursorIcon::ColResize,
-                &[
-                    "col-resize",
-                    "sb_h_double_arrow",
-                    "ew-resize",
-                    "h_double_arrow",
-                    "split_h",
-                ][..],
-            ),
-            (
-                CursorIcon::RowResize,
-                &[
-                    "row-resize",
-                    "sb_v_double_arrow",
-                    "ns-resize",
-                    "v_double_arrow",
-                    "split_v",
-                ][..],
-            ),
-        ];
-
-        let mut cursors = HashMap::new();
-
-        for (icon, aliases) in icons {
-            let loaded = load_cursor_image(&theme_name, aliases, target_size)
-                .unwrap_or_else(|| create_fallback_cursor(icon));
-
-            if let Ok(mut shm_buf) = WaylandShmBuffer::new(shm, qh, loaded.width, loaded.height) {
-                let dest = shm_buf.pixels_mut();
-                let copy_len = dest.len().min(loaded.pixels.len());
-                dest[..copy_len].copy_from_slice(&loaded.pixels[..copy_len]);
-
-                cursors.insert(
-                    icon,
-                    LoadedCursor {
-                        buffer: shm_buf,
-                        width: loaded.width,
-                        height: loaded.height,
-                        hotspot_x: loaded.hotspot_x,
-                        hotspot_y: loaded.hotspot_y,
-                    },
-                );
-            }
-        }
-
         Ok(Self {
             cursor_surface,
-            cursors,
+            shm: shm.clone(),
+            qh: qh.clone(),
+            theme_and_size: None,
+            cursors: HashMap::new(),
             active_icon: CursorIcon::Default,
         })
     }
 
+    fn ensure_cursor(&mut self, icon: CursorIcon) {
+        if self.cursors.contains_key(&icon) {
+            return;
+        }
+        let (theme_name, target_size) = self
+            .theme_and_size
+            .get_or_insert_with(detect_cursor_theme_and_size)
+            .clone();
+
+        let aliases: &[&str] = match icon {
+            CursorIcon::Default => &["left_ptr", "default", "arrow", "top_left_arrow"],
+            CursorIcon::Text => &["xterm", "text", "ibeam"],
+            CursorIcon::Pointer => &["pointer", "pointing_hand", "hand2", "hand1"],
+            CursorIcon::ColResize => &[
+                "col-resize",
+                "sb_h_double_arrow",
+                "ew-resize",
+                "h_double_arrow",
+                "split_h",
+            ],
+            CursorIcon::RowResize => &[
+                "row-resize",
+                "sb_v_double_arrow",
+                "ns-resize",
+                "v_double_arrow",
+                "split_v",
+            ],
+        };
+
+        let loaded = load_cursor_image(&theme_name, aliases, target_size)
+            .unwrap_or_else(|| create_fallback_cursor(icon));
+
+        if let Ok(mut shm_buf) =
+            WaylandShmBuffer::new(&self.shm, &self.qh, loaded.width, loaded.height)
+        {
+            let dest = shm_buf.pixels_mut();
+            let copy_len = dest.len().min(loaded.pixels.len());
+            dest[..copy_len].copy_from_slice(&loaded.pixels[..copy_len]);
+
+            self.cursors.insert(
+                icon,
+                LoadedCursor {
+                    buffer: shm_buf,
+                    width: loaded.width,
+                    height: loaded.height,
+                    hotspot_x: loaded.hotspot_x,
+                    hotspot_y: loaded.hotspot_y,
+                },
+            );
+        }
+    }
+
     pub fn apply_cursor(&mut self, serial: u32, icon: CursorIcon, pointer: &wl_pointer::WlPointer) {
         self.active_icon = icon;
+        self.ensure_cursor(icon);
         if let Some(cursor) = self.cursors.get(&icon) {
             self.cursor_surface
                 .attach(Some(&cursor.buffer.buffer), 0, 0);

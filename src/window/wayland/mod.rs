@@ -14,7 +14,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
@@ -24,20 +24,23 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 fn resolve_wayland_app_id() -> &'static str {
-    if std::path::Path::new("/usr/share/applications/io.github.lnoxsian.Velox.desktop").exists()
-        || std::path::Path::new("/usr/local/share/applications/io.github.lnoxsian.Velox.desktop")
-            .exists()
-    {
-        return CANONICAL_APP_ID;
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && std::path::PathBuf::from(home)
-            .join(".local/share/applications/io.github.lnoxsian.Velox.desktop")
-            .exists()
-    {
-        return CANONICAL_APP_ID;
-    }
-    CANONICAL_WM_CLASS_INSTANCE
+    static APP_ID: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    APP_ID.get_or_init(|| {
+        if std::path::Path::new("/usr/share/applications/io.github.lnoxsian.Velox.desktop").exists()
+            || std::path::Path::new("/usr/local/share/applications/io.github.lnoxsian.Velox.desktop")
+                .exists()
+        {
+            return CANONICAL_APP_ID;
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && std::path::PathBuf::from(home)
+                .join(".local/share/applications/io.github.lnoxsian.Velox.desktop")
+                .exists()
+        {
+            return CANONICAL_APP_ID;
+        }
+        CANONICAL_WM_CLASS_INSTANCE
+    })
 }
 
 pub struct WaylandState {
@@ -64,6 +67,8 @@ pub struct WaylandState {
     pub buffer_pool: WaylandBufferPool,
     pub has_deferred_frame: bool,
     pub deferred_damage: Option<crate::window::DamageRect>,
+    pub frame_callback_pending: bool,
+    pub frame_callback_sent_at: Option<Instant>,
     pub width: u32,
     pub height: u32,
     pub configured: bool,
@@ -123,6 +128,8 @@ impl WaylandState {
             buffer_pool: WaylandBufferPool::new(3),
             has_deferred_frame: false,
             deferred_damage: None,
+            frame_callback_pending: false,
+            frame_callback_sent_at: None,
             width: width.max(1),
             height: height.max(1),
             configured: false,
@@ -477,6 +484,9 @@ impl WaylandWindow {
             dest[..copy_len].copy_from_slice(&src_pixels[..copy_len]);
 
             if let Some(surface) = &self.state.surface {
+                let _ = surface.frame(&self.qh, ());
+                self.state.frame_callback_pending = true;
+                self.state.frame_callback_sent_at = Some(Instant::now());
                 surface.attach(Some(&wl_buf_clone), 0, 0);
                 surface.damage_buffer(0, damaged_y as i32, width as i32, damaged_h as i32);
                 surface.commit();
@@ -495,6 +505,9 @@ impl WaylandWindow {
             }
 
             if let Some(surface) = &self.state.surface {
+                let _ = surface.frame(&self.qh, ());
+                self.state.frame_callback_pending = true;
+                self.state.frame_callback_sent_at = Some(Instant::now());
                 surface.attach(Some(&wl_buf_clone), 0, 0);
                 surface.damage_buffer(0, 0, width as i32, height as i32);
                 surface.commit();
@@ -502,6 +515,22 @@ impl WaylandWindow {
         }
 
         self.state.buffer_pool.submit(&buffer_id);
+        let _ = self.conn.flush();
+    }
+
+    #[inline]
+    pub fn is_frame_pacing_blocked(&self) -> bool {
+        if !self.state.frame_callback_pending {
+            return false;
+        }
+        match self.state.frame_callback_sent_at {
+            Some(sent_at) => sent_at.elapsed() < Duration::from_millis(50),
+            None => false,
+        }
+    }
+
+    pub fn release_memory(&mut self) {
+        self.state.buffer_pool.release_recycled_pools();
         let _ = self.conn.flush();
     }
 
@@ -726,6 +755,22 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.frame_callback_pending = false;
+            state.frame_callback_sent_at = None;
+        }
     }
 }
 

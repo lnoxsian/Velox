@@ -82,6 +82,8 @@ pub struct FallbackManager {
     pub resident_bytes: usize,
     pub max_fallback_fonts: usize,
     pub max_fallback_bytes: usize,
+    cached_fallbacks_loaded: bool,
+    cached_candidates: Vec<crate::font::cache::CachedFallbackEntry>,
 }
 
 impl Default for FallbackManager {
@@ -126,6 +128,8 @@ impl FallbackManager {
             resident_bytes: 0,
             max_fallback_fonts: MAX_FALLBACK_FONTS,
             max_fallback_bytes: MAX_FALLBACK_BYTES,
+            cached_fallbacks_loaded: false,
+            cached_candidates: Vec::new(),
         }
     }
 
@@ -139,6 +143,8 @@ impl FallbackManager {
             resident_bytes: 0,
             max_fallback_fonts: MAX_FALLBACK_FONTS,
             max_fallback_bytes: MAX_FALLBACK_BYTES,
+            cached_fallbacks_loaded: true,
+            cached_candidates: Vec::new(),
         }
     }
 
@@ -152,6 +158,8 @@ impl FallbackManager {
             resident_bytes: 0,
             max_fallback_fonts: MAX_FALLBACK_FONTS,
             max_fallback_bytes: MAX_FALLBACK_BYTES,
+            cached_fallbacks_loaded: true,
+            cached_candidates: Vec::new(),
         }
     }
 
@@ -218,6 +226,9 @@ impl FallbackManager {
         self.loaded_paths.shrink_to_fit();
         self.missing_chars.clear();
         self.missing_chars.shrink_to_fit();
+        self.cached_fallbacks_loaded = false;
+        self.cached_candidates.clear();
+        self.cached_candidates.shrink_to_fit();
     }
 
     /// Evict fallback fonts that have not been accessed within `max_idle`.
@@ -242,18 +253,22 @@ impl FallbackManager {
         evicted_count
     }
 
-    fn insert_fallback(
+    fn insert_fallback_with_cache(
         &mut self,
         path: PathBuf,
         face_index: u32,
         font: FontArc,
         storage: Arc<FontStorage>,
+        record_cache: bool,
     ) -> usize {
         self.usage_counter = self.usage_counter.wrapping_add(1);
         let byte_size = storage.len();
         self.resident_bytes += byte_size;
 
         let has_color_png = font_has_color_bitmap_tables(storage.as_bytes());
+        if record_cache {
+            crate::font::cache::FallbackCache::record_entry(&path, face_index, has_color_png);
+        }
 
         self.loaded_paths.insert(path.clone());
         self.fallbacks.push(FallbackFont {
@@ -272,6 +287,16 @@ impl FallbackManager {
         self.prune_to_budget();
 
         self.fallbacks.len().saturating_sub(1)
+    }
+
+    fn insert_fallback(
+        &mut self,
+        path: PathBuf,
+        face_index: u32,
+        font: FontArc,
+        storage: Arc<FontStorage>,
+    ) -> usize {
+        self.insert_fallback_with_cache(path, face_index, font, storage, true)
     }
 
     pub fn find_fallback_for_char(&mut self, c: char) -> Option<usize> {
@@ -305,6 +330,59 @@ impl FallbackManager {
         // 2. Check if char is known to be missing across all system fonts
         if self.missing_chars.contains(&c) {
             return None;
+        }
+
+        // 2.5 Check persistent FallbackCache entries via direct mmap (avoids loading fontdb on cold boot)
+        if !self.cached_fallbacks_loaded {
+            self.cached_fallbacks_loaded = true;
+            self.cached_candidates = crate::font::cache::FallbackCache::load();
+        }
+        if !self.cached_candidates.is_empty() {
+            let candidates = std::mem::take(&mut self.cached_candidates);
+            let mut matched_idx = None;
+            for entry in &candidates {
+                if self.loaded_paths.contains(&entry.face.path) {
+                    continue;
+                }
+                if emoji && !entry.is_color_bitmap {
+                    continue;
+                }
+                if let Ok(storage) = FontStorage::from_file(&entry.face.path).map(Arc::new)
+                    && let Ok(font) = create_font_arc(Arc::clone(&storage), entry.face.face_index)
+                {
+                    let gid = font.glyph_id(c);
+                    if gid.0 != 0 {
+                        if emoji {
+                            let is_png = owned_ttf_parser::Face::parse(
+                                storage.as_bytes(),
+                                entry.face.face_index,
+                            )
+                            .is_ok_and(|face_parsed| {
+                                face_parsed
+                                    .glyph_raster_image(owned_ttf_parser::GlyphId(gid.0), 32)
+                                    .is_some_and(|img| {
+                                        img.format == owned_ttf_parser::RasterImageFormat::PNG
+                                    })
+                            });
+                            if !is_png {
+                                continue;
+                            }
+                        }
+                        matched_idx = Some(self.insert_fallback_with_cache(
+                            entry.face.path.clone(),
+                            entry.face.face_index,
+                            font,
+                            storage,
+                            false,
+                        ));
+                        break;
+                    }
+                }
+            }
+            self.cached_candidates = candidates;
+            if matched_idx.is_some() {
+                return matched_idx;
+            }
         }
 
         let db = self.ensure_db();

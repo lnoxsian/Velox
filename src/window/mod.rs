@@ -270,12 +270,43 @@ impl PlatformWindow {
     }
 
     #[inline]
+    pub fn finish_deferred_init(&mut self) {
+        if let Self::X11(w) = self {
+            w.finish_deferred_init();
+        }
+    }
+
+    #[inline]
     pub fn flush(&self) {
         match self {
             Self::X11(w) => w.flush(),
             Self::Wayland(w) => {
                 let _ = w.conn.flush();
             }
+            Self::Dummy { .. } => {}
+        }
+    }
+
+    #[inline]
+    pub fn ack_sync_if_idle(&self) {
+        if let Self::X11(w) = self {
+            w.ack_pending_sync();
+        }
+    }
+
+    #[inline]
+    pub fn is_frame_pacing_blocked(&self) -> bool {
+        match self {
+            Self::Wayland(w) => w.is_frame_pacing_blocked(),
+            Self::X11(_) | Self::Dummy { .. } => false,
+        }
+    }
+
+    #[inline]
+    pub fn release_memory(&mut self) {
+        match self {
+            Self::X11(w) => w.release_memory(),
+            Self::Wayland(w) => w.release_memory(),
             Self::Dummy { .. } => {}
         }
     }

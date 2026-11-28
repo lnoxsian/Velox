@@ -78,6 +78,12 @@ impl DamageTracker {
         let r = rows.max(1);
         self.dirty_rows.resize(r, true);
         self.row_damage.resize(r, RowDamage::full());
+        if !self.full_redraw {
+            self.dirty_rows.fill(true);
+            for rd in &mut self.row_damage {
+                *rd = RowDamage::full();
+            }
+        }
         self.full_redraw = true;
         self.dirty_indices.clear();
         self.scrolled_lines = 0;
@@ -116,13 +122,15 @@ impl DamageTracker {
 
     #[inline(always)]
     pub fn mark_all(&mut self) {
-        self.full_redraw = true;
-        self.dirty_rows.fill(true);
-        self.dirty_indices.clear();
-        self.scrolled_lines = 0;
-        for rd in &mut self.row_damage {
-            *rd = RowDamage::full();
+        if !self.full_redraw {
+            self.full_redraw = true;
+            self.dirty_rows.fill(true);
+            self.dirty_indices.clear();
+            for rd in &mut self.row_damage {
+                *rd = RowDamage::full();
+            }
         }
+        self.scrolled_lines = 0;
     }
 
     #[inline(always)]

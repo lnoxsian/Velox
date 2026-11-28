@@ -69,12 +69,20 @@ pub fn send_ipc_message(msg: &IpcMessage) -> Result<IpcResponse, String> {
 }
 
 pub fn send_ipc_message_to(path: &Path, msg: &IpcMessage) -> Result<IpcResponse, String> {
+    send_ipc_message_to_with_timeout(path, msg, Duration::from_secs(2))
+}
+
+pub fn send_ipc_message_to_with_timeout(
+    path: &Path,
+    msg: &IpcMessage,
+    timeout: Duration,
+) -> Result<IpcResponse, String> {
     let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
+        .set_write_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
 
     let payload = bincode::serialize(msg).map_err(|e| e.to_string())?;
@@ -140,9 +148,11 @@ pub fn start_ipc_server_at(
     proxy: EventLoopProxy,
     path: PathBuf,
 ) -> Result<IpcListenerHandle, String> {
-    // Check if a stale socket exists
+    // Check if a stale socket exists (use short 100ms timeout so a hung socket never stalls boot)
     if path.exists() {
-        if send_ipc_message_to(&path, &IpcMessage::Ping).is_ok() {
+        if send_ipc_message_to_with_timeout(&path, &IpcMessage::Ping, Duration::from_millis(100))
+            .is_ok()
+        {
             return Err("An active Velox IPC server is already running.".to_string());
         } else {
             // Remove stale socket

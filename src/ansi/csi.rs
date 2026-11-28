@@ -131,6 +131,7 @@ pub fn handle_csi(
             // Repeat Preceding Character (ECMA-48 REP)
             let n = params.first().copied().unwrap_or(1).max(1) as usize;
             if let Some(c) = terminal.last_char {
+                terminal.on_printable_output();
                 let fg = terminal.current_fg;
                 let bg = terminal.current_bg;
                 let uc = terminal.current_underline_color;
@@ -217,16 +218,22 @@ pub fn handle_csi(
         b'A' => {
             // Cursor Up
             let n = params.first().copied().unwrap_or(1) as usize;
-            let min_y = if terminal.origin_mode {
+            let mut min_y = if terminal.origin_mode {
                 terminal.active_grid().scroll_region_top
             } else {
                 0
             };
+            if !terminal.is_alt_screen
+                && let Some(floor_y) = terminal.min_cuu_y
+            {
+                min_y = min_y.max(floor_y);
+            }
             let active = terminal.active_grid_mut();
             active.cursor.y = active.cursor.y.saturating_sub(n).max(min_y);
         }
         b'B' => {
             // Cursor Down
+            terminal.disarm_resize_prompt_sync();
             let n = params.first().copied().unwrap_or(1) as usize;
             let max_y = if terminal.origin_mode {
                 terminal.active_grid().scroll_region_bottom
@@ -295,6 +302,7 @@ pub fn handle_csi(
         }
         b'H' | b'f' => {
             // Cursor Position
+            terminal.disarm_resize_prompt_sync();
             let r = params.first().copied().unwrap_or(1).saturating_sub(1) as usize;
             let c = params.get(1).copied().unwrap_or(1).saturating_sub(1) as usize;
             let origin_mode = terminal.origin_mode;
@@ -309,6 +317,15 @@ pub fn handle_csi(
         b'J' => {
             // Erase Display
             let mode = params.first().copied().unwrap_or(0) as u8;
+            if mode == 0 {
+                if terminal.last_width_resize_at.is_some() && !terminal.is_alt_screen {
+                    let active = terminal.active_grid();
+                    let cur_x = active.cursor.x.min(active.width.saturating_sub(1));
+                    terminal.apply_resize_prompt_sync_on_erase(cur_x == 0);
+                }
+            } else if mode == 2 || mode == 3 {
+                terminal.disarm_resize_prompt_sync();
+            }
             let fg = terminal.current_fg;
             let bg = terminal.current_bg;
             terminal.active_grid_mut().erase_display(mode, fg, bg);
@@ -316,6 +333,11 @@ pub fn handle_csi(
         b'K' => {
             // Erase Line
             let mode = params.first().copied().unwrap_or(0) as u8;
+            if terminal.last_width_resize_at.is_some() && !terminal.is_alt_screen {
+                let active = terminal.active_grid();
+                let cur_x = active.cursor.x.min(active.width.saturating_sub(1));
+                terminal.apply_resize_prompt_sync_on_erase(mode == 2 || (mode == 0 && cur_x == 0));
+            }
             let fg = terminal.current_fg;
             let bg = terminal.current_bg;
             terminal.active_grid_mut().erase_line(mode, fg, bg);
@@ -487,6 +509,7 @@ pub fn handle_csi(
                 }
             } else {
                 // Set Scroll Margins (DECSTBM)
+                terminal.disarm_resize_prompt_sync();
                 let top = params.first().copied().unwrap_or(0) as usize;
                 let bottom = params.get(1).copied().unwrap_or(0) as usize;
                 terminal.active_grid_mut().set_scroll_region(top, bottom);
@@ -503,12 +526,14 @@ pub fn handle_csi(
         }
         b'S' => {
             // Scroll Up (Pan Up)
+            terminal.disarm_resize_prompt_sync();
             let delta = params.first().copied().unwrap_or(1).max(1);
             let bg = terminal.current_bg;
             terminal.active_grid_mut().scroll(delta as i32, bg);
         }
         b'T' => {
             // Scroll Down (Pan Down)
+            terminal.disarm_resize_prompt_sync();
             let delta = params.first().copied().unwrap_or(1).max(1);
             let bg = terminal.current_bg;
             terminal.active_grid_mut().scroll_down(delta as usize, bg);
@@ -601,6 +626,7 @@ pub fn handle_csi(
         }
         b'd' => {
             // Vertical Line Position Absolute (VPA)
+            terminal.disarm_resize_prompt_sync();
             let row = params.first().copied().unwrap_or(1).saturating_sub(1) as usize;
             let origin_mode = terminal.origin_mode;
             let active = terminal.active_grid_mut();
@@ -612,6 +638,7 @@ pub fn handle_csi(
         }
         b'E' => {
             // Cursor Next Line (CNL)
+            terminal.disarm_resize_prompt_sync();
             let n = params.first().copied().unwrap_or(1) as usize;
             let active = terminal.active_grid_mut();
             active.cursor.y = (active.cursor.y + n).min(active.height.saturating_sub(1));
@@ -619,6 +646,7 @@ pub fn handle_csi(
         }
         b'F' => {
             // Cursor Previous Line (CPL)
+            terminal.disarm_resize_prompt_sync();
             let n = params.first().copied().unwrap_or(1) as usize;
             let active = terminal.active_grid_mut();
             active.cursor.y = active.cursor.y.saturating_sub(n);
@@ -647,6 +675,7 @@ pub fn handle_csi(
         }
         b'L' => {
             // Insert Line (IL)
+            terminal.disarm_resize_prompt_sync();
             let n = params.first().copied().unwrap_or(1) as usize;
             let fg = terminal.current_fg;
             let bg = terminal.current_bg;
@@ -654,6 +683,7 @@ pub fn handle_csi(
         }
         b'M' => {
             // Delete Line (DL)
+            terminal.disarm_resize_prompt_sync();
             let n = params.first().copied().unwrap_or(1) as usize;
             let fg = terminal.current_fg;
             let bg = terminal.current_bg;

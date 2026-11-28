@@ -131,6 +131,8 @@ pub struct Grid {
     pub insert_mode: bool,
     pub saved_origin_mode: bool,
     pub saved_auto_wrap: bool,
+    pub active_prompt_start_abs_row: Option<usize>,
+    pub resize_anchor_abs_row: Option<usize>,
 }
 
 /// Compact bitset representing horizontal tab stops for up to 1024 terminal columns.
@@ -338,6 +340,8 @@ impl Grid {
             insert_mode: false,
             saved_origin_mode: false,
             saved_auto_wrap: true,
+            active_prompt_start_abs_row: None,
+            resize_anchor_abs_row: None,
         }
     }
 
@@ -387,6 +391,8 @@ impl Grid {
             insert_mode: false,
             saved_origin_mode: false,
             saved_auto_wrap: true,
+            active_prompt_start_abs_row: None,
+            resize_anchor_abs_row: None,
         }
     }
 
@@ -432,6 +438,8 @@ impl Grid {
         self.current_hyperlink = None;
         self.row_offset = 0;
         self.scroll_offset = 0;
+        self.active_prompt_start_abs_row = None;
+        self.resize_anchor_abs_row = None;
     }
 
     #[inline(always)]
@@ -1300,10 +1308,45 @@ impl Grid {
             }
             _ => {}
         }
-        if (mode == 2 || (mode == 0 && cur_x == 0)) && physical_y < self.row_wrapped.len() {
-            self.row_wrapped[physical_y] = false;
+        if mode == 2 || (mode == 0 && cur_x == 0) {
+            if physical_y < self.row_wrapped.len() {
+                self.row_wrapped[physical_y] = false;
+            }
+            if self.cursor.y > 0 {
+                let prev_phys_y = self.physical_row(self.cursor.y - 1);
+                if prev_phys_y < self.row_wrapped.len() {
+                    self.row_wrapped[prev_phys_y] = false;
+                }
+            }
         }
         self.damage.mark_dirty(self.cursor.y);
+    }
+
+    /// Clears a contiguous inclusive range of display rows and disconnects line wrap state.
+    pub fn clear_rows_range(&mut self, top_y: usize, bottom_y: usize, fg: Color, bg: Color) {
+        if self.width == 0 || self.height == 0 || top_y > bottom_y {
+            return;
+        }
+        let default_cell = Cell::new(' ', fg, bg, CellFlags::empty());
+        let max_y = bottom_y.min(self.height - 1);
+        for y in top_y..=max_y {
+            let phys_y = self.physical_row(y);
+            let start = phys_y * self.width;
+            let end = start + self.width;
+            if end <= self.cells.len() {
+                self.cells[start..end].fill(default_cell);
+            }
+            if phys_y < self.row_wrapped.len() {
+                self.row_wrapped[phys_y] = false;
+            }
+            self.damage.mark_dirty(y);
+        }
+        if top_y > 0 {
+            let prev_phys = self.physical_row(top_y - 1);
+            if prev_phys < self.row_wrapped.len() {
+                self.row_wrapped[prev_phys] = false;
+            }
+        }
     }
 
     pub fn erase_display(&mut self, mode: u8, fg: Color, bg: Color) {
@@ -1334,6 +1377,12 @@ impl Grid {
                 self.damage.mark_dirty(cur_y);
                 if phys_cur_y < self.row_wrapped.len() {
                     self.row_wrapped[phys_cur_y] = false;
+                }
+                if cur_x == 0 && cur_y > 0 {
+                    let prev_phys_y = self.physical_row(cur_y - 1);
+                    if prev_phys_y < self.row_wrapped.len() {
+                        self.row_wrapped[prev_phys_y] = false;
+                    }
                 }
                 for y in (cur_y + 1)..self.height {
                     let phys_y = self.physical_row(y);
@@ -1379,6 +1428,12 @@ impl Grid {
                 if phys_cur_y < self.row_wrapped.len() {
                     self.row_wrapped[phys_cur_y] = false;
                 }
+                if cur_x == 0 && cur_y > 0 {
+                    let prev_phys_y = self.physical_row(cur_y - 1);
+                    if prev_phys_y < self.row_wrapped.len() {
+                        self.row_wrapped[prev_phys_y] = false;
+                    }
+                }
             }
             2 | 3 => {
                 // Entire screen + scrollback buffer
@@ -1390,6 +1445,8 @@ impl Grid {
                 self.scroll_offset = 0;
                 self.selection.clear();
                 self.hyperlinks.clear();
+                self.active_prompt_start_abs_row = None;
+                self.resize_anchor_abs_row = None;
             }
             _ => {}
         }

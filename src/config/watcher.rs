@@ -26,7 +26,11 @@ impl ConfigWatcher {
     /// so that creating `config.toml` in the future will automatically trigger a reload.
     pub fn new() -> Option<Self> {
         let config_path_opt = crate::config::loader::config_path();
-        let (watch_dir, filename) = match &config_path_opt {
+        Self::from_resolved_path(config_path_opt.as_deref())
+    }
+
+    pub fn from_resolved_path(config_path_opt: Option<&Path>) -> Option<Self> {
+        let (watch_dir, filename) = match config_path_opt {
             Some(path) => {
                 let parent = path
                     .parent()

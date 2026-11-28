@@ -2,6 +2,40 @@ use crate::screen::cell::{Cell, CellFlags, Color};
 use crate::screen::grid::Grid;
 
 impl Grid {
+    pub(crate) fn push_row_to_scrollback(&mut self, physical_y: usize) {
+        let start = physical_y * self.width;
+        let end = start + self.width;
+        let wrapped = self.row_wrapped.get(physical_y).copied().unwrap_or(false);
+        if self.selection.active
+            || self.active_prompt_start_abs_row.is_some()
+            || self.resize_anchor_abs_row.is_some()
+        {
+            let prev_len = self.scrollback.len();
+            self.scrollback.push_line(&self.cells[start..end], wrapped);
+            let new_len = self.scrollback.len();
+            let evicted = (prev_len + 1).saturating_sub(new_len);
+            if evicted > 0 {
+                if self.selection.active {
+                    let max_y = self.selection.start_y.max(self.selection.end_y);
+                    if max_y < evicted {
+                        self.selection.clear();
+                    } else {
+                        self.selection.start_y = self.selection.start_y.saturating_sub(evicted);
+                        self.selection.end_y = self.selection.end_y.saturating_sub(evicted);
+                    }
+                }
+                if let Some(p) = self.active_prompt_start_abs_row {
+                    self.active_prompt_start_abs_row = p.checked_sub(evicted);
+                }
+                if let Some(a) = self.resize_anchor_abs_row {
+                    self.resize_anchor_abs_row = a.checked_sub(evicted);
+                }
+            }
+        } else {
+            self.scrollback.push_line(&self.cells[start..end], wrapped);
+        }
+    }
+
     #[inline(always)]
     pub fn scroll_or_move_down(&mut self, bg: Color) {
         let bottom = self.scroll_region_bottom.min(self.height.saturating_sub(1));
@@ -49,24 +83,7 @@ impl Grid {
                 let physical_y = self.row_offset;
                 let start = physical_y * self.width;
                 let end = start + self.width;
-                let wrapped = self.row_wrapped.get(physical_y).copied().unwrap_or(false);
-                if self.selection.active {
-                    let prev_len = self.scrollback.len();
-                    self.scrollback.push_line(&self.cells[start..end], wrapped);
-                    let new_len = self.scrollback.len();
-                    let evicted = (prev_len + 1).saturating_sub(new_len);
-                    if evicted > 0 {
-                        let max_y = self.selection.start_y.max(self.selection.end_y);
-                        if max_y < evicted {
-                            self.selection.clear();
-                        } else {
-                            self.selection.start_y = self.selection.start_y.saturating_sub(evicted);
-                            self.selection.end_y = self.selection.end_y.saturating_sub(evicted);
-                        }
-                    }
-                } else {
-                    self.scrollback.push_line(&self.cells[start..end], wrapped);
-                }
+                self.push_row_to_scrollback(physical_y);
                 self.cells[start..end].fill(default_cell);
                 if physical_y < self.row_wrapped.len() {
                     self.row_wrapped[physical_y] = false;
@@ -88,25 +105,7 @@ impl Grid {
                     let physical_y = (self.row_offset + y) % self.height;
                     let start = physical_y * self.width;
                     let end = start + self.width;
-                    let wrapped = self.row_wrapped.get(physical_y).copied().unwrap_or(false);
-                    if self.selection.active {
-                        let prev_len = self.scrollback.len();
-                        self.scrollback.push_line(&self.cells[start..end], wrapped);
-                        let new_len = self.scrollback.len();
-                        let evicted = (prev_len + 1).saturating_sub(new_len);
-                        if evicted > 0 {
-                            let max_y = self.selection.start_y.max(self.selection.end_y);
-                            if max_y < evicted {
-                                self.selection.clear();
-                            } else {
-                                self.selection.start_y =
-                                    self.selection.start_y.saturating_sub(evicted);
-                                self.selection.end_y = self.selection.end_y.saturating_sub(evicted);
-                            }
-                        }
-                    } else {
-                        self.scrollback.push_line(&self.cells[start..end], wrapped);
-                    }
+                    self.push_row_to_scrollback(physical_y);
                     self.cells[start..end].fill(default_cell);
                     if physical_y < self.row_wrapped.len() {
                         self.row_wrapped[physical_y] = false;

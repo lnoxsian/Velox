@@ -315,6 +315,33 @@ impl GlyphCache {
     ) -> Result<Self, crate::font::resolved::FontError> {
         // Resolve primary font set (hits fast-path font cache in < 1ms without loading system fontdb)
         let font_set = crate::font::resolved::ResolvedFontSet::try_resolve_fast(font_family)?;
+        let px_size = (font_size * font_scale_multiplier).round().max(1.0);
+        let scale = PxScale::from(px_size);
+        let effective_lh = if line_height > 0.1 && line_height <= 5.0 {
+            line_height
+        } else {
+            1.0
+        };
+        let metrics =
+            compute_font_cell_metrics_with_line_height(&font_set.regular.font, scale, effective_lh);
+        Ok(Self::from_resolved_parts(
+            font_set,
+            font_size,
+            font_scale_multiplier,
+            effective_lh,
+            metrics,
+            true,
+        ))
+    }
+
+    pub fn from_resolved_parts(
+        font_set: crate::font::resolved::ResolvedFontSet,
+        font_size: f32,
+        font_scale_multiplier: f32,
+        line_height: f32,
+        metrics: FontMetrics,
+        preload_ascii: bool,
+    ) -> Self {
         let font = font_set.regular.font.clone();
         let font_bold = if !font_set.bold.synthetic_bold {
             Some(font_set.bold.font.clone())
@@ -333,20 +360,11 @@ impl GlyphCache {
                 None
             };
 
-        // 3. Fallback manager is initialized lazily (ensures DB only when fallback characters are actually needed)
-        let fallback_manager = FallbackManager::new();
-
-        let px_size = (font_size * font_scale_multiplier).round().max(1.0);
-        let scale = PxScale::from(px_size);
         let effective_lh = if line_height > 0.1 && line_height <= 5.0 {
             line_height
         } else {
             1.0
         };
-        let metrics = compute_font_cell_metrics_with_line_height(&font, scale, effective_lh);
-        let cell_width = metrics.cell_width;
-        let cell_height = metrics.cell_height;
-        let baseline_y = metrics.baseline_y;
 
         let mut cache = Self {
             font_set,
@@ -354,23 +372,29 @@ impl GlyphCache {
             font_bold,
             font_italic,
             font_bold_italic,
-            fallback_manager,
-            cell_width,
-            cell_height,
-            baseline_y,
+            fallback_manager: FallbackManager::new(),
+            cell_width: metrics.cell_width,
+            cell_height: metrics.cell_height,
+            baseline_y: metrics.baseline_y,
             font_size,
             font_scale_multiplier,
             line_height: effective_lh,
             nerd_font_scale: 1.0,
-            atlas: GlyphAtlas::new(),
+            atlas: if preload_ascii {
+                GlyphAtlas::new()
+            } else {
+                GlyphAtlas::with_capacity(8 * 1024, 0)
+            },
             scratch: GlyphScratch::new(),
             ascii_table: [None; 512],
             unicode_table: AHashMap::new(),
             unicode_previous: AHashMap::new(),
             max_unicode_entries: 1024,
         };
-        cache.preload_common_glyphs();
-        Ok(cache)
+        if preload_ascii {
+            cache.preload_common_glyphs();
+        }
+        cache
     }
 
     pub fn from_font_family(font_family: &str, font_size: f32, font_scale_multiplier: f32) -> Self {
@@ -432,8 +456,12 @@ impl GlyphCache {
     }
 
     /// Create an optimized, lightweight GlyphCache for tab bar text.
-    /// Reuses already loaded FontArc handles and uses compact atlas and table capacities.
+    /// Reuses already loaded FontArc handles and allocates zero atlas memory until first draw.
     pub fn create_tab_cache(&self, tab_font_size: f32) -> Self {
+        Self::create_tab_cache_with_preload(self, tab_font_size, false)
+    }
+
+    pub fn create_tab_cache_with_preload(&self, tab_font_size: f32, preload: bool) -> Self {
         let px_size = (tab_font_size * self.font_scale_multiplier)
             .round()
             .max(1.0);
@@ -457,14 +485,16 @@ impl GlyphCache {
             font_scale_multiplier: self.font_scale_multiplier,
             line_height: 1.0,
             nerd_font_scale: self.nerd_font_scale,
-            atlas: GlyphAtlas::with_capacity(8 * 1024, 0),
+            atlas: GlyphAtlas::with_capacity(if preload { 8 * 1024 } else { 0 }, 0),
             scratch: GlyphScratch::new(),
             ascii_table: [None; 512],
             unicode_table: AHashMap::new(),
             unicode_previous: AHashMap::new(),
             max_unicode_entries: 32,
         };
-        cache.preload_tab_glyphs();
+        if preload {
+            cache.preload_tab_glyphs();
+        }
         cache
     }
 

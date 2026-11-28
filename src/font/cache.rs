@@ -7,6 +7,99 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 pub const FONT_CACHE_VERSION: u32 = 1;
+pub const FALLBACK_CACHE_VERSION: u32 = 1;
+pub const MAX_CACHED_FALLBACK_ENTRIES: usize = 8;
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CachedFallbackEntry {
+    pub face: CachedFaceEntry,
+    pub is_color_bitmap: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CachedFallbackList {
+    pub cache_version: u32,
+    pub entries: Vec<CachedFallbackEntry>,
+}
+
+pub struct FallbackCache;
+
+impl FallbackCache {
+    /// Returns the absolute path to the binary fallback font cache file: `$XDG_CACHE_HOME/velox/fallback_cache.bin`.
+    pub fn cache_path() -> PathBuf {
+        let base = std::env::var("XDG_CACHE_HOME")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        base.join("velox/fallback_cache.bin")
+    }
+
+    pub fn load() -> Vec<CachedFallbackEntry> {
+        Self::load_from_path(&Self::cache_path())
+    }
+
+    pub fn load_from_path(path: &Path) -> Vec<CachedFallbackEntry> {
+        let Ok(bytes) = fs::read(path) else {
+            return Vec::new();
+        };
+        let Ok(cached) = bincode::deserialize::<CachedFallbackList>(&bytes) else {
+            return Vec::new();
+        };
+        if cached.cache_version != FALLBACK_CACHE_VERSION {
+            return Vec::new();
+        }
+        cached
+            .entries
+            .into_iter()
+            .filter(|e| e.face.is_valid())
+            .collect()
+    }
+
+    pub fn record_entry(path: &Path, face_index: u32, is_color_bitmap: bool) {
+        Self::record_entry_at(&Self::cache_path(), path, face_index, is_color_bitmap);
+    }
+
+    pub fn record_entry_at(
+        cache_path: &Path,
+        font_path: &Path,
+        face_index: u32,
+        is_color_bitmap: bool,
+    ) {
+        let Some(face) = CachedFaceEntry::from_path_and_index(font_path.to_path_buf(), face_index)
+        else {
+            return;
+        };
+        let mut entries = Self::load_from_path(cache_path);
+        entries.retain(|e| !(e.face.path == face.path && e.face.face_index == face.face_index));
+        entries.insert(
+            0,
+            CachedFallbackEntry {
+                face,
+                is_color_bitmap,
+            },
+        );
+        entries.truncate(MAX_CACHED_FALLBACK_ENTRIES);
+
+        let list = CachedFallbackList {
+            cache_version: FALLBACK_CACHE_VERSION,
+            entries,
+        };
+        if let Ok(encoded) = bincode::serialize(&list) {
+            if let Some(parent) = cache_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let tmp_path = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+            if fs::write(&tmp_path, encoded).is_ok() {
+                let _ = fs::rename(&tmp_path, cache_path);
+            }
+        }
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CachedFaceEntry {

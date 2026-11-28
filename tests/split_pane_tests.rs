@@ -1846,6 +1846,7 @@ fn test_narrow_pane_text_duplication() {
 
     let mut found_pat = false;
     let mut found_cmd = false;
+    let mut prompt_prefix_count = 0usize;
     for y in 0..term.grid.height {
         let row: String = (0..term.grid.width)
             .map(|x| term.grid.cells[y * term.grid.width + x].character)
@@ -1856,9 +1857,16 @@ fn test_narrow_pane_text_duplication() {
         if row.contains("h$ echo 'this is a long command'") {
             found_cmd = true;
         }
+        if row.starts_with("user@host:") {
+            prompt_prefix_count += 1;
+        }
     }
     assert!(found_pat, "Must contain prompt prefix");
     assert!(found_cmd, "Must contain command text");
+    assert_eq!(
+        prompt_prefix_count, 1,
+        "Prompt must appear exactly once at 35 columns without repeating"
+    );
 
     // Narrow further to 25 columns
     term.resize(25, 24);
@@ -1878,17 +1886,31 @@ fn test_narrow_pane_text_duplication() {
         }
     }
 
-    // Verify no consecutive duplicated lines in the active grid
+    // Verify no consecutive duplicated lines and exact single prompt occurrence in active grid
     let mut non_empty_rows: Vec<String> = Vec::new();
+    let mut active_prompt_count = 0usize;
     for y in 0..term.grid.height {
         let row: String = (0..term.grid.width)
             .map(|x| term.grid.cells[y * term.grid.width + x].character)
             .collect();
         let trimmed = row.trim().to_string();
         if !trimmed.is_empty() {
+            assert!(
+                !trimmed.contains("patuser@host"),
+                "Mangled non-existing string detected: {:?}",
+                trimmed
+            );
+            if trimmed.starts_with("user@host:") {
+                active_prompt_count += 1;
+            }
             non_empty_rows.push(trimmed);
         }
     }
+    assert_eq!(
+        active_prompt_count, 1,
+        "Active prompt must appear exactly once at 25 columns: {:?}",
+        non_empty_rows
+    );
     for i in 1..non_empty_rows.len() {
         assert_ne!(
             non_empty_rows[i - 1],

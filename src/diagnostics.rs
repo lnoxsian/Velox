@@ -409,6 +409,50 @@ impl ResizeStats {
     }
 }
 
+/// Zero-overhead cold-boot startup profiler enabled via `VELOX_STARTUP_PROFILE=1`.
+pub struct StartupProfiler;
+
+static STARTUP_PROFILE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static STARTUP_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static FIRST_PTY_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+impl StartupProfiler {
+    #[inline(always)]
+    pub fn is_enabled() -> bool {
+        *STARTUP_PROFILE_ENABLED.get_or_init(|| {
+            std::env::var("VELOX_STARTUP_PROFILE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        })
+    }
+
+    #[inline]
+    pub fn start() {
+        if Self::is_enabled() {
+            let _ = STARTUP_T0.get_or_init(std::time::Instant::now);
+        }
+    }
+
+    #[inline]
+    pub fn mark(stage: &str) {
+        if Self::is_enabled() {
+            let t0 = STARTUP_T0.get_or_init(std::time::Instant::now);
+            let elapsed_us = t0.elapsed().as_micros();
+            eprintln!("[velox-startup] {:>8} us | {}", elapsed_us, stage);
+        }
+    }
+
+    #[inline]
+    pub fn mark_first_pty_output_once() {
+        if Self::is_enabled()
+            && !FIRST_PTY_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            Self::mark("first_pty_output");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
