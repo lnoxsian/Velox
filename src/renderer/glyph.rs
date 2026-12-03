@@ -67,6 +67,7 @@ pub struct GlyphKey {
     pub bold: bool,
     pub italic: bool,
     pub wide: bool,
+    pub allow_overflow: bool,
 }
 
 impl GlyphKey {
@@ -77,13 +78,31 @@ impl GlyphKey {
             bold,
             italic,
             wide,
+            allow_overflow: !wide && !codepoint.is_ascii(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn with_overflow(
+        codepoint: char,
+        bold: bool,
+        italic: bool,
+        wide: bool,
+        allow_overflow: bool,
+    ) -> Self {
+        Self {
+            codepoint,
+            bold,
+            italic,
+            wide,
+            allow_overflow: allow_overflow && !wide && !codepoint.is_ascii(),
         }
     }
 
     #[inline(always)]
     pub fn ascii_index(self) -> Option<usize> {
         let cp = self.codepoint as u32;
-        if cp < 128 {
+        if cp < 128 && !self.allow_overflow {
             let style = (self.bold as usize) | ((self.italic as usize) << 1);
             Some((cp as usize) * 4 + style)
         } else {
@@ -693,6 +712,9 @@ impl GlyphCache {
         let is_nerd_or_pua = is_nerd_font_or_pua(base_codepoint);
         let is_box = crate::font::loader::is_box_drawing_or_pipe(base_codepoint);
         let is_braille = is_braille(base_codepoint);
+        let is_overflow_sym = !key.wide
+            && key.allow_overflow
+            && crate::font::loader::is_overflow_symbol(base_codepoint);
 
         let mut glyph_w = 0.0f32;
         let mut glyph_h = 0.0f32;
@@ -756,8 +778,10 @@ impl GlyphCache {
                         if ph > 0.0 && pw > 0.0 {
                             let max_w = if key.wide {
                                 base_target_width as f32 * 0.95
-                            } else {
+                            } else if key.allow_overflow {
                                 base_target_width as f32 * 2.0
+                            } else {
+                                (base_target_width as f32 * 0.92).max(1.0)
                             };
                             let target_h = if key.wide {
                                 (self.cell_height as f32 * 0.90 * self.nerd_font_scale)
@@ -790,8 +814,13 @@ impl GlyphCache {
                         let bounds = outlined.px_bounds();
                         let gw = bounds.width();
                         let gh = bounds.height();
-                        // Only scale down if extremely oversized (exceeding double cell width or cell height)
-                        let max_w = base_target_width as f32 * 2.0;
+                        // Allow overflowing symbol outlines up to 2 cells only when followed by space;
+                        // otherwise constrain to fit cleanly inside 1 cell width without clipping.
+                        let max_w = if is_overflow_sym {
+                            base_target_width as f32 * 2.0
+                        } else {
+                            base_target_width as f32
+                        };
                         let sw = if gw > max_w && gw > 0.0 {
                             max_w / gw
                         } else {
@@ -884,17 +913,23 @@ impl GlyphCache {
         let (x_offset, y_offset, pad_x) = if the_outlined.is_none() {
             (0.0, 0.0, 0.0)
         } else if (is_nerd_or_pua || key.wide) && !is_pw_sep {
-            let target_box_w = if key.wide {
+            let target_box_w = if key.wide || !key.allow_overflow {
                 base_target_width as f32
             } else {
                 glyph_w.ceil().max(base_target_width as f32)
             };
-            let xo = (target_box_w - glyph_w) / 2.0;
-            let yo = (self.cell_height as f32 - glyph_h) / 2.0;
-            (xo.max(0.0), yo.max(0.0), 0.0)
+            let xo = ((target_box_w - glyph_w) / 2.0)
+                .clamp(0.0, (target_box_w - glyph_w).max(0.0))
+                .floor();
+            let yo = ((self.cell_height as f32 - glyph_h) / 2.0)
+                .clamp(0.0, (self.cell_height as f32 - glyph_h).max(0.0))
+                .floor();
+            (xo, yo, 0.0)
         } else if is_pw_sep {
-            let xo = (base_target_width as f32 - glyph_w) / 2.0;
-            let yo = (self.cell_height as f32 - glyph_h) / 2.0;
+            let xo = ((base_target_width as f32 - glyph_w) / 2.0)
+                .clamp(0.0, (base_target_width as f32 - glyph_w).max(0.0));
+            let yo = ((self.cell_height as f32 - glyph_h) / 2.0)
+                .clamp(0.0, (self.cell_height as f32 - glyph_h).max(0.0));
             (xo, yo, 0.0)
         } else if is_box {
             (bounds_min_x, self.baseline_y + bounds_min_y, 0.0)
@@ -903,9 +938,19 @@ impl GlyphCache {
             let xo = (px + bounds_min_x).max(0.0);
             let yo = (self.baseline_y + bounds_min_y).max(0.0);
             (xo, yo, px)
+        } else if is_overflow_sym && glyph_w > base_target_width as f32 {
+            let target_box_w = glyph_w.ceil().max(base_target_width as f32);
+            let xo = ((target_box_w - glyph_w) / 2.0)
+                .clamp(0.0, (target_box_w - glyph_w).max(0.0))
+                .floor();
+            let yo = (self.baseline_y + bounds_min_y)
+                .clamp(0.0, (self.cell_height as f32 - glyph_h).max(0.0));
+            (xo, yo, 0.0)
         } else {
             let px = ((base_target_width as f32 - font_adv) / 2.0).max(0.0);
-            let xo = (px + bounds_min_x).max(0.0);
+            let avail_w = (base_target_width + italic_bleed) as f32;
+            let max_xo = (avail_w - glyph_w).max(0.0);
+            let xo = (px + bounds_min_x).clamp(0.0, max_xo);
             let yo = (self.baseline_y + bounds_min_y)
                 .clamp(0.0, (self.cell_height as f32 - glyph_h).max(0.0));
             (xo, yo, px)
@@ -932,9 +977,13 @@ impl GlyphCache {
             max_needed_w = max_needed_w.max(cx + cm.width);
         }
 
-        let width_mult = if key.wide {
-            2
-        } else if is_nerd_or_pua && !is_pw_sep && glyph_w > (base_target_width as f32 * 1.05) {
+        let can_expand_2cells = !key.wide
+            && key.allow_overflow
+            && (is_nerd_or_pua || is_overflow_sym)
+            && !is_pw_sep
+            && glyph_w > base_target_width as f32;
+
+        let width_mult = if key.wide || can_expand_2cells {
             2
         } else {
             1

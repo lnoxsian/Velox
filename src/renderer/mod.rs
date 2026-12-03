@@ -1058,7 +1058,7 @@ impl CpuRenderer {
     }
 
     fn blit_tab_char(&mut self, ch: char, x: u32, y: u32, fg: u32) {
-        let key = GlyphKey::new(ch, false, false, false);
+        let key = GlyphKey::with_overflow(ch, false, false, false, false);
         if let Some(glyph_ref) = self.tab_glyph_cache.get_or_rasterize(key) {
             let mask = self.tab_glyph_cache.atlas.get_alpha(&glyph_ref);
             blit_alpha_glyph(
@@ -2458,7 +2458,25 @@ impl CpuRenderer {
                         let is_bold = cell.flags.contains(CellFlags::BOLD);
                         let is_italic = cell.flags.contains(CellFlags::ITALIC);
                         let is_wide = cell.flags.contains(CellFlags::WIDE);
-                        Some(GlyphKey::new(cell.character, is_bold, is_italic, is_wide))
+                        let next_is_block_cursor = is_cursor_row
+                            && col + 1 == pane.display_cursor_x
+                            && pane.cursor_shape == CursorShape::Block
+                            && pane.is_active
+                            && is_focused;
+                        let allow_overflow = !is_wide
+                            && !cell.character.is_ascii()
+                            && col + 1 < grid_w
+                            && row_cells
+                                .get(col + 1)
+                                .is_none_or(|next| next.character == ' ')
+                            && !next_is_block_cursor;
+                        Some(GlyphKey::with_overflow(
+                            cell.character,
+                            is_bold,
+                            is_italic,
+                            is_wide,
+                            allow_overflow,
+                        ))
                     } else {
                         None
                     };
@@ -2661,7 +2679,8 @@ impl CpuRenderer {
                                 if let Some(glyph_ref) = glyph_cache.get_or_rasterize(glyph_key) {
                                     let g_clip_w = if is_wide
                                         || (glyph_ref.width > cell_w as u16
-                                            && (col + 1 >= max_col
+                                            && (glyph_key.allow_overflow
+                                                || col + 1 >= max_col
                                                 || row_cells[col + 1].character == ' '))
                                     {
                                         clip_w

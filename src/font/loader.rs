@@ -47,14 +47,23 @@ pub fn load_font_face(db: &fontdb::Database, query: &fontdb::Query) -> Option<Fo
 }
 
 /// Returns true if `c` is a standard monochrome symbol that should not be treated as a color emoji
-/// (e.g., standard stars, checkmarks, musical notes).
+/// (e.g., standard stars, checkmarks, musical notes, ballot boxes, heavy arrows/ornaments).
 #[inline(always)]
 pub fn is_monochrome_symbol(c: char) -> bool {
     matches!(c,
         '\u{2605}' | '\u{2606}' | // Black Star, White Star
-        '\u{2713}' | '\u{2717}' | '\u{2715}' | // Check mark, ballot X, multiplication X
+        '\u{2610}' | '\u{2612}' | // Ballot box, ballot box with X
+        '\u{2630}'..='\u{2637}' | // Trigrams (☰..☷)
+        '\u{263c}'..='\u{263e}' | // Sun with rays, moons
+        '\u{2661}' | '\u{2662}' | '\u{2664}' | '\u{2667}' | // Outline card suits (♡, ♢, ♤, ♧)
         '\u{2669}'..='\u{266f}' | // Musical notes (♩, ♪, ♫, ♬, ♭, ♮, ♯)
-        '\u{2722}'..='\u{2727}' | '\u{2729}'..='\u{2732}' | '\u{2735}'..='\u{2743}' // Ornamental non-emoji stars
+        '\u{2690}' | '\u{2691}' | // White/Black flag (⚐, ⚑)
+        '\u{270e}' | '\u{2710}' | '\u{2711}' | // Pencils / nibs
+        '\u{2713}' | '\u{2715}' | '\u{2717}'..='\u{271c}' | // Check, X, ballot X, crosses (✓, ✕, ✗, ✘, ✙..✜)
+        '\u{2722}'..='\u{2727}' | '\u{2729}'..='\u{2732}' | '\u{2735}'..='\u{2743}' | // Ornamental non-emoji stars
+        '\u{2756}' | // Black diamond minus white X (❖)
+        '\u{276f}'..='\u{2771}' | // Heavy angle quotation ornaments (❯, ❱)
+        '\u{2794}' | '\u{2798}'..='\u{27af}' // Heavy arrows (➔, ➜, ➤, etc.)
     )
 }
 
@@ -107,6 +116,18 @@ pub fn is_nerd_font_or_pua(c: char) -> bool {
 
 pub fn is_powerline(c: char) -> bool {
     matches!(c, '\u{e0b0}'..='\u{e0bf}')
+}
+
+/// Returns true if `c` is an icon, symbol, arrow, or outline-fallback glyph that may expand
+/// up to two cells wide when followed by an empty space cell.
+#[inline(always)]
+pub fn is_overflow_symbol(c: char) -> bool {
+    !is_powerline(c)
+        && !is_braille(c)
+        && !is_box_drawing_or_pipe(c)
+        && (is_nerd_font_or_pua(c)
+            || is_emoji(c)
+            || matches!(c, '\u{2190}'..='\u{22ff}'))
 }
 
 pub fn is_box_drawing_or_pipe(c: char) -> bool {

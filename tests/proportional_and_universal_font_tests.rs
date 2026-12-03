@@ -974,5 +974,240 @@ fn test_symbol_overflow_rendering_space_vs_adjacent_text() {
         }
     }
     assert!(row0_drawn > 0, "Row 0 with star followed by space must render non-zero pixels");
+
+    // Verify row 1: Star followed by 'A' fits completely inside cell 0 (both left and right halves have pixels)
+    let mut row1_left = 0;
+    let mut row1_right = 0;
+    for y in cell_h..(cell_h * 2) {
+        for x in 0..cell_w {
+            let p = fb[(y * screen_w + x) as usize];
+            if (p & 0x00FFFFFF) != 0 {
+                if x < cell_w / 2 {
+                    row1_left += 1;
+                } else {
+                    row1_right += 1;
+                }
+            }
+        }
+    }
+    assert!(row1_left > 0, "Left half of single-cell star in '★A' must have pixels");
+    assert!(row1_right > 0, "Right half of single-cell star in '★A' must have pixels");
+}
+
+#[test]
+fn test_icons_and_non_emoji_symbols_render_full_without_clipping() {
+    use velox::font::loader::{is_emoji, is_monochrome_symbol, is_nerd_font_or_pua};
+
+    // Common monochrome non-emoji symbols in U+2600..=U+27BF must not be misclassified as color emojis
+    for ch in ['❯', '➜', '➤', '✘', '❖', '☐', '☰', '♡'] {
+        assert!(
+            is_monochrome_symbol(ch),
+            "Symbol {:?} (U+{:04X}) must be classified as monochrome symbol",
+            ch,
+            ch as u32
+        );
+        assert!(
+            !is_emoji(ch),
+            "Non-emoji symbol {:?} (U+{:04X}) must not be treated as color emoji",
+            ch,
+            ch as u32
+        );
+        assert!(
+            is_nerd_font_or_pua(ch),
+            "Monochrome symbol {:?} (U+{:04X}) must use symbol/icon scaling path",
+            ch,
+            ch as u32
+        );
+    }
+
+    let fonts = ["DejaVuSansM Nerd Font", "Hack Nerd Font", "monospace"];
+    let icons_and_symbols = [
+        '\u{e702}', // git
+        '\u{f07b}', // folder
+        '\u{f489}', // terminal
+        '\u{f015}', // home
+        '★',
+        '✓',
+        '❯',
+        '➜',
+        '➤',
+        '✘',
+        '❖',
+        '☐',
+        '→',
+        '⇒',
+    ];
+
+    for font_name in &fonts {
+        let mut cache = match GlyphCache::try_from_font_family(font_name, 14.0, 1.5) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let cw = cache.cell_width as usize;
+
+        for &ch in &icons_and_symbols {
+            // 1. Single-cell constrained (e.g. followed by text or at right edge): must fit in 1 cell cleanly
+            let single_key = GlyphKey::with_overflow(ch, false, false, false, false);
+            if let Some(gref) = cache.get_or_rasterize(single_key) {
+                assert!(
+                    gref.width <= cache.cell_width as u16,
+                    "Single-cell glyph {:?} (U+{:04X}) in '{}' must fit within cell_width ({} <= {})",
+                    ch,
+                    ch as u32,
+                    font_name,
+                    gref.width,
+                    cache.cell_width
+                );
+
+                if !gref.is_color {
+                    let mask = cache.atlas.get_alpha(&gref);
+                    let w = gref.width as usize;
+                    let h = gref.height as usize;
+                    let mut left_ink = 0usize;
+                    let mut right_ink = 0usize;
+                    for y in 0..h {
+                        for x in 0..w {
+                            if mask[y * w + x] > 0 {
+                                if x < w / 2 {
+                                    left_ink += 1;
+                                } else {
+                                    right_ink += 1;
+                                }
+                            }
+                        }
+                    }
+                    assert!(
+                        left_ink > 0 && right_ink > 0,
+                        "Single-cell glyph {:?} (U+{:04X}) in '{}' must render both halves (left={}, right={}, w={}, cw={})",
+                        ch,
+                        ch as u32,
+                        font_name,
+                        left_ink,
+                        right_ink,
+                        w,
+                        cw
+                    );
+                }
+            }
+
+            // 2. Overflow-allowed (followed by space): may expand up to 2 cells without exceeding 2*cell_width
+            let overflow_key = GlyphKey::with_overflow(ch, false, false, false, true);
+            if let Some(gref) = cache.get_or_rasterize(overflow_key) {
+                assert!(
+                    gref.width <= (cache.cell_width * 2) as u16,
+                    "Overflow glyph {:?} (U+{:04X}) in '{}' must not exceed 2*cell_width ({} <= {})",
+                    ch,
+                    ch as u32,
+                    font_name,
+                    gref.width,
+                    cache.cell_width * 2
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_renderer_adjacent_icons_and_last_column_no_half_clipping() {
+    let theme = velox::theme::theme::Theme::new();
+    let cache = match GlyphCache::try_from_font_family("DejaVuSansM Nerd Font", 14.0, 1.5) {
+        Ok(c) => c,
+        Err(_) => GlyphCache::from_font_family("monospace", 14.0, 1.5),
+    };
+
+    let cell_w = cache.cell_width;
+    let cell_h = cache.cell_height;
+    let cols = 20u32;
+    let rows = 3u32;
+    let screen_w = cols * cell_w;
+    let screen_h = rows * cell_h;
+
+    let mut renderer = velox::renderer::CpuRenderer::new(
+        "DejaVuSansM Nerd Font",
+        14.0,
+        1.5,
+        &theme,
+        screen_w,
+        screen_h,
+        true,
+        1.0,
+    );
+
+    let fg = Color { r: 255, g: 255, b: 255 };
+    let bg = Color { r: 0, g: 0, b: 0 };
+    let mut grid = Grid::new(cols as usize, rows as usize, fg, bg, 100, true);
+    grid.damage.mark_all();
+
+    // Row 0: Icons immediately followed by text (no spaces)
+    let row0 = "\u{f07b}src \u{e702}main [✓] ❯ls";
+    for ch in row0.chars() {
+        grid.put_char(ch, fg, bg, None, CellFlags::empty());
+    }
+
+    // Row 1: Icon placed in the very last column
+    grid.cursor.y = 1;
+    grid.cursor.x = (cols - 1) as usize;
+    grid.put_char('\u{f07b}', fg, bg, None, CellFlags::empty());
+
+    let mut fb = vec![0u32; (screen_w * screen_h) as usize];
+    renderer.render_with_tab_bar(
+        &grid.cells,
+        &grid,
+        &theme,
+        0.0,
+        0.0,
+        true,
+        velox::screen::cursor::CursorShape::Block,
+        0,
+        true,
+        1.0,
+        0.0,
+        &mut fb,
+        None,
+    );
+
+    // Check row 0 col 0 ('\u{f07b}' before 's') has pixels in both left and right halves of cell 0
+    let mut c0_left = 0;
+    let mut c0_right = 0;
+    for y in 0..cell_h {
+        for x in 0..cell_w {
+            if (fb[(y * screen_w + x) as usize] & 0x00FFFFFF) != 0 {
+                if x < cell_w / 2 {
+                    c0_left += 1;
+                } else {
+                    c0_right += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        c0_left > 0 && c0_right > 0,
+        "Folder icon before 's' must render full glyph inside cell 0 (left={}, right={})",
+        c0_left,
+        c0_right
+    );
+
+    // Check row 1 last column ('\u{f07b}') has pixels in both halves
+    let last_x0 = (cols - 1) * cell_w;
+    let mut last_left = 0;
+    let mut last_right = 0;
+    for y in cell_h..(cell_h * 2) {
+        for dx in 0..cell_w {
+            let x = last_x0 + dx;
+            if (fb[(y * screen_w + x) as usize] & 0x00FFFFFF) != 0 {
+                if dx < cell_w / 2 {
+                    last_left += 1;
+                } else {
+                    last_right += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        last_left > 0 && last_right > 0,
+        "Folder icon in last column must render full glyph without half-clipping (left={}, right={})",
+        last_left,
+        last_right
+    );
 }
 
