@@ -2299,3 +2299,286 @@ fn test_software_renderer_hidden_cursor_with_decscusr_menu_navigation() {
         "Cursor color must NOT be rendered at new cursor position when cursor is hidden"
     );
 }
+
+#[test]
+fn test_software_renderer_stack_fast_path_leaves_dirty_scratch_unallocated() {
+    let theme = Theme::new();
+    let mut renderer = CpuRenderer::new("monospace", 6.0, 1.0, &theme, 600, 2200, true, 1.0);
+    let mut target = vec![0u32; 600 * 2200];
+    let rows = 256usize;
+    let cols = 40usize;
+    let mut grid = Grid::new(
+        cols,
+        rows,
+        Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        },
+        Color { r: 0, g: 0, b: 0 },
+        100,
+        false,
+    );
+    let cell_w = renderer.glyph_cache.cell_width as f32;
+    let cell_h = renderer.glyph_cache.cell_height as f32;
+    let pane_rect = velox::app::split::PaneRect {
+        pane_id: 1,
+        x: 0.0,
+        y: 0.0,
+        width: 600.0,
+        height: 2200.0,
+        cols,
+        rows,
+        padding_x: 0.0,
+        padding_y: 0.0,
+        cell_width: cell_w,
+        cell_height: cell_h,
+    };
+
+    fn make_pane<'a>(
+        g: &'a Grid,
+        rect: velox::app::split::PaneRect,
+        theme: &'a Theme,
+    ) -> velox::renderer::CpuPaneRenderData<'a> {
+        velox::renderer::CpuPaneRenderData {
+            pane_id: 1,
+            rect,
+            cells: &g.cells,
+            grid: g,
+            font_size: 6.0,
+            theme,
+            bold_is_bright: true,
+            cursor_visible: false,
+            cursor_shape: CursorShape::Block,
+            display_cursor_x: 0,
+            is_active: true,
+        }
+    }
+
+    // Frame 1: full initial render
+    let _ = renderer.render_splits(
+        &[make_pane(&grid, pane_rect, &theme)],
+        &[],
+        1.0,
+        0.0,
+        true,
+        Some(&mut target),
+        None,
+        None,
+        None,
+    );
+    grid.damage.clear();
+
+    // Frame 2: partial redraw with exactly 256 rows uses stack [false; 256]
+    grid.damage.mark_dirty(255);
+    grid.cells[255 * cols] = Cell::new(
+        'S',
+        Color { r: 0, g: 255, b: 0 },
+        Color { r: 0, g: 0, b: 0 },
+        CellFlags::BOLD,
+    );
+    let damage = renderer.render_splits(
+        &[make_pane(&grid, pane_rect, &theme)],
+        &[],
+        1.0,
+        0.0,
+        true,
+        Some(&mut target),
+        None,
+        None,
+        None,
+    );
+    assert!(damage.is_some());
+    assert_eq!(
+        renderer.scratch_dirty_map.capacity(),
+        0,
+        "<= 256-row partial redraw must stay on stack fast path without allocating scratch_dirty_map"
+    );
+}
+
+#[test]
+fn test_software_renderer_tall_grid_partial_redraw_scratch_reuse_and_damage() {
+    let theme = Theme::new();
+    let fb_w = 800u32;
+    let fb_h = 2600u32;
+    let mut renderer = CpuRenderer::new("monospace", 6.0, 1.0, &theme, fb_w, fb_h, true, 1.0);
+    let mut target = vec![0u32; (fb_w * fb_h) as usize];
+
+    let rows = 320usize;
+    let cols = 80usize;
+    let mut grid = Grid::new(
+        cols,
+        rows,
+        Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        },
+        Color { r: 0, g: 0, b: 0 },
+        100,
+        false,
+    );
+    let cell_w = renderer.glyph_cache.cell_width as f32;
+    let cell_h_u32 = renderer.glyph_cache.cell_height;
+    let cell_h = cell_h_u32 as f32;
+
+    let make_rect = |r: usize| velox::app::split::PaneRect {
+        pane_id: 1,
+        x: 0.0,
+        y: 0.0,
+        width: fb_w as f32,
+        height: fb_h as f32,
+        cols,
+        rows: r,
+        padding_x: 0.0,
+        padding_y: 0.0,
+        cell_width: cell_w,
+        cell_height: cell_h,
+    };
+
+    fn make_pane<'a>(
+        g: &'a Grid,
+        rect: velox::app::split::PaneRect,
+        theme: &'a Theme,
+    ) -> velox::renderer::CpuPaneRenderData<'a> {
+        velox::renderer::CpuPaneRenderData {
+            pane_id: 1,
+            rect,
+            cells: &g.cells,
+            grid: g,
+            font_size: 6.0,
+            theme,
+            bold_is_bright: true,
+            cursor_visible: false,
+            cursor_shape: CursorShape::Block,
+            display_cursor_x: 0,
+            is_active: true,
+        }
+    }
+
+    // 1. Initial full redraw
+    let _ = renderer.render_splits(
+        &[make_pane(&grid, make_rect(rows), &theme)],
+        &[],
+        1.0,
+        0.0,
+        true,
+        Some(&mut target),
+        None,
+        None,
+        None,
+    );
+    grid.damage.clear();
+
+    // 2. Partial redraw marking sparse rows 12 and 305 (> 256)
+    grid.damage.mark_dirty(12);
+    grid.damage.mark_dirty(305);
+    grid.cells[12 * cols] = Cell::new(
+        ' ',
+        Color { r: 255, g: 255, b: 255 },
+        Color { r: 220, g: 30, b: 30 },
+        CellFlags::empty(),
+    );
+    grid.cells[305 * cols] = Cell::new(
+        ' ',
+        Color { r: 255, g: 255, b: 255 },
+        Color { r: 30, g: 220, b: 30 },
+        CellFlags::empty(),
+    );
+
+    let damage2 = renderer
+        .render_splits(
+            &[make_pane(&grid, make_rect(rows), &theme)],
+            &[],
+            1.0,
+            0.0,
+            true,
+            Some(&mut target),
+            None,
+            None,
+            None,
+        )
+        .expect("Partial tall-grid redraw should produce DamageRect");
+
+    assert_eq!(damage2.y, 12 * cell_h_u32);
+    assert_eq!(damage2.height, (305 - 12 + 1) * cell_h_u32);
+
+    // Verify rendered pixels at row 12 and row 305 reflect the updated backgrounds,
+    // while an untouched row (row 13) remains black.
+    let row12_px = target[((12 * cell_h_u32 + 1) * fb_w + 1) as usize];
+    let row13_px = target[((13 * cell_h_u32 + 1) * fb_w + 1) as usize];
+    let row305_px = target[((305 * cell_h_u32 + 1) * fb_w + 1) as usize];
+    assert_eq!((row12_px >> 16) & 0xFF, 220);
+    assert_eq!(row13_px & 0x00FF_FFFF, 0);
+    assert_eq!((row305_px >> 8) & 0xFF, 220);
+
+    let scratch_ptr = renderer.scratch_dirty_map.as_ptr();
+    let scratch_cap = renderer.scratch_dirty_map.capacity();
+    assert!(scratch_cap >= rows);
+
+    // 3. Subsequent partial redraw marking only row 280 must clear prior bits and reuse scratch allocation
+    grid.damage.clear();
+    grid.damage.mark_dirty(280);
+    grid.cells[280 * cols] = Cell::new(
+        ' ',
+        Color { r: 255, g: 255, b: 255 },
+        Color { r: 30, g: 30, b: 240 },
+        CellFlags::empty(),
+    );
+    let damage3 = renderer
+        .render_splits(
+            &[make_pane(&grid, make_rect(rows), &theme)],
+            &[],
+            1.0,
+            0.0,
+            true,
+            Some(&mut target),
+            None,
+            None,
+            None,
+        )
+        .expect("Row 280 partial redraw should produce DamageRect");
+
+    assert_eq!(damage3.y, 280 * cell_h_u32);
+    assert_eq!(damage3.height, cell_h_u32);
+    let row280_px = target[((280 * cell_h_u32 + 1) * fb_w + 1) as usize];
+    assert_eq!(row280_px & 0xFF, 240);
+    assert_eq!(renderer.scratch_dirty_map.as_ptr(), scratch_ptr);
+    assert_eq!(renderer.scratch_dirty_map.capacity(), scratch_cap);
+
+    // 4. Shrinking grid from 320 -> 270 rows must not leak stale bits above 270
+    let smaller_rows = 270usize;
+    grid.resize(cols as u32, smaller_rows as u32);
+    grid.damage.clear();
+    let _ = renderer.render_splits(
+        &[make_pane(&grid, make_rect(smaller_rows), &theme)],
+        &[],
+        1.0,
+        0.0,
+        true,
+        Some(&mut target),
+        None,
+        None,
+        None,
+    );
+    grid.damage.clear();
+    grid.damage.mark_dirty(265);
+    let damage4 = renderer
+        .render_splits(
+            &[make_pane(&grid, make_rect(smaller_rows), &theme)],
+            &[],
+            1.0,
+            0.0,
+            true,
+            Some(&mut target),
+            None,
+            None,
+            None,
+        )
+        .expect("Row 265 partial redraw should produce DamageRect");
+    assert_eq!(damage4.y, 265 * cell_h_u32);
+    assert_eq!(damage4.height, cell_h_u32);
+
+    renderer.release_memory();
+    assert_eq!(renderer.scratch_dirty_map.capacity(), 0);
+}

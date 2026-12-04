@@ -305,6 +305,7 @@ fn test_scrollback_rapid_churn_50000_lines() {
         scrollback.push_line(&[cell], i % 4 == 0);
     }
 
+    scrollback.flush();
     assert_eq!(scrollback.len(), total_lines);
 
     // Verify disk chunking occurred

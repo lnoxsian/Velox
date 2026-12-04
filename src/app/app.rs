@@ -672,24 +672,15 @@ impl WindowState {
         if !self.search.is_open || self.tabs.is_empty() || pane_rects.is_empty() {
             return None;
         }
-        let active_pane_id = self.active_pane().id;
-        let active_rect = pane_rects
-            .iter()
-            .find(|r| r.pane_id == active_pane_id)
-            .copied()
-            .or_else(|| pane_rects.first().copied())?;
 
-        let pane_x = active_rect.x.max(0.0) as f64;
-        let pane_w = active_rect.width.max(1.0) as f64;
-
-        let box_w = pane_w;
+        let box_w = self.window.width() as f64;
         if box_w < 100.0 {
             return None;
         }
         let box_h = self.search_height() as f64;
         let banner_h = self.banner_height() as f64;
         let win_h = self.window.height() as f64;
-        let box_x = pane_x;
+        let box_x = 0.0;
         let box_y = (win_h - banner_h - box_h).max(0.0);
 
         Some((box_x, box_y, box_w, box_h))
@@ -1727,15 +1718,8 @@ impl WindowState {
         let mut final_damage = damage_rect;
 
         if self.search.is_open && !pane_rects.is_empty() {
-            let active_rect = pane_rects
-                .iter()
-                .find(|r| r.pane_id == active_pane_id)
-                .copied()
-                .unwrap_or(pane_rects[0]);
             let banner_h = self.banner_height() as u32;
-            if let Some(search_damage) =
-                self.renderer
-                    .render_search_overlay(&self.search, &active_rect, banner_h)
+            if let Some(search_damage) = self.renderer.render_search_overlay(&self.search, banner_h)
             {
                 final_damage = Some(match final_damage {
                     Some(dmg) => dmg.union(search_damage),
@@ -2097,6 +2081,45 @@ impl App {
     pub fn new(options: CliOptions) -> Result<Self, Box<dyn std::error::Error>> {
         let (config, diagnostics, config_path) = crate::config::loader::load_with_diagnostics();
         Self::new_with_config_and_path(options, config, diagnostics, config_path)
+    }
+
+    /// Creates a headless `App` instance for integration tests and benchmarks without spawning a PTY reactor.
+    pub fn create_test_app() -> (Self, EventLoopProxy) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let proxy = EventLoopProxy::new(sender, -1);
+        let app = Self {
+            event_loop_proxy: proxy.clone(),
+            event_receiver: receiver,
+            wake_fd: None,
+            modifiers: ModifiersState::empty(),
+            windows: HashMap::new(),
+            next_window_id: 2,
+            daemon_mode: false,
+            single_instance_mode: false,
+            ipc_listener: None,
+            initial_options: None,
+            pty_reactor: None,
+            config: Config::default(),
+            config_diagnostics: Vec::new(),
+            config_path: None,
+            config_watcher: None,
+        };
+        (app, proxy)
+    }
+
+    /// Inserts a `WindowState` into this `App` instance (for tests and benchmarks).
+    pub fn insert_test_window(&mut self, ws: WindowState) {
+        self.windows.insert(ws.window_id, ws);
+    }
+
+    /// Mutable access to a tracked `WindowState` by ID.
+    pub fn window_mut(&mut self, window_id: WindowId) -> Option<&mut WindowState> {
+        self.windows.get_mut(&window_id)
+    }
+
+    /// Immutable access to a tracked `WindowState` by ID.
+    pub fn window(&self, window_id: WindowId) -> Option<&WindowState> {
+        self.windows.get(&window_id)
     }
 
     pub fn create_window(

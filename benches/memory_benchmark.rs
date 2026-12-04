@@ -252,13 +252,15 @@ fn main() {
     );
 
     let global_scrollback = velox::screen::scrollback::get_global_scrollback_cache();
-    let cached_chunks = global_scrollback
+    let (cached_chunks, cached_bytes) = global_scrollback
         .lock()
-        .map_or(0, |c| c.current_cached_chunks());
+        .map_or((0, 0), |mut c| (c.current_cached_chunks(), c.current_cached_bytes()));
     println!(
-        "  • Global Scrollback LRU Cache: Bounded to {} chunks max (currently {} in RAM)",
+        "  • Global Scrollback LRU Cache: Bounded to {} chunks / {:.2} MiB max (currently {} chunks, {:.2} MiB in RAM)",
         velox::screen::scrollback::GLOBAL_SCROLLBACK_CACHE_MAX_CHUNKS,
-        cached_chunks
+        velox::screen::scrollback::GLOBAL_SCROLLBACK_CACHE_MAX_BYTES as f64 / (1024.0 * 1024.0),
+        cached_chunks,
+        cached_bytes as f64 / (1024.0 * 1024.0)
     );
 
     println!("============================================================");

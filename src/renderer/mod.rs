@@ -281,6 +281,7 @@ pub struct CpuRenderer {
     pub active_search_matches: Vec<crate::screen::search::SearchMatch>,
     pub active_search_index: Option<usize>,
     pub scratch_resolved: Vec<ResolvedCell>,
+    pub scratch_dirty_map: Vec<bool>,
     pub stats: RenderStats,
 }
 
@@ -465,6 +466,7 @@ impl CpuRenderer {
             active_search_matches: Vec::new(),
             active_search_index: None,
             scratch_resolved: Vec::new(),
+            scratch_dirty_map: Vec::new(),
             stats: RenderStats::default(),
         }
     }
@@ -775,6 +777,8 @@ impl CpuRenderer {
         self.pane_states.shrink_to_fit();
         self.scratch_resolved.clear();
         self.scratch_resolved.shrink_to_fit();
+        self.scratch_dirty_map.clear();
+        self.scratch_dirty_map.shrink_to_fit();
         if self.active_search_matches.is_empty() {
             self.active_search_matches.shrink_to_fit();
         }
@@ -1754,7 +1758,6 @@ impl CpuRenderer {
     pub fn render_search_overlay(
         &mut self,
         search: &crate::screen::search::SearchState,
-        pane_rect: &crate::app::split::PaneRect,
         banner_h: u32,
     ) -> Option<crate::window::DamageRect> {
         if !search.is_open {
@@ -1768,15 +1771,12 @@ impl CpuRenderer {
         let padding_v = 4u32;
         let box_h = (tab_ch + padding_v * 2).max(24);
 
-        let pane_x = pane_rect.x.max(0.0) as u32;
-        let pane_w = pane_rect.width.max(1.0) as u32;
-
-        let box_w = pane_w;
+        let box_w = self.viewport_width;
         if box_w < 100 {
             return None;
         }
 
-        let box_x = pane_x;
+        let box_x = 0u32;
         let box_y = self
             .viewport_height
             .saturating_sub(banner_h)
@@ -2260,15 +2260,15 @@ impl CpuRenderer {
             }
         } else {
             let mut is_dirty = [false; 256];
-            let mut heap_is_dirty = if grid_h > 256 {
-                vec![false; grid_h]
-            } else {
-                Vec::new()
-            };
             let dirty_map: &mut [bool] = if grid_h <= 256 {
                 &mut is_dirty[..grid_h]
             } else {
-                &mut heap_is_dirty[..grid_h]
+                if self.scratch_dirty_map.len() < grid_h {
+                    self.scratch_dirty_map.resize(grid_h, false);
+                }
+                let slice = &mut self.scratch_dirty_map[..grid_h];
+                slice.fill(false);
+                slice
             };
 
             let mut mark_damage = |dirty_indices: &[usize], dirty_rows: &[bool]| {

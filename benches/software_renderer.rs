@@ -748,5 +748,74 @@ fn main() {
         edge_count
     );
 
+    // 9. Tall-Grid Partial Redraw (> 256 rows, sparse dirty rows)
+    {
+        let tall_rows = 320usize;
+        let tall_cols = 80usize;
+        let mut tall_renderer =
+            CpuRenderer::new("monospace", 6.0, 1.0, &theme, 800, 2600, true, 1.0);
+        let mut tall_target = vec![0u32; 800 * 2600];
+        let mut tall_grid = Grid::new(
+            tall_cols,
+            tall_rows,
+            Color {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            Color { r: 0, g: 0, b: 0 },
+            100,
+            false,
+        );
+
+        // Initial full frame
+        tall_renderer.render(
+            &tall_grid.cells,
+            &tall_grid,
+            &theme,
+            0.0,
+            0.0,
+            false,
+            velox::screen::cursor::CursorShape::Block,
+            0,
+            true,
+            1.0,
+            &mut tall_target,
+        );
+
+        let tall_iters = 5_000u32;
+        let start = Instant::now();
+        for i in 0..tall_iters {
+            tall_grid.damage.clear();
+            let r1 = (i as usize) % 256;
+            let r2 = 256 + ((i as usize) % (tall_rows - 256));
+            tall_grid.damage.mark_dirty(r1);
+            tall_grid.damage.mark_dirty(r2);
+            let ch = (b'A' + (i % 26) as u8) as char;
+            tall_grid.cells[r1 * tall_cols].character = ch;
+            tall_grid.cells[r2 * tall_cols].character = ch;
+            tall_renderer.render(
+                &tall_grid.cells,
+                &tall_grid,
+                &theme,
+                0.0,
+                0.0,
+                false,
+                velox::screen::cursor::CursorShape::Block,
+                0,
+                true,
+                1.0,
+                &mut tall_target,
+            );
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "9. Tall-Grid Partial Redraw ({} rows, 2 dirty/frame): {:?} per frame ({:.2} fps)",
+            tall_rows,
+            elapsed / tall_iters,
+            (tall_iters as f64) / elapsed.as_secs_f64()
+        );
+    }
+
     println!("=== Benchmark Complete ===");
 }

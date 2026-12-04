@@ -212,3 +212,57 @@ fn test_window_state_split_and_tab_reactor_lifecycle() {
     assert!(res.is_err(), "No events expected after closing tab");
     drop(initial_keepalive);
 }
+
+#[test]
+fn test_reactor_poisoned_pool_exposes_only_read_bytes_across_promotion() {
+    use velox::pty::{PTY_BUFFER_SIZE, SMALL_PTY_BUFFER_SIZE, recycle_pty_buffer};
+
+    // Pre-populate the global pool with 0xA5-poisoned buffers of both sizes
+    for _ in 0..4 {
+        recycle_pty_buffer(vec![0xA5u8; SMALL_PTY_BUFFER_SIZE]);
+        recycle_pty_buffer(vec![0xA5u8; PTY_BUFFER_SIZE]);
+    }
+
+    let (sender, receiver) = channel();
+    let proxy = EventLoopProxy::new(sender, -1);
+    let mut reactor = PtyReactor::new(proxy).expect("Failed to create PtyReactor");
+    let (pty, mut write_end) = create_test_pipe();
+    reactor.register(1, 0, 42, pty).unwrap();
+
+    // 1. Small interactive read (< 4 KiB)
+    let small_msg = b"interactive-17byt";
+    write_end.write_all(small_msg).unwrap();
+    let ev1 = receiver.recv_timeout(Duration::from_millis(500)).unwrap();
+    match ev1 {
+        CustomEvent::PtyData { data, .. } => {
+            assert_eq!(data.as_slice(), small_msg);
+            recycle_pty_buffer(data);
+        }
+        _ => panic!("Expected PtyData for small interactive write"),
+    }
+
+    // 2. Write crossing 4 KiB -> 64 KiB promotion and beyond (70 KiB total)
+    let large_payload: Vec<u8> = (0..(70 * 1024))
+        .map(|i| b'a' + (i % 26) as u8)
+        .collect();
+    let writer_copy = large_payload.clone();
+    let writer = std::thread::spawn(move || {
+        write_end.write_all(&writer_copy).unwrap();
+    });
+
+    let mut received = Vec::with_capacity(large_payload.len());
+    while received.len() < large_payload.len() {
+        match receiver.recv_timeout(Duration::from_secs(2)) {
+            Ok(CustomEvent::PtyData { data, .. }) => {
+                assert!(data.len() <= PTY_BUFFER_SIZE);
+                assert!(!data.contains(&0xA5), "Poison sentinel leaked into PtyData!");
+                received.extend_from_slice(&data);
+                recycle_pty_buffer(data);
+            }
+            _ => panic!("Expected PtyData during 70 KiB burst"),
+        }
+    }
+    writer.join().unwrap();
+    assert_eq!(received, large_payload);
+    reactor.shutdown();
+}

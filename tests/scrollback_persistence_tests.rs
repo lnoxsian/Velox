@@ -39,6 +39,9 @@ fn test_failed_disk_writes_bounded_memory_growth() {
         scrollback.push_line(&[cell], false);
     }
 
+    // Wait for background worker failures to settle
+    scrollback.flush();
+
     // Persistence must have failed and transitioned to Disabled
     assert_eq!(scrollback.persistence_state(), PersistenceState::Disabled);
     assert!(scrollback.is_persistence_disabled());
@@ -72,6 +75,7 @@ fn test_corrupt_chunk_deserialization_recovery() {
         scrollback.push_line(&[cell], false);
     }
 
+    scrollback.flush();
     assert_eq!(scrollback.chunk_count(), 1);
 
     // Verify row 0 is initially readable from disk
@@ -163,6 +167,7 @@ fn test_oversized_chunk_metadata_rejection() {
     for _ in 0..600 {
         scrollback.push_line(&[make_test_cell('O', 123)], false);
     }
+    scrollback.flush();
     assert_eq!(scrollback.chunk_count(), 1);
 
     // Invalidate caches
@@ -196,6 +201,7 @@ fn test_scrollback_recovery_on_clear() {
     for _ in 0..600 {
         scrollback.push_line(&[make_test_cell('X', 100)], false);
     }
+    scrollback.flush();
     assert!(scrollback.is_persistence_disabled());
 
     // Clear scrollback
@@ -213,6 +219,7 @@ fn test_scrollback_recovery_on_clear() {
     for _ in 0..600 {
         scrollback.push_line(&[make_test_cell('Y', 200)], false);
     }
+    scrollback.flush();
     assert_eq!(scrollback.chunk_count(), 1);
     assert_eq!(scrollback.get_row(0).unwrap().cells[0].character, 'Y');
 }

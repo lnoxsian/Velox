@@ -1,7 +1,7 @@
 use crate::app::app::{CustomEvent, EventLoopProxy, WindowId};
 use crate::pty::buffer_pool::{
-    PTY_BUFFER_SIZE, SMALL_PTY_BUFFER_SIZE, acquire_pty_buffer, acquire_pty_buffer_for_len,
-    recycle_pty_buffer,
+    PTY_BUFFER_SIZE, SMALL_PTY_BUFFER_SIZE, acquire_pty_read_buffer,
+    acquire_pty_read_buffer_for_len, recycle_pty_buffer,
 };
 use crate::pty::master::PtyMaster;
 use std::collections::{HashMap, VecDeque};
@@ -655,36 +655,33 @@ fn run_reactor_loop(
                     let pty = &reg.pty;
 
                     // Adaptive batch read: start with small 4KB buffer for prompt / interactive latency,
-                    // expanding seamlessly to 64KB on bulk throughput streams.
-                    let mut batch = acquire_pty_buffer_for_len(SMALL_PTY_BUFFER_SIZE);
-                    let mut offset = 0;
+                    // expanding seamlessly to 64KB on bulk throughput streams without zero-filling.
+                    let mut batch = acquire_pty_read_buffer_for_len(SMALL_PTY_BUFFER_SIZE);
                     let mut exit_detected = false;
 
                     loop {
-                        match pty.read(&mut batch[offset..]) {
+                        match batch.read_with(|spare| pty.read_uninit(spare)) {
                             Ok(0) => {
                                 // EOF
                                 exit_detected = true;
                                 break;
                             }
-                            Ok(n) => {
-                                offset += n;
-                                if offset >= batch.len() {
-                                    if batch.len() < PTY_BUFFER_SIZE {
-                                        let mut large = acquire_pty_buffer();
-                                        large[..offset].copy_from_slice(&batch[..offset]);
-                                        recycle_pty_buffer(batch);
+                            Ok(_) => {
+                                if batch.is_full() {
+                                    if batch.capacity() < PTY_BUFFER_SIZE {
+                                        let mut large = acquire_pty_read_buffer();
+                                        large.extend_from_slice(batch.as_slice());
+                                        recycle_pty_buffer(batch.into_vec());
                                         batch = large;
                                     } else {
-                                        let send_buf = batch;
+                                        let send_buf = batch.into_vec();
                                         let _ = proxy.send(CustomEvent::PtyData {
                                             window_id: key.window_id,
                                             tab_id: key.tab_id,
                                             pane_id: key.pane_id,
                                             data: send_buf,
                                         });
-                                        batch = acquire_pty_buffer();
-                                        offset = 0;
+                                        batch = acquire_pty_read_buffer();
                                     }
                                 }
                             }
@@ -710,16 +707,15 @@ fn run_reactor_loop(
                         }
                     }
 
-                    if offset > 0 {
-                        batch.truncate(offset);
+                    if !batch.is_empty() {
                         let _ = proxy.send(CustomEvent::PtyData {
                             window_id: key.window_id,
                             tab_id: key.tab_id,
                             pane_id: key.pane_id,
-                            data: batch,
+                            data: batch.into_vec(),
                         });
                     } else {
-                        recycle_pty_buffer(batch);
+                        recycle_pty_buffer(batch.into_vec());
                     }
 
                     if !exit_detected

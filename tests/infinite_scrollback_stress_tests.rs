@@ -25,6 +25,7 @@ fn test_infinite_scrollback_million_lines_memory_bounded() {
         scrollback.push_line(&[cell], i % 3 == 0);
     }
 
+    scrollback.flush();
     assert_eq!(scrollback.len(), total_lines);
 
     // Verify chunking on disk
@@ -137,6 +138,7 @@ fn test_infinite_scrollback_all_cell_attributes_intact() {
         scrollback.push_line(&test_cells, i % 2 == 0);
     }
 
+    scrollback.flush();
     assert!(scrollback.chunk_count() >= 1);
 
     // Retrieve line 0 from disk

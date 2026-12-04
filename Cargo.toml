@@ -50,6 +50,10 @@ harness = false
 name = "pty_startup"
 harness = false
 
+[[bench]]
+name = "pty_throughput"
+harness = false
+
 [profile.release]
 opt-level = 3
 lto = "fat"

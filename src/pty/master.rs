@@ -258,14 +258,30 @@ impl PtyMaster {
     }
 
     pub fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.fd < 0 {
+        // SAFETY: `&mut [u8]` has identical layout to `&mut [MaybeUninit<u8>]` and
+        // `read_uninit` only writes into `buf` without uninitializing any bytes.
+        let uninit_buf = unsafe {
+            std::slice::from_raw_parts_mut(
+                buf.as_mut_ptr() as *mut std::mem::MaybeUninit<u8>,
+                buf.len(),
+            )
+        };
+        self.read_uninit(uninit_buf)
+    }
+
+    /// Reads up to `buf.len()` bytes directly into uninitialized buffer memory.
+    /// On `Ok(n)`, `buf[..n]` is guaranteed to be initialized by the OS kernel (`n <= buf.len()`).
+    pub fn read_uninit(&self, buf: &mut [std::mem::MaybeUninit<u8>]) -> std::io::Result<usize> {
+        if self.fd < 0 || buf.is_empty() {
             return Ok(0);
         }
         loop {
             let res =
                 unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if res >= 0 {
-                return Ok(res as usize);
+                let n = res as usize;
+                debug_assert!(n <= buf.len());
+                return Ok(n);
             }
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {

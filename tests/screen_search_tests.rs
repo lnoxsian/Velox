@@ -648,3 +648,106 @@ fn test_terminal_text_does_not_overlap_with_find_or_error_banner() {
         "Pane height must be fully restored"
     );
 }
+
+#[test]
+fn test_search_overlay_spans_full_terminal_width_with_vertical_splits() {
+    let (pty, _read_end) = create_test_pty_pipe();
+    let mut ws = WindowState::create_test_window_state(pty, 80, 24);
+
+    let first_pane_id = ws.active_pane().id;
+    let second_pane_id = ws
+        .split_active_pane(velox::app::split::SplitDirection::Vertical)
+        .expect("Vertical split must succeed");
+    assert_ne!(first_pane_id, second_pane_id);
+    assert_eq!(ws.active_pane().id, second_pane_id);
+
+    // Put distinct text in each split pane
+    {
+        let grid = ws.tabs[ws.active_tab_index]
+            .tree
+            .find_pane_mut(first_pane_id)
+            .unwrap()
+            .terminal
+            .active_grid_mut();
+        for (i, c) in "alpha_left_only".chars().enumerate() {
+            grid.cells[i].character = c;
+        }
+    }
+    {
+        let grid = ws.tabs[ws.active_tab_index]
+            .tree
+            .find_pane_mut(second_pane_id)
+            .unwrap()
+            .terminal
+            .active_grid_mut();
+        for (i, c) in "beta_right_only".chars().enumerate() {
+            grid.cells[i].character = c;
+        }
+    }
+
+    // Open search while focused on the second (right) split
+    ws.handle_keyboard_input(
+        &Key::Character("f".to_string()),
+        None,
+        ModifiersState::CONTROL,
+    );
+    assert!(ws.search.is_open);
+    ws.draw();
+
+    let win_w = ws.window.width() as f64;
+    let (box_x, box_y, box_w, box_h) = ws
+        .search_overlay_rect()
+        .expect("Search overlay rect must exist when open");
+    assert_eq!(box_x, 0.0, "Search overlay must start at x=0 under terminal");
+    assert_eq!(
+        box_w, win_w,
+        "Search overlay must span full terminal width across splits"
+    );
+    assert!(box_h > 0.0);
+
+    // Neither split pane may overlap the bottom search bar
+    let (pane_rects, _) = ws.recalculate_panes_layout(ws.active_tab_index);
+    assert_eq!(pane_rects.len(), 2);
+    for rect in &pane_rects {
+        assert!(
+            rect.y + rect.height <= box_y as f32,
+            "Split pane {} bottom ({}) must not overlap search bar top ({})",
+            rect.pane_id,
+            rect.y + rect.height,
+            box_y
+        );
+    }
+
+    // Typing a query searches only the focused split (second_pane_id)
+    for ch in "beta_right_only".chars() {
+        ws.handle_keyboard_input(
+            &Key::Character(ch.to_string()),
+            Some(&ch.to_string()),
+            ModifiersState::empty(),
+        );
+    }
+    ws.draw();
+    assert_eq!(
+        ws.search.matches.len(),
+        1,
+        "Query present in focused split must be found"
+    );
+
+    // Query present only in unfocused split must yield 0 matches
+    for _ in 0.."beta_right_only".len() {
+        ws.handle_keyboard_input(&Key::Named(NamedKey::Backspace), None, ModifiersState::empty());
+    }
+    for ch in "alpha_left_only".chars() {
+        ws.handle_keyboard_input(
+            &Key::Character(ch.to_string()),
+            Some(&ch.to_string()),
+            ModifiersState::empty(),
+        );
+    }
+    ws.draw();
+    assert_eq!(
+        ws.search.matches.len(),
+        0,
+        "Query only in unfocused split must not match"
+    );
+}
