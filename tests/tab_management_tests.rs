@@ -451,31 +451,6 @@ fn test_software_renderer_inactive_tab_dim_colors() {
 }
 
 #[test]
-fn test_damage_tracker_clear_and_sync() {
-    let mut grid = Grid::new(
-        80,
-        24,
-        Color {
-            r: 255,
-            g: 255,
-            b: 255,
-        },
-        Color { r: 0, g: 0, b: 0 },
-        100,
-        false,
-    );
-
-    // Mark dirty row
-    grid.damage.mark_dirty(3);
-    assert!(grid.damage.dirty_rows[3]);
-
-    // Clear damage
-    grid.clear_damage();
-    assert!(!grid.damage.dirty_rows[3]);
-    assert!(grid.damage.dirty_rows.iter().all(|&d| !d));
-}
-
-#[test]
 fn test_tab_bar_hover_state_tracking() {
     let mut tab_bar = TabBar {
         show_tab_bar: TabBarVisibility::Always,

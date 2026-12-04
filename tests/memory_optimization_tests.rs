@@ -205,24 +205,6 @@ fn test_pty_buffer_pool_acquire_and_recycle() {
 }
 
 #[test]
-fn test_global_scrollback_cache_lru_eviction() {
-    let global_cache = velox::screen::scrollback::get_global_scrollback_cache();
-    let mut lock = global_cache.lock().unwrap();
-
-    let storage_id = 99999u64;
-    let chunk = Chunk::new();
-
-    // Insert chunks
-    for i in 0..10 {
-        lock.insert(storage_id, i, chunk.clone());
-    }
-
-    assert!(lock.get(storage_id, 0).is_some());
-    lock.invalidate_storage(storage_id);
-    assert!(lock.get(storage_id, 0).is_none());
-}
-
-#[test]
 fn test_fallback_unload_all_and_prune_idle() {
     let mut manager = FallbackManager::new();
     let _ = manager.find_fallback_for_char('\u{1f600}'); // emoji
@@ -244,13 +226,21 @@ fn test_fallback_unload_all_and_prune_idle() {
 }
 
 #[test]
-fn test_global_scrollback_cache_clear() {
+fn test_global_scrollback_cache_invalidate_and_clear() {
     let global_cache = velox::screen::scrollback::get_global_scrollback_cache();
+    let chunk = Chunk::new();
+
     {
         let mut lock = global_cache.lock().unwrap();
-        let chunk = Chunk::new();
+        for i in 0..10 {
+            lock.insert(99999, i, chunk.clone());
+        }
         lock.insert(1001, 0, chunk.clone());
         lock.insert(1002, 0, chunk);
+
+        assert!(lock.get(99999, 0).is_some());
+        lock.invalidate_storage(99999);
+        assert!(lock.get(99999, 0).is_none());
         assert!(lock.get(1001, 0).is_some());
     }
 

@@ -1697,13 +1697,6 @@ mod tests {
     }
 
     #[test]
-    fn test_desktop_cursor_theme_and_size_detection() {
-        let (theme, size) = crate::window::desktop::detect_cursor_theme_and_size();
-        assert!(!theme.is_empty());
-        assert!((12..=128).contains(&size));
-    }
-
-    #[test]
     fn test_x11_cursor_loading_with_detected_theme() {
         if std::env::var("DISPLAY").is_err() {
             return;

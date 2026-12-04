@@ -101,10 +101,26 @@ fn test_search_interactive_typing_and_navigation() {
     assert_eq!(ws.search.matches.len(), 3);
 
     // 6. Escape closes search and clears highlights
-    ws.handle_keyboard_input(&Key::Named(NamedKey::Escape), None, ModifiersState::empty());
+    let esc_handled =
+        ws.handle_keyboard_input(&Key::Named(NamedKey::Escape), None, ModifiersState::empty());
+    assert!(!esc_handled);
+    assert_eq!(
+        read_pty_output(&read_end),
+        b"",
+        "Escape must not leak to PTY when closing search"
+    );
     assert!(!ws.search.is_open);
     assert!(ws.search.matches.is_empty());
     assert_eq!(ws.search.query, "alph", "Query must be retained");
+
+    // 7. Subsequent Ctrl+F re-opens and restores matches
+    ws.handle_keyboard_input(
+        &Key::Character("f".to_string()),
+        None,
+        ModifiersState::CONTROL,
+    );
+    assert!(ws.search.is_open);
+    assert_eq!(ws.search.matches.len(), 3);
 }
 
 #[test]

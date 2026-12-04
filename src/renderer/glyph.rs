@@ -750,6 +750,13 @@ impl GlyphCache {
 
             if char_glyph_id.0 != 0 {
                 let scale: PxScale;
+                let should_shear = is_synthetic_italic
+                    && !is_nerd_or_pua
+                    && !key.wide
+                    && !is_pw_sep
+                    && !is_box
+                    && !is_braille;
+                let mut reused_probe: Option<ab_glyph::OutlinedGlyph> = None;
 
                 if is_pw_sep {
                     let probe_scale = PxScale::from(font_scale);
@@ -763,10 +770,11 @@ impl GlyphCache {
                             let sh = self.cell_height as f32 / ph;
                             scale = PxScale::from(font_scale * sw.min(sh));
                         } else {
-                            scale = PxScale::from(font_scale);
+                            scale = probe_scale;
+                            reused_probe = Some(outlined);
                         }
                     } else {
-                        scale = PxScale::from(font_scale);
+                        scale = probe_scale;
                     }
                 } else if is_nerd_or_pua || key.wide {
                     let probe_scale = PxScale::from(font_scale);
@@ -800,10 +808,11 @@ impl GlyphCache {
                             let fit = sh.min(sw).clamp(0.05, 3.0);
                             scale = PxScale::from(font_scale * fit);
                         } else {
-                            scale = PxScale::from(font_scale);
+                            scale = probe_scale;
+                            reused_probe = Some(outlined);
                         }
                     } else {
-                        scale = PxScale::from(font_scale);
+                        scale = probe_scale;
                     }
                 } else if is_box || is_braille {
                     scale = PxScale::from(font_scale);
@@ -835,23 +844,27 @@ impl GlyphCache {
                         if fit < 1.0 {
                             scale = PxScale::from(font_scale * fit);
                         } else {
-                            scale = PxScale::from(font_scale);
+                            scale = probe_scale;
+                            if !should_shear {
+                                reused_probe = Some(outlined);
+                            }
                         }
                     } else {
-                        scale = PxScale::from(font_scale);
+                        scale = probe_scale;
                     }
                 }
 
                 let scaled_font = char_font.as_scaled(scale);
                 font_adv = scaled_font.h_advance(char_glyph_id);
 
-                let should_shear = is_synthetic_italic && !is_nerd_or_pua && !key.wide && !is_pw_sep && !is_box && !is_braille;
-                let outlined_opt = crate::font::resolved::get_or_create_outlined_glyph(
-                    char_font,
-                    char_glyph_id,
-                    scale,
-                    should_shear,
-                );
+                let outlined_opt = reused_probe.or_else(|| {
+                    crate::font::resolved::get_or_create_outlined_glyph(
+                        char_font,
+                        char_glyph_id,
+                        scale,
+                        should_shear,
+                    )
+                });
 
                 if let Some(outlined) = outlined_opt {
                     let bounds = outlined.px_bounds();

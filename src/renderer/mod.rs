@@ -105,6 +105,7 @@ use decorations::{
 use primitives::try_render_primitive;
 use raster::{
     blit_alpha_glyph, blit_alpha_glyph_clipped, blit_alpha_glyph_clipped_opaque,
+    blit_alpha_glyph_slice_clipped, blit_alpha_glyph_slice_clipped_opaque,
     blit_color_glyph_clipped, blit_color_glyph_clipped_opaque,
 };
 use std::time::Instant;
@@ -132,12 +133,97 @@ pub struct CpuRowState {
     pub last_selection_range: Option<(usize, usize)>,
 }
 
+/// Surface style category for a resolved cell, used to detect contrast boundaries
+/// when a 2-cell glyph spans across `[l, r]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SurfaceKind {
+    Normal = 0,
+    Reverse = 1,
+    Selection = 2,
+    SearchMatch = 3,
+    BlockCursor = 4,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedCell {
     pub fg: u32,
     pub bg: u32,
     pub glyph_key: Option<GlyphKey>,
     pub flags: CellFlags,
+    pub surface_kind: SurfaceKind,
+}
+
+const _: () = assert!(std::mem::size_of::<ResolvedCell>() <= 20);
+
+/// Blit an overflowing monochrome glyph split across two adjacent cells with distinct foregrounds.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blit_alpha_glyph_pair(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: u32,
+    cell_w: u32,
+    mask: &[u8],
+    glyph_w: u16,
+    glyph_h: u16,
+    left_fg: u32,
+    right_fg: u32,
+    clip_w: u32,
+    clip_h: u32,
+    is_opaque: bool,
+) {
+    let left_clip_w = cell_w.min(clip_w);
+    let right_clip_w = clip_w.saturating_sub(cell_w);
+    if is_opaque {
+        blit_alpha_glyph_clipped_opaque(
+            fb,
+            px,
+            py,
+            mask,
+            glyph_w,
+            glyph_h,
+            left_fg,
+            left_clip_w,
+            clip_h,
+        );
+        blit_alpha_glyph_slice_clipped_opaque(
+            fb,
+            px + cell_w,
+            py,
+            mask,
+            glyph_w,
+            glyph_h,
+            cell_w,
+            right_fg,
+            right_clip_w,
+            clip_h,
+        );
+    } else {
+        blit_alpha_glyph_clipped(
+            fb,
+            px,
+            py,
+            mask,
+            glyph_w,
+            glyph_h,
+            left_fg,
+            left_clip_w,
+            clip_h,
+        );
+        blit_alpha_glyph_slice_clipped(
+            fb,
+            px + cell_w,
+            py,
+            mask,
+            glyph_w,
+            glyph_h,
+            cell_w,
+            right_fg,
+            right_clip_w,
+            clip_h,
+        );
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2140,6 +2226,7 @@ impl CpuRenderer {
                     bg: default_pane_bg,
                     glyph_key: None,
                     flags: CellFlags::empty(),
+                    surface_kind: SurfaceKind::Normal,
                 },
             );
         }
@@ -2287,6 +2374,7 @@ impl CpuRenderer {
             bg: default_pane_bg,
             glyph_key: None,
             flags: CellFlags::empty(),
+            surface_kind: SurfaceKind::Normal,
         }; 512];
 
         for &y in &dirty_rows {
@@ -2385,6 +2473,7 @@ impl CpuRenderer {
                 }
 
                 // Task 1: Single pass color resolution into resolved scratch buffer
+                let mut block_cursor_base_fg = 0u32;
                 for col in 0..grid_w {
                     let cell = row_cells.get(col).unwrap_or(&default_cell);
                     let is_selected = is_column_selected(
@@ -2408,6 +2497,16 @@ impl CpuRenderer {
                         default_pane_bg,
                     );
 
+                    let mut surface_kind = if is_inverted {
+                        if is_selected {
+                            SurfaceKind::Selection
+                        } else {
+                            SurfaceKind::Reverse
+                        }
+                    } else {
+                        SurfaceKind::Normal
+                    };
+
                     if !is_selected && !row_matches.is_empty() {
                         for &(match_idx, start_col, end_col) in &row_matches {
                             if col >= start_col && col < end_col {
@@ -2418,6 +2517,7 @@ impl CpuRenderer {
                                     bg = PackedColor::from_rgb(230, 190, 40).to_u32();
                                     fg = PackedColor::from_rgb(0, 0, 0).to_u32();
                                 }
+                                surface_kind = SurfaceKind::SearchMatch;
                                 break;
                             }
                         }
@@ -2430,6 +2530,8 @@ impl CpuRenderer {
                         && is_focused;
 
                     if is_block_cursor {
+                        block_cursor_base_fg = fg;
+                        surface_kind = SurfaceKind::BlockCursor;
                         let cell_fg = resolve_bold_bright_fg(
                             cell.foreground,
                             cell.flags,
@@ -2458,18 +2560,12 @@ impl CpuRenderer {
                         let is_bold = cell.flags.contains(CellFlags::BOLD);
                         let is_italic = cell.flags.contains(CellFlags::ITALIC);
                         let is_wide = cell.flags.contains(CellFlags::WIDE);
-                        let next_is_block_cursor = is_cursor_row
-                            && col + 1 == pane.display_cursor_x
-                            && pane.cursor_shape == CursorShape::Block
-                            && pane.is_active
-                            && is_focused;
                         let allow_overflow = !is_wide
                             && !cell.character.is_ascii()
                             && col + 1 < grid_w
                             && row_cells
                                 .get(col + 1)
-                                .is_none_or(|next| next.character == ' ')
-                            && !next_is_block_cursor;
+                                .is_none_or(|next| next.character == ' ');
                         Some(GlyphKey::with_overflow(
                             cell.character,
                             is_bold,
@@ -2486,6 +2582,7 @@ impl CpuRenderer {
                         bg,
                         glyph_key,
                         flags: cell.flags,
+                        surface_kind,
                     };
 
                     if bg != default_pane_bg {
@@ -2514,11 +2611,7 @@ impl CpuRenderer {
                     for col in 0..grid_w {
                         let cell = row_cells.get(col).unwrap_or(&default_cell);
                         let res = &resolved[col];
-                        let is_cursor = is_cursor_row && col == pane.display_cursor_x;
-                        let is_block_cursor = is_cursor
-                            && pane.cursor_shape == CursorShape::Block
-                            && pane.is_active
-                            && is_focused;
+                        let is_block_cursor = res.surface_kind == SurfaceKind::BlockCursor;
 
                         let is_solid_block = cell.character == '█'
                             && !is_block_cursor
@@ -2714,7 +2807,47 @@ impl CpuRenderer {
                                         }
                                     } else {
                                         let mask = glyph_cache.atlas.get_alpha(&glyph_ref);
-                                        if is_opaque {
+                                        let split_for_surface = (glyph_ref.width as u32) > cell_w
+                                            && g_clip_w > cell_w
+                                            && col + 1 < grid_w
+                                            && res.surface_kind != resolved[col + 1].surface_kind;
+
+                                        if split_for_surface {
+                                            let next_res = &resolved[col + 1];
+                                            let right_fg =
+                                                if next_res.surface_kind != SurfaceKind::Normal {
+                                                    next_res.fg
+                                                } else if res.surface_kind
+                                                    == SurfaceKind::BlockCursor
+                                                {
+                                                    block_cursor_base_fg
+                                                } else {
+                                                    palette
+                                                        .resolve_cell_colors_pane(
+                                                            cell,
+                                                            false,
+                                                            pane.bold_is_bright,
+                                                            pane_effective_dim,
+                                                            pane.theme,
+                                                            default_pane_bg,
+                                                        )
+                                                        .0
+                                                };
+                                            blit_alpha_glyph_pair(
+                                                fb,
+                                                px,
+                                                py,
+                                                cell_w,
+                                                mask,
+                                                glyph_ref.width,
+                                                glyph_ref.height,
+                                                fg,
+                                                right_fg,
+                                                g_clip_w,
+                                                clip_h,
+                                                is_opaque,
+                                            );
+                                        } else if is_opaque {
                                             blit_alpha_glyph_clipped_opaque(
                                                 fb,
                                                 px,

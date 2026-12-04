@@ -2,10 +2,45 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::process::Command;
 use velox::diagnostics::format_terminal_diagnostics;
+use velox::pty::master::PtyMaster;
 use velox::pty::{
     VELOX_COLORTERM, VELOX_TERM, configure_terminal_environment, spawn_process, spawn_terminal_pty,
     spawn_terminal_pty_with_size,
 };
+
+fn read_pty_output(pty: &PtyMaster, stop_substr: Option<&str>) -> String {
+    let mut output = String::new();
+    let mut buf = [0u8; 1024];
+    let start = std::time::Instant::now();
+
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        match pty.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                output.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if let Some(needle) = stop_substr
+                    && output.contains(needle)
+                {
+                    break;
+                }
+            }
+            Ok(_) => break,
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+
+    if let Some(pid) = pty.child_pid {
+        let mut status = 0;
+        unsafe {
+            libc::waitpid(pid as i32, &mut status, 0);
+        }
+    }
+
+    output
+}
 
 #[test]
 fn test_terminal_environment_constants() {
@@ -15,18 +50,27 @@ fn test_terminal_environment_constants() {
 
 #[test]
 fn test_configure_terminal_environment_sets_expected_profile() {
-    let mut cmd = Command::new("/bin/sh");
-    configure_terminal_environment(&mut cmd);
+    for mut cmd in [
+        Command::new("/bin/sh"),
+        Command::new("/usr/bin/fish"),
+        {
+            let mut explicit = Command::new("git");
+            explicit.args(["status", "--short"]);
+            explicit
+        },
+    ] {
+        configure_terminal_environment(&mut cmd);
 
-    let envs: HashMap<_, _> = cmd.get_envs().collect();
-    assert_eq!(
-        envs.get(OsStr::new("TERM")),
-        Some(&Some(OsStr::new(VELOX_TERM)))
-    );
-    assert_eq!(
-        envs.get(OsStr::new("COLORTERM")),
-        Some(&Some(OsStr::new(VELOX_COLORTERM)))
-    );
+        let envs: HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("TERM")),
+            Some(&Some(OsStr::new(VELOX_TERM)))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("COLORTERM")),
+            Some(&Some(OsStr::new(VELOX_COLORTERM)))
+        );
+    }
 }
 
 #[test]
@@ -60,31 +104,38 @@ fn test_configure_terminal_environment_does_not_set_vte_or_terminator_variables(
 
 #[test]
 fn test_configure_terminal_environment_does_not_overwrite_system_variables() {
+    let preserved = [
+        ("PATH", "/deterministic/bin"),
+        ("HOME", "/deterministic/home"),
+        ("LANG", "en_US.UTF-8"),
+        ("LC_CTYPE", "UTF-8"),
+        ("USER", "testuser"),
+        ("LOGNAME", "testuser"),
+        ("SHELL", "/bin/fish"),
+        ("LANGUAGE", "en_US:en"),
+        ("LC_ALL", "C.UTF-8"),
+        ("XDG_CONFIG_DIRS", "/etc/xdg"),
+        ("XDG_DATA_DIRS", "/usr/share"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+        ("DISPLAY", ":0"),
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("HTTP_PROXY", "http://127.0.0.1:8080"),
+        ("HTTPS_PROXY", "http://127.0.0.1:8080"),
+        ("NO_PROXY", "localhost,127.0.0.1"),
+        ("SSH_AUTH_SOCK", "/run/user/1000/ssh.socket"),
+    ];
     let mut cmd = Command::new("/bin/sh");
-    cmd.env("PATH", "/usr/local/bin:/usr/bin");
-    cmd.env("HOME", "/home/velox_tester");
-    cmd.env("LANG", "en_US.UTF-8");
-    cmd.env("LC_CTYPE", "UTF-8");
+    for &(k, v) in &preserved {
+        cmd.env(k, v);
+    }
 
     configure_terminal_environment(&mut cmd);
 
     let envs: HashMap<_, _> = cmd.get_envs().collect();
-    assert_eq!(
-        envs.get(OsStr::new("PATH")),
-        Some(&Some(OsStr::new("/usr/local/bin:/usr/bin")))
-    );
-    assert_eq!(
-        envs.get(OsStr::new("HOME")),
-        Some(&Some(OsStr::new("/home/velox_tester")))
-    );
-    assert_eq!(
-        envs.get(OsStr::new("LANG")),
-        Some(&Some(OsStr::new("en_US.UTF-8")))
-    );
-    assert_eq!(
-        envs.get(OsStr::new("LC_CTYPE")),
-        Some(&Some(OsStr::new("UTF-8")))
-    );
+    for &(k, v) in &preserved {
+        assert_eq!(envs.get(OsStr::new(k)), Some(&Some(OsStr::new(v))));
+    }
 }
 
 #[test]
@@ -102,35 +153,7 @@ fn test_spawn_terminal_pty_integration_preserves_environment_and_sets_term() {
     let pty = spawn_terminal_pty("/bin/sh", Some(&cmd_args), None)
         .expect("spawn_terminal_pty failed for integration test");
 
-    let mut output = String::new();
-    let mut buf = [0u8; 1024];
-    let start = std::time::Instant::now();
-
-    while start.elapsed() < std::time::Duration::from_secs(3) {
-        match pty.read(&mut buf) {
-            Ok(n) if n > 0 => {
-                output.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if output.contains("tty") {
-                    break;
-                }
-            }
-            Ok(_) => break,
-            Err(e) if e.raw_os_error() == Some(libc::EIO) => {
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(_) => break,
-        }
-    }
-
-    if let Some(pid) = pty.child_pid {
-        let mut status = 0;
-        unsafe {
-            libc::waitpid(pid as i32, &mut status, 0);
-        }
-    }
+    let output = read_pty_output(&pty, Some("tty"));
 
     assert!(
         output.contains("xterm-256color"),
@@ -166,35 +189,10 @@ fn test_spawn_process_interactive_shell_preserves_environment() {
         b"printf 'RESULT:%s:%s:%s\\n' \"$TERM\" \"$COLORTERM\" \"$VELOX_TEST_INHERITED\"; exit\n";
     let _ = pty.write(cmd);
 
-    let mut output = String::new();
-    let mut buf = [0u8; 1024];
-    let start = std::time::Instant::now();
-
-    while start.elapsed() < std::time::Duration::from_secs(3) {
-        match pty.read(&mut buf) {
-            Ok(n) if n > 0 => {
-                output.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if output.contains("RESULT:xterm-256color:truecolor:value-from-parent") {
-                    break;
-                }
-            }
-            Ok(_) => break,
-            Err(e) if e.raw_os_error() == Some(libc::EIO) => {
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(_) => break,
-        }
-    }
-
-    if let Some(pid) = pty.child_pid {
-        let mut status = 0;
-        unsafe {
-            libc::waitpid(pid as i32, &mut status, 0);
-        }
-    }
+    let output = read_pty_output(
+        &pty,
+        Some("RESULT:xterm-256color:truecolor:value-from-parent"),
+    );
 
     assert!(output.contains("RESULT:xterm-256color:truecolor:value-from-parent"));
 }
@@ -225,33 +223,7 @@ fn test_spawn_terminal_pty_with_initial_geometry() {
     let pty = spawn_terminal_pty_with_size("/bin/sh", Some(&cmd), None, Some((135, 42)))
         .expect("spawn_terminal_pty_with_size must succeed with initial geometry");
 
-    let mut output = String::new();
-    let mut buf = [0u8; 512];
-    let start = std::time::Instant::now();
-
-    while start.elapsed() < std::time::Duration::from_secs(3) {
-        match pty.read(&mut buf) {
-            Ok(n) if n > 0 => {
-                output.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if output.contains("42 135") {
-                    break;
-                }
-            }
-            Ok(_) => break,
-            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(_) => break,
-        }
-    }
-
-    if let Some(pid) = pty.child_pid {
-        let mut status = 0;
-        unsafe {
-            libc::waitpid(pid as i32, &mut status, 0);
-        }
-    }
+    let output = read_pty_output(&pty, Some("42 135"));
 
     assert!(
         output.contains("42 135"),
@@ -289,30 +261,7 @@ fn test_spawn_process_invalid_working_directory_fallback() {
         "spawn_terminal_pty must gracefully fall back to $HOME when requested directory is invalid",
     );
 
-    let mut output = String::new();
-    let mut buf = [0u8; 512];
-    let start = std::time::Instant::now();
-
-    while start.elapsed() < std::time::Duration::from_secs(3) {
-        match pty.read(&mut buf) {
-            Ok(n) if n > 0 => {
-                output.push_str(&String::from_utf8_lossy(&buf[..n]));
-            }
-            Ok(_) => break,
-            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(_) => break,
-        }
-    }
-
-    if let Some(pid) = pty.child_pid {
-        let mut status = 0;
-        unsafe {
-            libc::waitpid(pid as i32, &mut status, 0);
-        }
-    }
+    let output = read_pty_output(&pty, None);
 
     assert!(
         !output.trim().is_empty(),

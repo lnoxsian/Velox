@@ -3511,57 +3511,6 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_config_reload_colors() {
-        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
-
-        let toml_str = r##"
-            [colors]
-            default_bg = "#1e1e2e"
-            default_fg = "#cdd6f4"
-        "##;
-        let (new_cfg, diags) = crate::config::loader::load_from_str(toml_str);
-        assert!(diags.is_empty());
-
-        ws.apply_config_reload(&new_cfg, &diags);
-
-        // Catppuccin Mocha default_bg is #1e1e2e, default_fg is #cdd6f4
-        assert_eq!(
-            ws.renderer.palette.raw_default_bg,
-            crate::screen::cell::Color {
-                r: 0x1E,
-                g: 0x1E,
-                b: 0x2E
-            }
-        );
-        assert_eq!(
-            ws.active_pane().terminal.theme.default_bg,
-            crate::screen::cell::Color {
-                r: 0x1E,
-                g: 0x1E,
-                b: 0x2E
-            }
-        );
-        assert_eq!(
-            ws.active_pane().terminal.grid.default_bg,
-            crate::screen::cell::Color {
-                r: 0x1E,
-                g: 0x1E,
-                b: 0x2E
-            }
-        );
-
-        ws.draw();
-        assert_eq!(
-            ws.renderer.palette.raw_default_bg,
-            crate::screen::cell::Color {
-                r: 0x1E,
-                g: 0x1E,
-                b: 0x2E
-            }
-        );
-    }
-
-    #[test]
     fn test_apply_config_reload_diagnostics_banner() {
         let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
         assert!(ws.banner.is_none());

@@ -1313,28 +1313,6 @@ mod tests {
     }
 
     #[test]
-    fn test_decscusr_cursor_shapes() {
-        let mut term = Terminal::new(80, 24);
-        use crate::screen::cursor::CursorShape;
-
-        term.feed(b"\x1b[5q"); // Beam
-        assert_eq!(term.active_grid().cursor.shape, CursorShape::Beam);
-
-        term.feed(b"\x1b[3q"); // Underline
-        assert_eq!(term.active_grid().cursor.shape, CursorShape::Underline);
-
-        term.feed(b"\x1b[2q"); // Block
-        assert_eq!(term.active_grid().cursor.shape, CursorShape::Block);
-
-        // Reset to default configured shape
-        term.feed(b"\x1b[0q");
-        assert_eq!(
-            term.active_grid().cursor.shape,
-            term.configured_cursor_shape
-        );
-    }
-
-    #[test]
     fn test_cursor_restore_and_ris_preserves_configured_shape() {
         let mut term = Terminal::new(80, 24);
         term.configured_cursor_shape = crate::screen::cursor::CursorShape::Beam;

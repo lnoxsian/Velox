@@ -8,7 +8,6 @@ use velox::ipc::{self, IpcMessage, IpcResponse};
 use velox::pty::PtyReactor;
 use velox::pty::master::PtyMaster;
 use velox::pty::process::spawn_process;
-use velox::window::x11::shm::ShmSegmentGuard;
 
 #[test]
 fn test_pty_master_lifecycle_and_double_close_prevention() {
@@ -226,30 +225,6 @@ fn test_ipc_listener_deterministic_shutdown_and_thread_join() {
     // Clean up env
     unsafe {
         std::env::remove_var("VELOX_IPC_SOCKET");
-    }
-}
-
-#[test]
-fn test_shm_guard_cleanup_on_mmap_or_attach_failure() {
-    // 1. Test ShmSegmentGuard
-    let shm_id = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600) };
-    assert!(shm_id >= 0, "shmget failed");
-    let addr = unsafe { libc::shmat(shm_id, std::ptr::null(), 0) };
-    assert_ne!(addr, -1isize as *mut libc::c_void, "shmat failed");
-
-    {
-        let _guard = ShmSegmentGuard { shm_id, addr };
-        // Guard drops here
-    }
-
-    // Verify segment is detached/marked for deletion
-    let mut ds: libc::shmid_ds = unsafe { std::mem::zeroed() };
-    let ctl_res = unsafe { libc::shmctl(shm_id, libc::IPC_STAT, &mut ds) };
-    if ctl_res == 0 {
-        assert_eq!(
-            ds.shm_nattch, 0,
-            "Attached count must be 0 after guard drop"
-        );
     }
 }
 

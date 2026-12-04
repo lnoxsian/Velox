@@ -1211,3 +1211,297 @@ fn test_renderer_adjacent_icons_and_last_column_no_half_clipping() {
     );
 }
 
+#[test]
+fn test_icon_size_invariant_when_block_cursor_moves_to_adjacent_space() {
+    let mut theme = velox::theme::theme::Theme::new();
+    theme.default_fg = Color { r: 255, g: 255, b: 255 };
+    theme.default_bg = Color { r: 0, g: 0, b: 0 };
+    theme.cursor_color = None;
+    theme.cursor_text_color = None;
+
+    let mut renderer = velox::renderer::CpuRenderer::new(
+        "monospace",
+        14.0,
+        1.5,
+        &theme,
+        400,
+        120,
+        true,
+        1.0,
+    );
+
+    let cell_w = renderer.glyph_cache.cell_width;
+    let cell_h = renderer.glyph_cache.cell_height;
+    let cols = 15u32;
+    let rows = 2u32;
+    let screen_w = cols * cell_w;
+    let screen_h = rows * cell_h;
+    renderer.resize(screen_w, screen_h);
+
+    // Pick icons/symbols that overflow past 1 cell when allow_overflow = true
+    let test_chars = ['\u{f07b}', '\u{e702}', '★', '❯'];
+    let mut tested_overflow_icon = false;
+
+    for &ch in &test_chars {
+        let overflow_key = GlyphKey::with_overflow(ch, false, false, false, true);
+        let gref = match renderer.glyph_cache.get_or_rasterize(overflow_key) {
+            Some(g) => g,
+            None => continue,
+        };
+
+        let mut grid = Grid::new(cols as usize, rows as usize, theme.default_fg, theme.default_bg, 100, true);
+        grid.put_char(ch, theme.default_fg, theme.default_bg, None, CellFlags::empty());
+        grid.put_char(' ', theme.default_fg, theme.default_bg, None, CellFlags::empty());
+        grid.cursor.y = 0;
+
+        // 1. Render with focused Block cursor far away at col 10
+        grid.damage.mark_all();
+        grid.cursor.x = 10;
+        let mut fb_away = vec![0u32; (screen_w * screen_h) as usize];
+        renderer.render_with_tab_bar(
+            &grid.cells,
+            &grid,
+            &theme,
+            0.0,
+            0.0,
+            true,
+            velox::screen::cursor::CursorShape::Block,
+            10,
+            true,
+            1.0,
+            0.0,
+            &mut fb_away,
+            None,
+        );
+
+        // 2. Render with focused Block cursor immediately to the right at cell `r` (col 1)
+        grid.damage.mark_all();
+        grid.cursor.x = 1;
+        let mut fb_at_r = vec![0u32; (screen_w * screen_h) as usize];
+        renderer.render_with_tab_bar(
+            &grid.cells,
+            &grid,
+            &theme,
+            0.0,
+            0.0,
+            true,
+            velox::screen::cursor::CursorShape::Block,
+            1,
+            true,
+            1.0,
+            0.0,
+            &mut fb_at_r,
+            None,
+        );
+
+        // Cell `l` (col 0) must be pixel-for-pixel identical regardless of whether cursor is at `r` or away
+        let mut l_away = Vec::with_capacity((cell_w * cell_h) as usize);
+        let mut l_at_r = Vec::with_capacity((cell_w * cell_h) as usize);
+        for y in 0..cell_h {
+            for x in 0..cell_w {
+                let idx = (y * screen_w + x) as usize;
+                l_away.push(fb_away[idx]);
+                l_at_r.push(fb_at_r[idx]);
+            }
+        }
+        assert_eq!(
+            l_away, l_at_r,
+            "Icon {:?} (U+{:04X}) in cell `l` must not shrink or change when block cursor moves to `r`",
+            ch, ch as u32
+        );
+
+        if gref.width > cell_w as u16 && !gref.is_color {
+            tested_overflow_icon = true;
+            // Inside block cursor `r` (col 1), the overflowing portion must render in inverted cursor text color
+            // (not invisible against the block cursor background)
+            let mut cursor_bg_pixels = 0usize;
+            let mut inverted_glyph_pixels = 0usize;
+            for y in 0..cell_h {
+                for x in cell_w..(cell_w * 2) {
+                    let p = fb_at_r[(y * screen_w + x) as usize] & 0x00FFFFFF;
+                    if p == 0x00FFFFFF {
+                        cursor_bg_pixels += 1;
+                    } else {
+                        inverted_glyph_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                cursor_bg_pixels > 0,
+                "Cell `r` must display the block cursor background for {:?} (U+{:04X})",
+                ch,
+                ch as u32
+            );
+            assert!(
+                inverted_glyph_pixels > 0,
+                "Overflowing tail of {:?} (U+{:04X}) in `r` must remain visible inside the block cursor",
+                ch,
+                ch as u32
+            );
+
+            // 3. Also verify when block cursor is on `l` (col 0), overflowing tail in `r` remains visible
+            grid.damage.mark_all();
+            grid.cursor.x = 0;
+            let mut fb_at_l = vec![0u32; (screen_w * screen_h) as usize];
+            renderer.render_with_tab_bar(
+                &grid.cells,
+                &grid,
+                &theme,
+                0.0,
+                0.0,
+                true,
+                velox::screen::cursor::CursorShape::Block,
+                0,
+                true,
+                1.0,
+                0.0,
+                &mut fb_at_l,
+                None,
+            );
+            let mut r_visible_pixels = 0usize;
+            for y in 0..cell_h {
+                for x in cell_w..(cell_w * 2) {
+                    let p = fb_at_l[(y * screen_w + x) as usize] & 0x00FFFFFF;
+                    if p != 0 {
+                        r_visible_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                r_visible_pixels > 0,
+                "Overflowing tail of {:?} (U+{:04X}) in `r` must remain visible when cursor is on `l`",
+                ch,
+                ch as u32
+            );
+
+            // 4. Non-block cursor shapes on `r` also preserve `l` pixels identically
+            for shape in [
+                velox::screen::cursor::CursorShape::Beam,
+                velox::screen::cursor::CursorShape::Underline,
+                velox::screen::cursor::CursorShape::HollowBlock,
+            ] {
+                grid.damage.mark_all();
+                grid.cursor.x = 1;
+                let mut fb_shape = vec![0u32; (screen_w * screen_h) as usize];
+                renderer.render_with_tab_bar(
+                    &grid.cells,
+                    &grid,
+                    &theme,
+                    0.0,
+                    0.0,
+                    true,
+                    shape,
+                    1,
+                    true,
+                    1.0,
+                    0.0,
+                    &mut fb_shape,
+                    None,
+                );
+                let mut l_shape = Vec::with_capacity((cell_w * cell_h) as usize);
+                for y in 0..cell_h {
+                    for x in 0..cell_w {
+                        l_shape.push(fb_shape[(y * screen_w + x) as usize]);
+                    }
+                }
+                assert_eq!(
+                    l_away, l_shape,
+                    "Icon {:?} in `l` must stay identical with {:?} cursor on `r`",
+                    ch, shape
+                );
+            }
+
+            // 5. Selection starting on `r` preserves `l` and renders overflowing tail in inverted selection fg
+            grid.selection.start_selection(1, 0);
+            grid.selection.update_selection(2, 0);
+            grid.damage.mark_all();
+            let mut fb_sel = vec![0u32; (screen_w * screen_h) as usize];
+            renderer.render_with_tab_bar(
+                &grid.cells,
+                &grid,
+                &theme,
+                0.0,
+                0.0,
+                true,
+                velox::screen::cursor::CursorShape::Block,
+                10,
+                true,
+                1.0,
+                0.0,
+                &mut fb_sel,
+                None,
+            );
+            let mut l_sel = Vec::with_capacity((cell_w * cell_h) as usize);
+            let mut r_sel_inverted_pixels = 0usize;
+            for y in 0..cell_h {
+                for x in 0..cell_w {
+                    l_sel.push(fb_sel[(y * screen_w + x) as usize]);
+                }
+                for x in cell_w..(cell_w * 2) {
+                    if (fb_sel[(y * screen_w + x) as usize] & 0x00FFFFFF) != 0x00FFFFFF {
+                        r_sel_inverted_pixels += 1;
+                    }
+                }
+            }
+            assert_eq!(l_away, l_sel, "Selection on `r` must not alter `l`");
+            assert!(
+                r_sel_inverted_pixels > 0,
+                "Overflowing tail of {:?} in selected `r` must render with contrasting selection fg",
+                ch
+            );
+            grid.selection.clear();
+
+            // 6. Search highlight on `r` preserves `l` and renders overflowing tail with search fg
+            renderer.set_search_matches(
+                &[velox::screen::search::SearchMatch {
+                    abs_row: 0,
+                    start_col: 1,
+                    end_col: 2,
+                }],
+                Some(0),
+            );
+            grid.damage.mark_all();
+            let mut fb_search = vec![0u32; (screen_w * screen_h) as usize];
+            renderer.render_with_tab_bar(
+                &grid.cells,
+                &grid,
+                &theme,
+                0.0,
+                0.0,
+                true,
+                velox::screen::cursor::CursorShape::Block,
+                10,
+                true,
+                1.0,
+                0.0,
+                &mut fb_search,
+                None,
+            );
+            let mut l_search = Vec::with_capacity((cell_w * cell_h) as usize);
+            let mut r_search_fg_pixels = 0usize;
+            for y in 0..cell_h {
+                for x in 0..cell_w {
+                    l_search.push(fb_search[(y * screen_w + x) as usize]);
+                }
+                for x in cell_w..(cell_w * 2) {
+                    if (fb_search[(y * screen_w + x) as usize] & 0x00FFFFFF) == 0 {
+                        r_search_fg_pixels += 1;
+                    }
+                }
+            }
+            assert_eq!(l_away, l_search, "Search match on `r` must not alter `l`");
+            assert!(
+                r_search_fg_pixels > 0,
+                "Overflowing tail of {:?} in search-highlighted `r` must render with contrasting search fg",
+                ch
+            );
+            renderer.clear_search_matches();
+        }
+    }
+
+    assert!(
+        tested_overflow_icon,
+        "At least one test icon/symbol must overflow past 1 cell width to exercise cursor overlap"
+    );
+}
+

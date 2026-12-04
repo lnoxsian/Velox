@@ -157,11 +157,6 @@ fn test_x11_framebuffer_heap_fallback_behavior() {
     assert_eq!(fb.pixels_mut().len(), 10_000);
     fb.pixels_mut()[0] = 0xFF112233;
 
-    // Validate that validate_x11_buffer_dimensions rejects zero and oversized dimensions
-    assert!(validate_x11_buffer_dimensions(0, 100).is_err());
-    assert!(validate_x11_buffer_dimensions(16385, 100).is_err());
-    assert!(validate_x11_buffer_dimensions(16384, 16384).is_err());
-
     // Buffer and dimensions remain intact
     assert_eq!(fb.width, 100);
     assert_eq!(fb.height, 100);

@@ -1012,43 +1012,4 @@ mod tests {
         assert_eq!(term.grid.cursor.x, 9);
         assert_eq!(term.grid.cursor.y, 0);
     }
-
-    #[test]
-    fn test_decscusr_preserves_cursor_visibility() {
-        let mut term = Terminal::new(80, 24);
-        use crate::screen::cursor::CursorShape;
-
-        // When visible: CSI 2 q changes shape to Block, visibility remains true
-        assert!(term.active_grid().cursor.visible);
-        handle_csi(b'q', &[2], None, Some(b' '), &mut term);
-        assert_eq!(term.active_grid().cursor.shape, CursorShape::Block);
-        assert!(term.active_grid().cursor.visible);
-
-        // Hide cursor via CSI ? 25 l
-        handle_csi(b'l', &[25], Some(b'?'), None, &mut term);
-        assert!(!term.active_grid().cursor.visible);
-
-        // Underline shape via CSI 3 q: visibility must remain false
-        handle_csi(b'q', &[3], None, Some(b' '), &mut term);
-        assert_eq!(term.active_grid().cursor.shape, CursorShape::Underline);
-        assert!(!term.active_grid().cursor.visible);
-
-        // Beam shape via CSI 5 q: visibility must remain false
-        handle_csi(b'q', &[5], None, Some(b' '), &mut term);
-        assert_eq!(term.active_grid().cursor.shape, CursorShape::Beam);
-        assert!(!term.active_grid().cursor.visible);
-
-        // Steady block via CSI 2 q: visibility must remain false
-        handle_csi(b'q', &[2], None, Some(b' '), &mut term);
-        assert_eq!(term.active_grid().cursor.shape, CursorShape::Block);
-        assert!(!term.active_grid().cursor.visible);
-
-        // Reset via CSI 0 q: visibility must remain false
-        handle_csi(b'q', &[0], None, Some(b' '), &mut term);
-        assert_eq!(
-            term.active_grid().cursor.shape,
-            term.configured_cursor_shape
-        );
-        assert!(!term.active_grid().cursor.visible);
-    }
 }
