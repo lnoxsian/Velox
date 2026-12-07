@@ -485,19 +485,28 @@ fn test_repeated_alternate_screen_switching() {
 
 #[test]
 fn test_osc52_payload_size_bounding() {
+    use velox::ansi::parser::MAX_OSC52_DATA_BYTES;
+    use velox::ansi::state::ParserState;
+
     let mut term = Terminal::new(80, 24);
 
-    // Payload under 10MB limit (normal base64 copy)
+    // Payload under 10 MiB limit (normal base64 copy)
     let normal_payload = format!("\x1b]52;c;{}\x1b\\", "SGVsbG8gV29ybGQ=");
     term.feed(normal_payload.as_bytes());
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert!(term.parser.osc_buf.capacity() <= 64);
 
-    // Payload exceeding 10MB limit: safely ignored without OOM
-    let mut huge_osc = Vec::with_capacity(10_000_100 + 32);
+    // Payload exceeding 10 MiB limit: discarded during ingestion without retaining memory
+    let mut huge_osc = Vec::with_capacity(MAX_OSC52_DATA_BYTES + 1024 + 16);
     huge_osc.extend_from_slice(b"\x1b]52;c;");
-    huge_osc.resize(10_000_100 + 7, b'A');
+    huge_osc.resize(MAX_OSC52_DATA_BYTES + 1024 + 7, b'A');
     huge_osc.extend_from_slice(b"\x1b\\");
 
     term.feed(&huge_osc);
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert!(term.parser.osc_buf.is_empty());
+    assert!(term.parser.osc_buf.capacity() <= 64);
+
     // Terminal must continue operating normally
     term.feed(b"\x1b[1;1HOK");
     assert_eq!(term.active_grid().cells[0].character, 'O');
@@ -810,5 +819,242 @@ fn test_dec_mode_25_save_restore_per_screen_isolation() {
     assert!(
         term.active_grid().cursor.visible,
         "Main screen restored saved visible mode 25"
+    );
+}
+
+#[test]
+fn test_csi_oversized_fragmented_and_unterminated_bounded() {
+    use velox::ansi::parser::{MAX_CSI_PARAM_BYTES, MAX_CSI_PARAMS};
+    use velox::ansi::state::ParserState;
+
+    let mut term = Terminal::new(80, 24);
+
+    // 1. Fragmented valid CSI (1-byte chunks), including truecolor SGR
+    for &b in b"\x1b[4;38;2;12;34;56m" {
+        term.feed(&[b]);
+    }
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert!(term.current_flags.contains(CellFlags::UNDERLINE));
+    assert_eq!(term.current_fg.r, 12);
+    assert_eq!(term.current_fg.g, 34);
+    assert_eq!(term.current_fg.b, 56);
+    term.feed(b"\x1b[0m");
+    assert!(term.current_flags.is_empty());
+
+    // 2. Oversized CSI byte length fed in fragments: must drop into CsiIgnore without dispatching
+    term.feed(b"\x1b[4;");
+    let filler = vec![b'9'; MAX_CSI_PARAM_BYTES + 256];
+    for chunk in filler.chunks(64) {
+        term.feed(chunk);
+        assert!(
+            term.parser.param_buf.capacity() <= MAX_CSI_PARAM_BYTES,
+            "param_buf capacity {} exceeded limit {}",
+            term.parser.param_buf.capacity(),
+            MAX_CSI_PARAM_BYTES
+        );
+    }
+    assert_eq!(term.parser.state, ParserState::CsiIgnore);
+    assert!(term.parser.param_buf.is_empty());
+    assert!(term.parser.param_buf.capacity() <= 16);
+    assert!(term.parser.params.capacity() <= 8);
+
+    // Terminator 'm' resets state without applying partial underline (4)
+    term.feed(b"m");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert!(!term.current_flags.contains(CellFlags::UNDERLINE));
+
+    // 3. Oversized CSI parameter count (> MAX_CSI_PARAMS)
+    term.feed(b"\x1b[");
+    for _ in 0..=MAX_CSI_PARAMS + 20 {
+        term.feed(b"4;");
+        assert!(term.parser.param_buf.capacity() <= MAX_CSI_PARAM_BYTES);
+        assert!(term.parser.params.capacity() <= MAX_CSI_PARAMS);
+    }
+    assert_eq!(term.parser.state, ParserState::CsiIgnore);
+    assert!(term.parser.param_buf.capacity() <= 16);
+    assert!(term.parser.params.capacity() <= 8);
+    term.feed(b"m");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert!(!term.current_flags.contains(CellFlags::UNDERLINE));
+
+    // 4. Unterminated oversized CSI followed by a new ESC CSI sequence
+    term.feed(b"\x1b[1;");
+    let unterminated = vec![b'0'; MAX_CSI_PARAM_BYTES * 2];
+    term.feed(&unterminated);
+    assert_eq!(term.parser.state, ParserState::CsiIgnore);
+    assert!(term.parser.param_buf.capacity() <= 16);
+    assert!(!term.current_flags.contains(CellFlags::BOLD));
+
+    term.feed(b"\x1b[1;1HOK");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert_eq!(term.active_grid().cells[0].character, 'O');
+    assert_eq!(term.active_grid().cells[1].character, 'K');
+}
+
+#[test]
+fn test_osc_oversized_fragmented_and_unterminated_bounded() {
+    use velox::ansi::parser::{MAX_OSC_BYTES, MAX_OSC_PARAMS, MAX_OSC52_DATA_BYTES};
+    use velox::ansi::state::ParserState;
+
+    let mut term = Terminal::new(80, 24);
+
+    // 1. Fragmented valid OSC (title + palette query)
+    for &b in b"\x1b]2;FragTitle\x1b\\" {
+        term.feed(&[b]);
+    }
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert_eq!(term.osc_title.as_deref(), Some("FragTitle"));
+
+    term.outgoing.clear();
+    for &b in b"\x1b]4;17;?\x07" {
+        term.feed(&[b]);
+    }
+    assert!(term.outgoing.starts_with(b"\x1b]4;17;rgb:"));
+
+    // 2. Oversized general OSC (title > MAX_OSC_BYTES) fed in chunks
+    term.feed(b"\x1b]2;");
+    let huge_title = vec![b'X'; MAX_OSC_BYTES + 8192];
+    for chunk in huge_title.chunks(4096) {
+        term.feed(chunk);
+        assert!(
+            term.parser.osc_buf.capacity() <= MAX_OSC_BYTES,
+            "osc_buf capacity {} exceeded MAX_OSC_BYTES {}",
+            term.parser.osc_buf.capacity(),
+            MAX_OSC_BYTES
+        );
+    }
+    assert_eq!(term.parser.state, ParserState::OscIgnore);
+    assert!(term.parser.osc_buf.is_empty());
+    assert!(term.parser.osc_buf.capacity() <= 64);
+
+    // Terminate with ST: partial title must NOT overwrite "FragTitle"
+    term.feed(b"\x1b\\");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert_eq!(term.osc_title.as_deref(), Some("FragTitle"));
+    assert!(term.parser.osc_buf.capacity() <= 64);
+
+    // 3. OSC semicolon flood (> MAX_OSC_PARAMS)
+    term.outgoing.clear();
+    term.feed(b"\x1b]4");
+    let semicolons = vec![b';'; MAX_OSC_PARAMS + 64];
+    term.feed(&semicolons);
+    assert_eq!(term.parser.state, ParserState::OscIgnore);
+    assert!(term.parser.osc_buf.capacity() <= 64);
+    term.feed(b"\x07");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert!(term.outgoing.is_empty());
+
+    // 4. Oversized OSC 52 target (> 64 bytes) with '?' query must NOT dispatch
+    term.outgoing.clear();
+    term.feed(b"\x1b]52;");
+    term.feed(&vec![b'c'; 100]);
+    term.feed(b";?\x07");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert!(term.outgoing.is_empty());
+    assert!(term.parser.osc_buf.capacity() <= 64);
+
+    // 5. Oversized OSC 52 payload (> 10 MiB) ingested in chunks drops buffer immediately
+    term.feed(b"\x1b]52;c;");
+    let chunk = vec![b'A'; 1024 * 1024];
+    for _ in 0..11 {
+        term.feed(&chunk);
+    }
+    // 11 MiB > 10 MiB: already in OscIgnore and buffer shrunk before terminator arrives
+    assert_eq!(term.parser.state, ParserState::OscIgnore);
+    assert!(term.parser.osc_buf.is_empty());
+    assert!(term.parser.osc_buf.capacity() <= 64);
+    assert!(
+        MAX_OSC52_DATA_BYTES < 11 * 1024 * 1024,
+        "sanity check on 11 MiB test payload"
+    );
+    term.feed(b"\x07");
+    assert_eq!(term.parser.state, ParserState::Ground);
+
+    // 6. Unterminated OSC (below limit and above limit) aborted cleanly by new ESC [ sequence
+    term.feed(b"\x1b]2;PartialTitle");
+    term.feed(b"\x1b[1;1HOK");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert_eq!(term.osc_title.as_deref(), Some("FragTitle"));
+    assert!(term.parser.osc_buf.capacity() <= 64);
+    assert_eq!(term.active_grid().cells[0].character, 'O');
+    assert_eq!(term.active_grid().cells[1].character, 'K');
+
+    // Recovery after oversized unterminated OSC aborted by ESC ]
+    term.feed(b"\x1b]2;");
+    term.feed(&vec![b'Y'; MAX_OSC_BYTES + 1024]);
+    assert_eq!(term.parser.state, ParserState::OscIgnore);
+    term.feed(b"\x1b]2;Recovered\x07");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert_eq!(term.osc_title.as_deref(), Some("Recovered"));
+    assert!(term.parser.osc_buf.capacity() <= 64);
+}
+
+#[test]
+fn test_dcs_oversized_fragmented_and_unterminated_bounded() {
+    use velox::ansi::parser::MAX_DCS_BYTES;
+    use velox::ansi::state::ParserState;
+
+    let mut term = Terminal::new(80, 24);
+
+    // 1. Fragmented valid DCS queries (DECRQSS & XTGETTCAP)
+    term.outgoing.clear();
+    for &b in b"\x1bP$qr\x1b\\" {
+        term.feed(&[b]);
+    }
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert_eq!(term.outgoing, b"\x1bP1$r1;24r\x1b\\");
+
+    term.outgoing.clear();
+    for &b in b"\x1bP+q544e\x07" {
+        term.feed(&[b]);
+    }
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert_eq!(
+        term.outgoing,
+        b"\x1bP1+q544e=787465726d2d323536636f6c6f72\x1b\\"
+    );
+
+    // 2. Oversized DCS fed in chunks: discards through ST without dispatching partial "+q544e"
+    term.outgoing.clear();
+    term.feed(b"\x1bP+q544e;");
+    let huge_dcs = vec![b'0'; MAX_DCS_BYTES + 4096];
+    for chunk in huge_dcs.chunks(1024) {
+        term.feed(chunk);
+        assert!(
+            term.parser.dcs_buf.capacity() <= MAX_DCS_BYTES,
+            "dcs_buf capacity {} exceeded MAX_DCS_BYTES {}",
+            term.parser.dcs_buf.capacity(),
+            MAX_DCS_BYTES
+        );
+    }
+    assert_eq!(term.parser.state, ParserState::DcsIgnore);
+    assert!(term.parser.dcs_buf.is_empty());
+    assert!(term.parser.dcs_buf.capacity() <= 64);
+
+    term.feed(b"\x1b\\");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert!(term.outgoing.is_empty());
+    assert!(term.parser.dcs_buf.capacity() <= 64);
+
+    // 3. Unterminated DCS (below and above limit) aborted cleanly by new ESC sequence
+    term.outgoing.clear();
+    term.feed(b"\x1bP$qm");
+    term.feed(b"\x1b[1;1HOK");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert!(term.outgoing.is_empty());
+    assert!(term.parser.dcs_buf.capacity() <= 64);
+    assert_eq!(term.active_grid().cells[0].character, 'O');
+    assert_eq!(term.active_grid().cells[1].character, 'K');
+
+    term.outgoing.clear();
+    term.feed(b"\x1bP+q544e;");
+    term.feed(&vec![b'a'; MAX_DCS_BYTES + 512]);
+    assert_eq!(term.parser.state, ParserState::DcsIgnore);
+    assert!(term.parser.dcs_buf.capacity() <= 64);
+    term.feed(b"\x1bP+q544e\x1b\\");
+    assert_eq!(term.parser.state, ParserState::Ground);
+    assert_eq!(
+        term.outgoing,
+        b"\x1bP1+q544e=787465726d2d323536636f6c6f72\x1b\\"
     );
 }

@@ -2,6 +2,21 @@ use crate::ansi::state::ParserState;
 use crate::screen::cell::CellFlags;
 use smallvec::SmallVec;
 
+/// Maximum raw byte length of CSI parameter and intermediate bytes before discarding.
+pub const MAX_CSI_PARAM_BYTES: usize = 1024;
+/// Maximum number of `;` / `:`-separated CSI parameters before discarding.
+pub const MAX_CSI_PARAMS: usize = 128;
+/// Maximum byte length of non-OSC-52 OSC sequences before discarding.
+pub const MAX_OSC_BYTES: usize = 64 * 1024;
+/// Maximum number of `;`-separated fields in an OSC sequence before discarding.
+pub const MAX_OSC_PARAMS: usize = 1024;
+/// Maximum byte length of the target parameter in an OSC 52 sequence.
+pub const MAX_OSC52_TARGET_BYTES: usize = 64;
+/// Maximum byte length of the clipboard payload in an OSC 52 sequence (10 MiB).
+pub const MAX_OSC52_DATA_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum byte length of DCS sequences before discarding.
+pub const MAX_DCS_BYTES: usize = 16 * 1024;
+
 pub struct AnsiParser {
     pub state: ParserState,
     pub params: SmallVec<[u16; 8]>,
@@ -12,6 +27,10 @@ pub struct AnsiParser {
     pub is_private: bool,
     pub prefix: Option<u8>,
     pub intermediate: Option<u8>,
+    csi_param_count: u16,
+    osc_semicolons: u16,
+    osc_is_52: bool,
+    osc52_data_start: usize,
 }
 
 impl AnsiParser {
@@ -26,6 +45,143 @@ impl AnsiParser {
             is_private: false,
             prefix: None,
             intermediate: None,
+            csi_param_count: 0,
+            osc_semicolons: 0,
+            osc_is_52: false,
+            osc52_data_start: 0,
+        }
+    }
+
+    fn reset_csi_buffers(&mut self, force_shrink: bool) {
+        self.param_buf.clear();
+        self.params.clear();
+        if force_shrink {
+            if self.param_buf.spilled() {
+                self.param_buf.shrink_to_fit();
+            }
+            if self.params.spilled() {
+                self.params.shrink_to_fit();
+            }
+        } else {
+            if self.param_buf.capacity() > 256 {
+                self.param_buf.shrink_to_fit();
+            }
+            if self.params.capacity() > 32 {
+                self.params.shrink_to_fit();
+            }
+        }
+        self.is_private = false;
+        self.prefix = None;
+        self.intermediate = None;
+        self.csi_param_count = 0;
+    }
+
+    fn reset_osc_buffers(&mut self, force_shrink: bool) {
+        self.osc_buf.clear();
+        if force_shrink {
+            if self.osc_buf.spilled() {
+                self.osc_buf.shrink_to_fit();
+            }
+        } else if self.osc_buf.capacity() > 1024 {
+            self.osc_buf.shrink_to_fit();
+        }
+        self.osc_semicolons = 0;
+        self.osc_is_52 = false;
+        self.osc52_data_start = 0;
+    }
+
+    fn reset_dcs_buffers(&mut self, force_shrink: bool) {
+        self.dcs_buf.clear();
+        if force_shrink {
+            if self.dcs_buf.spilled() {
+                self.dcs_buf.shrink_to_fit();
+            }
+        } else if self.dcs_buf.capacity() > 1024 {
+            self.dcs_buf.shrink_to_fit();
+        }
+    }
+
+    fn push_csi_byte(&mut self, byte: u8) -> bool {
+        if self.param_buf.len() >= MAX_CSI_PARAM_BYTES {
+            self.reset_csi_buffers(true);
+            self.state = ParserState::CsiIgnore;
+            return false;
+        }
+        if (byte == b';' || byte == b':') && (self.csi_param_count as usize) + 1 >= MAX_CSI_PARAMS {
+            self.reset_csi_buffers(true);
+            self.state = ParserState::CsiIgnore;
+            return false;
+        }
+        if byte == b';' || byte == b':' {
+            self.csi_param_count += 1;
+        }
+        self.param_buf.push(byte);
+        true
+    }
+
+    fn push_osc_byte(&mut self, byte: u8) {
+        if byte == b';' {
+            if (self.osc_semicolons as usize) + 1 >= MAX_OSC_PARAMS {
+                self.reset_osc_buffers(true);
+                self.state = ParserState::OscIgnore;
+                return;
+            }
+            self.osc_semicolons += 1;
+            if self.osc_semicolons == 1 {
+                if self.osc_buf.len() <= 32
+                    && std::str::from_utf8(&self.osc_buf).is_ok_and(|s| s.trim() == "52")
+                {
+                    self.osc_is_52 = true;
+                    self.osc52_data_start = self.osc_buf.len() + 1;
+                }
+            } else if self.osc_semicolons == 2 && self.osc_is_52 {
+                let target_len = self.osc_buf.len().saturating_sub(self.osc52_data_start);
+                if target_len > MAX_OSC52_TARGET_BYTES {
+                    self.reset_osc_buffers(true);
+                    self.state = ParserState::OscIgnore;
+                    return;
+                }
+                self.osc52_data_start = self.osc_buf.len() + 1;
+            }
+        }
+
+        let limit_exceeded = if self.osc_is_52 {
+            let data_len = self.osc_buf.len().saturating_sub(self.osc52_data_start);
+            data_len >= MAX_OSC52_DATA_BYTES
+                || self.osc_buf.len() >= MAX_OSC52_DATA_BYTES + MAX_OSC52_TARGET_BYTES + 64
+        } else {
+            self.osc_buf.len() >= MAX_OSC_BYTES
+        };
+
+        if limit_exceeded {
+            self.reset_osc_buffers(true);
+            self.state = ParserState::OscIgnore;
+            return;
+        }
+
+        self.osc_buf.push(byte);
+    }
+
+    fn push_dcs_byte(&mut self, byte: u8) {
+        if self.dcs_buf.len() >= MAX_DCS_BYTES {
+            self.reset_dcs_buffers(true);
+            self.state = ParserState::DcsIgnore;
+            return;
+        }
+        self.dcs_buf.push(byte);
+    }
+
+    fn finish_or_abort_escape(
+        &mut self,
+        byte: u8,
+        terminal: &mut crate::terminal::terminal::Terminal,
+    ) {
+        self.is_private = false;
+        self.prefix = None;
+        self.intermediate = None;
+        self.state = ParserState::Escape;
+        if byte != 0x1b {
+            self.feed(byte, terminal);
         }
     }
 
@@ -60,18 +216,14 @@ impl AnsiParser {
             }
             ParserState::Escape => {
                 if byte == b'[' {
+                    self.reset_csi_buffers(false);
                     self.state = ParserState::CSI;
-                    self.params.clear();
-                    self.param_buf.clear();
-                    self.is_private = false;
-                    self.prefix = None;
-                    self.intermediate = None;
                 } else if byte == b']' {
+                    self.reset_osc_buffers(false);
                     self.state = ParserState::OSC;
-                    self.osc_buf.clear();
                 } else if byte == b'P' {
+                    self.reset_dcs_buffers(false);
                     self.state = ParserState::DCS;
-                    self.dcs_buf.clear();
                 } else if byte == b'\\' {
                     self.state = ParserState::Ground;
                 } else if byte == b'(' {
@@ -126,12 +278,13 @@ impl AnsiParser {
                 {
                     self.is_private = true;
                     self.prefix = Some(byte);
-                    self.param_buf.push(byte);
+                    self.push_csi_byte(byte);
                 } else if (0x20..=0x2f).contains(&byte) {
-                    self.intermediate = Some(byte);
-                    self.param_buf.push(byte);
+                    if self.push_csi_byte(byte) {
+                        self.intermediate = Some(byte);
+                    }
                 } else if (0x30..=0x3f).contains(&byte) {
-                    self.param_buf.push(byte);
+                    self.push_csi_byte(byte);
                 } else if (0x40..=0x7e).contains(&byte) {
                     self.parse_params();
                     crate::ansi::csi::handle_csi(
@@ -141,15 +294,24 @@ impl AnsiParser {
                         self.intermediate,
                         terminal,
                     );
-                    self.prefix = None;
-                    self.intermediate = None;
+                    self.reset_csi_buffers(false);
                     self.state = ParserState::Ground;
                 } else if byte == 0x1b {
+                    self.reset_csi_buffers(false);
                     self.state = ParserState::Escape;
-                    self.is_private = false;
-                    self.prefix = None;
-                    self.intermediate = None;
                 } else {
+                    self.reset_csi_buffers(false);
+                    self.state = ParserState::Ground;
+                }
+            }
+            ParserState::CsiIgnore => {
+                if (0x20..=0x3f).contains(&byte) {
+                    // Discard overflowing CSI parameter/intermediate bytes until terminator.
+                } else if byte == 0x1b {
+                    self.reset_csi_buffers(true);
+                    self.state = ParserState::Escape;
+                } else {
+                    self.reset_csi_buffers(true);
                     self.state = ParserState::Ground;
                 }
             }
@@ -160,7 +322,7 @@ impl AnsiParser {
                 } else if byte == 0x1b {
                     self.state = ParserState::OscEscape;
                 } else {
-                    self.osc_buf.push(byte);
+                    self.push_osc_byte(byte);
                 }
             }
             ParserState::OscEscape => {
@@ -168,9 +330,25 @@ impl AnsiParser {
                     self.dispatch_osc(terminal);
                     self.state = ParserState::Ground;
                 } else {
-                    self.osc_buf.clear();
-                    crate::ansi::esc::handle_escape(byte, terminal);
+                    self.reset_osc_buffers(true);
+                    self.finish_or_abort_escape(byte, terminal);
+                }
+            }
+            ParserState::OscIgnore => {
+                if byte == 0x07 {
+                    self.reset_osc_buffers(true);
                     self.state = ParserState::Ground;
+                } else if byte == 0x1b {
+                    self.state = ParserState::OscIgnoreEscape;
+                }
+            }
+            ParserState::OscIgnoreEscape => {
+                if byte == b'\\' {
+                    self.reset_osc_buffers(true);
+                    self.state = ParserState::Ground;
+                } else {
+                    self.reset_osc_buffers(true);
+                    self.finish_or_abort_escape(byte, terminal);
                 }
             }
             ParserState::DCS => {
@@ -180,7 +358,7 @@ impl AnsiParser {
                 } else if byte == 0x1b {
                     self.state = ParserState::DcsEscape;
                 } else {
-                    self.dcs_buf.push(byte);
+                    self.push_dcs_byte(byte);
                 }
             }
             ParserState::DcsEscape => {
@@ -188,9 +366,25 @@ impl AnsiParser {
                     self.dispatch_dcs(terminal);
                     self.state = ParserState::Ground;
                 } else {
-                    self.dcs_buf.clear();
-                    crate::ansi::esc::handle_escape(byte, terminal);
+                    self.reset_dcs_buffers(true);
+                    self.finish_or_abort_escape(byte, terminal);
+                }
+            }
+            ParserState::DcsIgnore => {
+                if byte == 0x07 {
+                    self.reset_dcs_buffers(true);
                     self.state = ParserState::Ground;
+                } else if byte == 0x1b {
+                    self.state = ParserState::DcsIgnoreEscape;
+                }
+            }
+            ParserState::DcsIgnoreEscape => {
+                if byte == b'\\' {
+                    self.reset_dcs_buffers(true);
+                    self.state = ParserState::Ground;
+                } else {
+                    self.reset_dcs_buffers(true);
+                    self.finish_or_abort_escape(byte, terminal);
                 }
             }
         }
@@ -431,17 +625,11 @@ impl AnsiParser {
     }
 
     fn dispatch_osc(&mut self, terminal: &mut crate::terminal::terminal::Terminal) {
-        if self.osc_buf.is_empty() {
-            return;
-        }
-        {
+        if !self.osc_buf.is_empty() {
             let params: SmallVec<[&[u8]; 8]> = self.osc_buf.split(|&b| b == b';').collect();
             crate::ansi::osc::handle_osc(&params, terminal);
         }
-        self.osc_buf.clear();
-        if self.osc_buf.capacity() > 1024 {
-            self.osc_buf.shrink_to_fit();
-        }
+        self.reset_osc_buffers(false);
     }
 
     fn dispatch_dcs(&mut self, terminal: &mut crate::terminal::terminal::Terminal) {
@@ -625,10 +813,7 @@ impl AnsiParser {
                 terminal.send_to_shell(b"\x1bP0+q\x1b\\");
             }
         }
-        self.dcs_buf.clear();
-        if self.dcs_buf.capacity() > 1024 {
-            self.dcs_buf.shrink_to_fit();
-        }
+        self.reset_dcs_buffers(false);
     }
 }
 

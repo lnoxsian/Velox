@@ -9,9 +9,9 @@ use crate::window::WindowResizeEdge;
 use keyboard::{ActiveKeyRepeat, KeyRepeatConfig, XkbHandler};
 use shm::WaylandBufferPool;
 use std::collections::VecDeque;
-use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
@@ -91,9 +91,9 @@ pub struct WaylandState {
     pub active_offer: Arc<RwLock<Option<wl_data_offer::WlDataOffer>>>,
     pub active_mime_types: Arc<RwLock<Vec<String>>>,
     pub current_data_source: Option<wl_data_source::WlDataSource>,
-    pub clipboard_text: Arc<RwLock<String>>,
-    pub primary_text: Arc<RwLock<String>>,
-    pub copy_pending_requests: Arc<Mutex<VecDeque<String>>>,
+    pub clipboard_text: Arc<RwLock<Arc<String>>>,
+    pub primary_text: Arc<RwLock<Arc<String>>>,
+    pub copy_pending_requests: Arc<AtomicBool>,
     pub last_input_serial: u32,
 }
 
@@ -152,9 +152,9 @@ impl WaylandState {
             active_offer: Arc::new(RwLock::new(None)),
             active_mime_types: Arc::new(RwLock::new(Vec::new())),
             current_data_source: None,
-            clipboard_text: Arc::new(RwLock::new(String::new())),
-            primary_text: Arc::new(RwLock::new(String::new())),
-            copy_pending_requests: Arc::new(Mutex::new(VecDeque::new())),
+            clipboard_text: Arc::new(RwLock::new(Arc::new(String::new()))),
+            primary_text: Arc::new(RwLock::new(Arc::new(String::new()))),
+            copy_pending_requests: Arc::new(AtomicBool::new(false)),
             last_input_serial: 0,
         }
     }
@@ -565,26 +565,20 @@ impl WaylandWindow {
 
     pub fn poll_event(&mut self) -> Option<PlatformEvent> {
         // Process any pending native clipboard copy requests
-        loop {
-            let pending = self.state.copy_pending_requests.lock().unwrap().pop_front();
-            match pending {
-                Some(_text) => {
-                    if let (Some(mgr), Some(device)) =
-                        (&self.state.data_device_manager, &self.state.data_device)
-                    {
-                        if let Some(old_source) = self.state.current_data_source.take() {
-                            old_source.destroy();
-                        }
-                        let source = mgr.create_data_source(&self.qh, ());
-                        source.offer("text/plain;charset=utf-8".to_string());
-                        source.offer("text/plain".to_string());
-                        source.offer("UTF8_STRING".to_string());
-                        source.offer("STRING".to_string());
-                        device.set_selection(Some(&source), self.state.last_input_serial);
-                        self.state.current_data_source = Some(source);
-                    }
+        if self.state.copy_pending_requests.swap(false, Ordering::AcqRel) {
+            if let (Some(mgr), Some(device)) =
+                (&self.state.data_device_manager, &self.state.data_device)
+            {
+                if let Some(old_source) = self.state.current_data_source.take() {
+                    old_source.destroy();
                 }
-                None => break,
+                let source = mgr.create_data_source(&self.qh, ());
+                source.offer("text/plain;charset=utf-8".to_string());
+                source.offer("text/plain".to_string());
+                source.offer("UTF8_STRING".to_string());
+                source.offer("STRING".to_string());
+                device.set_selection(Some(&source), self.state.last_input_serial);
+                self.state.current_data_source = Some(source);
             }
         }
 
@@ -1287,9 +1281,9 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandState {
     ) {
         match event {
             wl_data_source::Event::Send { mime_type: _, fd } => {
-                if let Ok(text) = state.clipboard_text.read() {
-                    let mut file = std::fs::File::from(fd);
-                    let _ = file.write_all(text.as_bytes());
+                let text_arc = state.clipboard_text.read().ok().map(|guard| Arc::clone(&*guard));
+                if let Some(text) = text_arc {
+                    clipboard::write_selection_pipe_nonblocking(fd, text);
                 }
             }
             wl_data_source::Event::Cancelled => {

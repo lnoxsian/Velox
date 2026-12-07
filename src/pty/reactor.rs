@@ -28,6 +28,10 @@ impl Drop for EpollFdGuard {
     }
 }
 
+pub const MAX_PTY_READ_BYTES_PER_TURN: usize = 256 * 1024;
+pub const PTY_INFLIGHT_HIGH_WATER: usize = 2 * 1024 * 1024;
+pub const PTY_INFLIGHT_LOW_WATER: usize = 512 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PaneKey {
     pub window_id: WindowId,
@@ -52,6 +56,12 @@ pub enum ReactorCommand {
         tab_id: u64,
         pane_id: u64,
         data: Vec<u8>,
+    },
+    AckRead {
+        window_id: WindowId,
+        tab_id: u64,
+        pane_id: u64,
+        bytes: usize,
     },
     Shutdown,
 }
@@ -133,6 +143,18 @@ impl PtyReactorHandle {
         })
     }
 
+    pub fn ack_read(&self, window_id: WindowId, tab_id: u64, pane_id: u64, bytes: usize) {
+        if bytes == 0 || self.is_stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.send_command(ReactorCommand::AckRead {
+            window_id,
+            tab_id,
+            pane_id,
+            bytes,
+        });
+    }
+
     fn send_command(&self, cmd: ReactorCommand) -> Result<(), String> {
         if self.is_stopped.load(Ordering::Acquire) {
             return Err("Reactor is stopped".to_string());
@@ -182,10 +204,20 @@ pub struct PtyReactor {
 struct Registration {
     key: PaneKey,
     pty: Arc<PtyMaster>,
+    inflight_bytes: usize,
+    read_paused: bool,
 }
 
 impl PtyReactor {
     pub fn new(proxy: EventLoopProxy) -> Result<Self, String> {
+        Self::create(proxy, false)
+    }
+
+    pub fn new_with_flow_control(proxy: EventLoopProxy) -> Result<Self, String> {
+        Self::create(proxy, true)
+    }
+
+    fn create(proxy: EventLoopProxy, flow_control: bool) -> Result<Self, String> {
         let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epoll_fd < 0 {
             return Err(format!(
@@ -241,6 +273,7 @@ impl PtyReactor {
                     wake_pending_clone,
                     is_stopped_clone,
                     has_buffered_writes_clone,
+                    flow_control,
                 );
             })
             .map_err(|e| {
@@ -319,9 +352,17 @@ impl Drop for PtyReactor {
     }
 }
 
-fn set_epoll_out_interest(epoll_fd: RawFd, fd: RawFd, enable: bool) {
-    let mut events = (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32;
-    if enable {
+fn update_epoll_interest(
+    epoll_fd: RawFd,
+    fd: RawFd,
+    read_enabled: bool,
+    write_enabled: bool,
+) {
+    let mut events = (libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32;
+    if read_enabled {
+        events |= libc::EPOLLIN as u32;
+    }
+    if write_enabled {
         events |= libc::EPOLLOUT as u32;
     }
     let mut ep_event = libc::epoll_event {
@@ -345,6 +386,7 @@ fn run_reactor_loop(
     wake_pending: Arc<AtomicBool>,
     is_stopped: Arc<AtomicBool>,
     has_buffered_writes: Arc<AtomicBool>,
+    flow_control: bool,
 ) {
     let _epoll_guard = EpollFdGuard(epoll_fd);
     let wake_raw_fd = wake_fd.as_raw_fd();
@@ -467,7 +509,15 @@ fn run_reactor_loop(
                                 }
                             }
 
-                            fds.insert(pty_fd, Registration { key, pty });
+                            fds.insert(
+                                pty_fd,
+                                Registration {
+                                    key,
+                                    pty,
+                                    inflight_bytes: 0,
+                                    read_paused: false,
+                                },
+                            );
                             key_to_fd.insert(key, pty_fd);
                         }
                         ReactorCommand::Unregister {
@@ -565,12 +615,39 @@ fn run_reactor_loop(
                                     } else if written < data.len() {
                                         queue.extend(&data[written..]);
                                         has_buffered_writes.store(true, Ordering::Release);
-                                        set_epoll_out_interest(epoll_fd, pty_fd, true);
+                                        let read_enabled =
+                                            fds.get(&pty_fd).is_none_or(|r| !r.read_paused);
+                                        update_epoll_interest(epoll_fd, pty_fd, read_enabled, true);
                                     }
                                 } else {
                                     queue.extend(data);
                                     has_buffered_writes.store(true, Ordering::Release);
-                                    set_epoll_out_interest(epoll_fd, pty_fd, true);
+                                    let read_enabled =
+                                        fds.get(&pty_fd).is_none_or(|r| !r.read_paused);
+                                    update_epoll_interest(epoll_fd, pty_fd, read_enabled, true);
+                                }
+                            }
+                        }
+                        ReactorCommand::AckRead {
+                            window_id,
+                            tab_id,
+                            pane_id,
+                            bytes,
+                        } => {
+                            let key = PaneKey {
+                                window_id,
+                                tab_id,
+                                pane_id,
+                            };
+                            if let Some(&pty_fd) = key_to_fd.get(&key)
+                                && let Some(reg) = fds.get_mut(&pty_fd)
+                            {
+                                reg.inflight_bytes = reg.inflight_bytes.saturating_sub(bytes);
+                                if reg.read_paused && reg.inflight_bytes <= PTY_INFLIGHT_LOW_WATER {
+                                    reg.read_paused = false;
+                                    let write_enabled =
+                                        write_buffers.get(&pty_fd).is_some_and(|q| !q.is_empty());
+                                    update_epoll_interest(epoll_fd, pty_fd, true, write_enabled);
                                 }
                             }
                         }
@@ -579,13 +656,8 @@ fn run_reactor_loop(
                         }
                     }
                 }
-            } else if fds.contains_key(&fd) {
+            } else if let Some(key) = fds.get(&fd).map(|r| r.key) {
                 // 1. Flush pending write queue if writable
-                let Some(reg) = fds.get(&fd) else {
-                    continue;
-                };
-                let key = reg.key;
-
                 if (ev.events & libc::EPOLLOUT as u32) != 0 {
                     let mut closed = false;
                     if let Some(queue) = write_buffers.get_mut(&fd) {
@@ -641,84 +713,130 @@ fn run_reactor_loop(
                             if write_buffers.is_empty() {
                                 has_buffered_writes.store(false, Ordering::Release);
                             }
-                            set_epoll_out_interest(epoll_fd, fd, false);
+                            let read_enabled = fds.get(&fd).is_none_or(|r| !r.read_paused);
+                            update_epoll_interest(epoll_fd, fd, read_enabled, false);
                         }
                     } else {
-                        set_epoll_out_interest(epoll_fd, fd, false);
+                        let read_enabled = fds.get(&fd).is_none_or(|r| !r.read_paused);
+                        update_epoll_interest(epoll_fd, fd, read_enabled, false);
                     }
                 }
 
-                let (key, exit_detected) = if (ev.events
+                let mut exit_detected = false;
+                if (ev.events
                     & (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32)
                     != 0
+                    && let Some(reg) = fds.get_mut(&fd)
                 {
                     let pty = &reg.pty;
 
                     // Adaptive batch read: start with small 4KB buffer for prompt / interactive latency,
                     // expanding seamlessly to 64KB on bulk throughput streams without zero-filling.
                     let mut batch = acquire_pty_read_buffer_for_len(SMALL_PTY_BUFFER_SIZE);
-                    let mut exit_detected = false;
+                    let mut read_bytes_this_turn = 0usize;
+                    let mut stopped_early = false;
 
-                    loop {
-                        match batch.read_with(|spare| pty.read_uninit(spare)) {
-                            Ok(0) => {
-                                // EOF
-                                exit_detected = true;
-                                break;
-                            }
-                            Ok(_) => {
-                                if batch.is_full() {
-                                    if batch.capacity() < PTY_BUFFER_SIZE {
-                                        let mut large = acquire_pty_read_buffer();
-                                        large.extend_from_slice(batch.as_slice());
-                                        recycle_pty_buffer(batch.into_vec());
-                                        batch = large;
-                                    } else {
-                                        let send_buf = batch.into_vec();
-                                        let _ = proxy.send(CustomEvent::PtyData {
-                                            window_id: key.window_id,
-                                            tab_id: key.tab_id,
-                                            pane_id: key.pane_id,
-                                            data: send_buf,
-                                        });
-                                        batch = acquire_pty_read_buffer();
+                    if !reg.read_paused && (!flow_control || reg.inflight_bytes < PTY_INFLIGHT_HIGH_WATER) {
+                        loop {
+                            match batch.read_with(|spare| pty.read_uninit(spare)) {
+                                Ok(0) => {
+                                    // EOF
+                                    exit_detected = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    read_bytes_this_turn += n;
+                                    if batch.is_full() {
+                                        if batch.capacity() < PTY_BUFFER_SIZE {
+                                            let mut large = acquire_pty_read_buffer();
+                                            large.extend_from_slice(batch.as_slice());
+                                            recycle_pty_buffer(batch.into_vec());
+                                            batch = large;
+                                        } else {
+                                            let send_buf = batch.into_vec();
+                                            let send_len = send_buf.len();
+                                            if proxy
+                                                .send(CustomEvent::PtyData {
+                                                    window_id: key.window_id,
+                                                    tab_id: key.tab_id,
+                                                    pane_id: key.pane_id,
+                                                    data: send_buf,
+                                                })
+                                                .is_ok()
+                                                && flow_control
+                                            {
+                                                reg.inflight_bytes =
+                                                    reg.inflight_bytes.saturating_add(send_len);
+                                            }
+                                            batch = acquire_pty_read_buffer();
+                                        }
+                                    }
+
+                                    if read_bytes_this_turn >= MAX_PTY_READ_BYTES_PER_TURN
+                                        || (flow_control
+                                            && reg.inflight_bytes.saturating_add(batch.len())
+                                                >= PTY_INFLIGHT_HIGH_WATER)
+                                    {
+                                        stopped_early = true;
+                                        break;
                                     }
                                 }
-                            }
-                            Err(e)
-                                if e.raw_os_error() == Some(libc::EAGAIN)
-                                    || e.raw_os_error() == Some(libc::EWOULDBLOCK) =>
-                            {
-                                break;
-                            }
-                            Err(e) if e.raw_os_error() == Some(libc::EINTR) => {
-                                continue;
-                            }
-                            Err(e) if e.raw_os_error() == Some(libc::EIO) => {
-                                // Standard Linux PTY slave close produces EIO on master read
-                                exit_detected = true;
-                                break;
-                            }
-                            Err(e) => {
-                                log::warn!("PTY read error on fd {}: {}", fd, e);
-                                exit_detected = true;
-                                break;
+                                Err(e)
+                                    if e.raw_os_error() == Some(libc::EAGAIN)
+                                        || e.raw_os_error() == Some(libc::EWOULDBLOCK) =>
+                                {
+                                    break;
+                                }
+                                Err(e) if e.raw_os_error() == Some(libc::EINTR) => {
+                                    continue;
+                                }
+                                Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                                    // Standard Linux PTY slave close produces EIO on master read
+                                    exit_detected = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    log::warn!("PTY read error on fd {}: {}", fd, e);
+                                    exit_detected = true;
+                                    break;
+                                }
                             }
                         }
+                    } else {
+                        stopped_early = true;
                     }
 
                     if !batch.is_empty() {
-                        let _ = proxy.send(CustomEvent::PtyData {
-                            window_id: key.window_id,
-                            tab_id: key.tab_id,
-                            pane_id: key.pane_id,
-                            data: batch.into_vec(),
-                        });
+                        let send_buf = batch.into_vec();
+                        let send_len = send_buf.len();
+                        if proxy
+                            .send(CustomEvent::PtyData {
+                                window_id: key.window_id,
+                                tab_id: key.tab_id,
+                                pane_id: key.pane_id,
+                                data: send_buf,
+                            })
+                            .is_ok()
+                            && flow_control
+                        {
+                            reg.inflight_bytes = reg.inflight_bytes.saturating_add(send_len);
+                        }
                     } else {
                         recycle_pty_buffer(batch.into_vec());
                     }
 
+                    if flow_control
+                        && !exit_detected
+                        && reg.inflight_bytes >= PTY_INFLIGHT_HIGH_WATER
+                        && !reg.read_paused
+                    {
+                        reg.read_paused = true;
+                        let write_enabled = write_buffers.get(&fd).is_some_and(|q| !q.is_empty());
+                        update_epoll_interest(epoll_fd, fd, false, write_enabled);
+                    }
+
                     if !exit_detected
+                        && !stopped_early
                         && (ev.events & (libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR) as u32)
                             != 0
                     {
@@ -728,11 +846,7 @@ fn run_reactor_loop(
                             exit_detected = true;
                         }
                     }
-
-                    (key, exit_detected)
-                } else {
-                    (key, false)
-                };
+                }
 
                 if exit_detected {
                     // Remove from epoll and registration table before sending PtyExit
@@ -1042,5 +1156,66 @@ mod tests {
             !handle.has_buffered_writes(),
             "Initially no buffered writes"
         );
+    }
+
+    #[test]
+    fn test_reactor_flow_control_pauses_at_high_water_and_resumes_on_ack() {
+        let (sender, receiver) = channel();
+        let proxy = EventLoopProxy::new(sender, -1);
+        let mut reactor = PtyReactor::new_with_flow_control(proxy).expect("PtyReactor failed");
+        let handle = reactor.handle();
+
+        let (pty, mut write_end) = create_test_pipe();
+        handle.register(1, 0, 55, pty).unwrap();
+
+        // Write 3 MiB (exceeds PTY_INFLIGHT_HIGH_WATER = 2 MiB)
+        let total_bytes = 3 * 1024 * 1024;
+        let writer_thread = thread::spawn(move || {
+            let chunk = vec![b'K'; 64 * 1024];
+            let mut sent = 0;
+            while sent < total_bytes {
+                let n = (total_bytes - sent).min(chunk.len());
+                write_end.write_all(&chunk[..n]).unwrap();
+                sent += n;
+            }
+        });
+
+        // Drain initial events without sending ack_read: reactor must pause around 2 MiB
+        let mut received_before_ack = 0usize;
+        while let Ok(ev) = receiver.recv_timeout(Duration::from_millis(120)) {
+            if let CustomEvent::PtyData { data, .. } = ev {
+                received_before_ack += data.len();
+                recycle_pty_buffer(data);
+                if received_before_ack >= PTY_INFLIGHT_HIGH_WATER + PTY_BUFFER_SIZE {
+                    break;
+                }
+            }
+        }
+        assert!(
+            received_before_ack >= PTY_INFLIGHT_HIGH_WATER && received_before_ack < total_bytes,
+            "Flow control must pause reads near high-water mark (got {}/{})",
+            received_before_ack,
+            total_bytes
+        );
+
+        // Acknowledge received bytes so reactor resumes reading remaining data
+        handle.ack_read(1, 0, 55, received_before_ack);
+        let mut total_received = received_before_ack;
+        while total_received < total_bytes {
+            match receiver.recv_timeout(Duration::from_secs(2)) {
+                Ok(CustomEvent::PtyData { data, .. }) => {
+                    let len = data.len();
+                    total_received += len;
+                    recycle_pty_buffer(data);
+                    handle.ack_read(1, 0, 55, len);
+                }
+                Ok(_) => {}
+                Err(e) => panic!("Timed out waiting after ack_read: {}", e),
+            }
+        }
+
+        writer_thread.join().unwrap();
+        reactor.shutdown();
+        assert_eq!(total_received, total_bytes);
     }
 }

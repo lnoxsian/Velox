@@ -16,8 +16,8 @@ pub struct X11ClipboardProvider {
     pub targets_atom: xproto::Atom,
     pub utf8_string_atom: xproto::Atom,
     pub velox_selection_atom: xproto::Atom,
-    pub stored_clipboard: Arc<RwLock<String>>,
-    pub stored_primary: Arc<RwLock<String>>,
+    pub stored_clipboard: Arc<RwLock<Arc<String>>>,
+    pub stored_primary: Arc<RwLock<Arc<String>>>,
     pub pending_events: Arc<Mutex<VecDeque<x11rb::protocol::Event>>>,
 }
 
@@ -40,8 +40,8 @@ impl X11ClipboardProvider {
             targets_atom,
             utf8_string_atom,
             velox_selection_atom,
-            stored_clipboard: Arc::new(RwLock::new(String::new())),
-            stored_primary: Arc::new(RwLock::new(String::new())),
+            stored_clipboard: Arc::new(RwLock::new(Arc::new(String::new()))),
+            stored_primary: Arc::new(RwLock::new(Arc::new(String::new()))),
             pending_events,
         }
     }
@@ -52,9 +52,9 @@ impl X11ClipboardProvider {
             if let Ok(reply) = cookie.reply() {
                 if reply.owner == self.window_id {
                     let text = if selection == self.primary_atom {
-                        self.stored_primary.read().unwrap().clone()
+                        self.stored_primary.read().unwrap().as_ref().clone()
                     } else {
-                        self.stored_clipboard.read().unwrap().clone()
+                        self.stored_clipboard.read().unwrap().as_ref().clone()
                     };
                     if !text.is_empty() {
                         return Some(text);
@@ -141,8 +141,16 @@ impl X11ClipboardProvider {
 
 impl ClipboardProvider for X11ClipboardProvider {
     fn copy(&self, text: &str) {
+        self.copy_arc(Arc::new(text.to_string()));
+    }
+
+    fn copy_primary(&self, text: &str) {
+        self.copy_primary_arc(Arc::new(text.to_string()));
+    }
+
+    fn copy_arc(&self, text: Arc<String>) {
         if let Ok(mut lock) = self.stored_clipboard.write() {
-            *lock = text.to_string();
+            *lock = text;
         }
         let _ =
             self.conn
@@ -150,9 +158,9 @@ impl ClipboardProvider for X11ClipboardProvider {
         let _ = self.conn.flush();
     }
 
-    fn copy_primary(&self, text: &str) {
+    fn copy_primary_arc(&self, text: Arc<String>) {
         if let Ok(mut lock) = self.stored_primary.write() {
-            *lock = text.to_string();
+            *lock = text;
         }
         let _ =
             self.conn

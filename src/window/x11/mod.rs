@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ColormapAlloc, ConnectionExt as _, CreateWindowAux,
@@ -19,6 +19,16 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+
+pub struct X11IncrTransfer {
+    pub requestor: xproto::Window,
+    pub property: xproto::Atom,
+    pub target: xproto::Atom,
+    pub data: Arc<String>,
+    pub offset: usize,
+    pub chunk_size: usize,
+    pub started_at: std::time::Instant,
+}
 
 pub struct X11Window {
     pub conn: Arc<RustConnection>,
@@ -45,6 +55,8 @@ pub struct X11Window {
     pub primary_atom: xproto::Atom,
     pub targets_atom: xproto::Atom,
     pub velox_selection_atom: xproto::Atom,
+    pub incr_atom: xproto::Atom,
+    pub incr_transfers: Vec<X11IncrTransfer>,
     pub clipboard_provider: Arc<clipboard::X11ClipboardProvider>,
     pub pending_raw_events: Arc<Mutex<VecDeque<x11rb::protocol::Event>>>,
     pub modifiers: ModifiersState,
@@ -245,6 +257,7 @@ impl X11Window {
         let clipboard_atom_cookie = conn.intern_atom(false, b"CLIPBOARD")?;
         let targets_atom_cookie = conn.intern_atom(false, b"TARGETS")?;
         let velox_selection_cookie = conn.intern_atom(false, b"_VELOX_SELECTION")?;
+        let incr_atom_cookie = conn.intern_atom(false, b"INCR")?;
         let wm_protocols_cookie = conn.intern_atom(false, b"WM_PROTOCOLS")?;
         let wm_delete_window_cookie = conn.intern_atom(false, b"WM_DELETE_WINDOW")?;
         let net_wm_sync_request_cookie = conn.intern_atom(false, b"_NET_WM_SYNC_REQUEST")?;
@@ -328,6 +341,7 @@ impl X11Window {
         let targets_atom = targets_atom_cookie.reply()?.atom;
         let primary_atom = AtomEnum::PRIMARY.into();
         let velox_selection_atom = velox_selection_cookie.reply()?.atom;
+        let incr_atom = incr_atom_cookie.reply()?.atom;
 
         // Set EWMH & ICCCM Title
         conn.change_property8(
@@ -546,6 +560,8 @@ impl X11Window {
             primary_atom,
             targets_atom,
             velox_selection_atom,
+            incr_atom,
+            incr_transfers: Vec::new(),
             clipboard_provider,
             pending_raw_events,
             modifiers: ModifiersState::empty(),
@@ -1170,49 +1186,91 @@ impl X11Window {
                 }
             }
             x11rb::protocol::Event::SelectionRequest(ev) => {
-                let success = if ev.target == self.targets_atom {
+                let target_prop = if ev.property == AtomEnum::NONE.into() {
+                    ev.target
+                } else {
+                    ev.property
+                };
+                let mut reply_prop: xproto::Atom = AtomEnum::NONE.into();
+
+                if ev.target == self.targets_atom {
                     let targets = [self.targets_atom, self.utf8_string, AtomEnum::STRING.into()];
-                    self.conn
+                    if self
+                        .conn
                         .change_property32(
                             xproto::PropMode::REPLACE,
                             ev.requestor,
-                            ev.property,
+                            target_prop,
                             AtomEnum::ATOM,
                             &targets,
                         )
                         .is_ok()
+                    {
+                        reply_prop = target_prop;
+                    }
                 } else if ev.target == self.utf8_string || ev.target == AtomEnum::STRING.into() {
                     let text = if ev.selection == self.primary_atom {
-                        self.clipboard_provider
-                            .stored_primary
-                            .read()
-                            .unwrap()
-                            .clone()
+                        Arc::clone(&*self.clipboard_provider.stored_primary.read().unwrap())
                     } else {
-                        self.clipboard_provider
-                            .stored_clipboard
-                            .read()
-                            .unwrap()
-                            .clone()
+                        Arc::clone(&*self.clipboard_provider.stored_clipboard.read().unwrap())
                     };
-                    self.conn
-                        .change_property8(
-                            xproto::PropMode::REPLACE,
+                    let max_direct = self
+                        .conn
+                        .maximum_request_bytes()
+                        .saturating_sub(256)
+                        .clamp(4096, 256 * 1024);
+                    if text.len() <= max_direct {
+                        if self
+                            .conn
+                            .change_property8(
+                                xproto::PropMode::REPLACE,
+                                ev.requestor,
+                                target_prop,
+                                ev.target,
+                                text.as_bytes(),
+                            )
+                            .is_ok()
+                        {
+                            reply_prop = target_prop;
+                        }
+                    } else {
+                        // Use ICCCM INCR protocol for large selections so we never exceed
+                        // maximum request size or stall the X11 socket on a single huge write.
+                        self.incr_transfers
+                            .retain(|t| t.started_at.elapsed() < std::time::Duration::from_secs(10));
+                        self.incr_transfers.retain(|t| {
+                            !(t.requestor == ev.requestor && t.property == target_prop)
+                        });
+                        let _ = self.conn.change_window_attributes(
                             ev.requestor,
-                            ev.property,
-                            ev.target,
-                            text.as_bytes(),
-                        )
-                        .is_ok()
-                } else {
-                    false
-                };
-
-                let reply_prop = if success {
-                    ev.property
-                } else {
-                    AtomEnum::NONE.into()
-                };
+                            &ChangeWindowAttributesAux::new()
+                                .event_mask(EventMask::PROPERTY_CHANGE),
+                        );
+                        let lower_bound = text.len().min(u32::MAX as usize) as u32;
+                        if self
+                            .conn
+                            .change_property32(
+                                xproto::PropMode::REPLACE,
+                                ev.requestor,
+                                target_prop,
+                                self.incr_atom,
+                                &[lower_bound],
+                            )
+                            .is_ok()
+                        {
+                            self.incr_transfers.push(X11IncrTransfer {
+                                requestor: ev.requestor,
+                                property: target_prop,
+                                target: ev.target,
+                                data: text,
+                                offset: 0,
+                                chunk_size: max_direct,
+                                started_at: std::time::Instant::now(),
+                            });
+                            reply_prop = target_prop;
+                        }
+                    }
+                }
 
                 let notify = xproto::SelectionNotifyEvent {
                     response_type: xproto::SELECTION_NOTIFY_EVENT,
@@ -1227,6 +1285,45 @@ impl X11Window {
                     .conn
                     .send_event(false, ev.requestor, EventMask::NO_EVENT, notify);
                 let _ = self.conn.flush();
+            }
+            x11rb::protocol::Event::PropertyNotify(ev) => {
+                if ev.state == xproto::Property::DELETE
+                    && let Some(pos) = self
+                        .incr_transfers
+                        .iter()
+                        .position(|t| t.requestor == ev.window && t.property == ev.atom)
+                {
+                    let finished = {
+                        let t = &mut self.incr_transfers[pos];
+                        let bytes = t.data.as_bytes();
+                        if t.offset < bytes.len() {
+                            let end = (t.offset + t.chunk_size).min(bytes.len());
+                            let _ = self.conn.change_property8(
+                                xproto::PropMode::REPLACE,
+                                t.requestor,
+                                t.property,
+                                t.target,
+                                &bytes[t.offset..end],
+                            );
+                            t.offset = end;
+                            t.started_at = std::time::Instant::now();
+                            false
+                        } else {
+                            let _ = self.conn.change_property8(
+                                xproto::PropMode::REPLACE,
+                                t.requestor,
+                                t.property,
+                                t.target,
+                                &[],
+                            );
+                            true
+                        }
+                    };
+                    if finished {
+                        self.incr_transfers.swap_remove(pos);
+                    }
+                    let _ = self.conn.flush();
+                }
             }
             x11rb::protocol::Event::SelectionClear(_) => {}
             _ => {}

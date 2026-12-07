@@ -897,6 +897,51 @@ impl CpuRenderer {
         );
     }
 
+    #[inline]
+    pub(crate) fn mark_selection_diff_rows(
+        dirty_map: &mut [bool],
+        old_bounds: ((usize, usize), (usize, usize)),
+        new_bounds: ((usize, usize), (usize, usize)),
+        vis_min: usize,
+        vis_max: usize,
+    ) {
+        if old_bounds == new_bounds || dirty_map.is_empty() || vis_min > vis_max {
+            return;
+        }
+        let grid_h = dirty_map.len();
+        let mark_abs_range = |map: &mut [bool], min_abs: usize, max_abs: usize| {
+            if min_abs <= max_abs && max_abs >= vis_min && min_abs <= vis_max {
+                let start_y = min_abs.saturating_sub(vis_min);
+                let end_y = (max_abs.saturating_sub(vis_min) + 1).min(grid_h);
+                for y in start_y..end_y {
+                    map[y] = true;
+                }
+            }
+        };
+
+        let ((s1_x, s1_y), (s2_x, s2_y)) = old_bounds;
+        let ((n1_x, n1_y), (n2_x, n2_y)) = new_bounds;
+
+        match (s2_y != usize::MAX, n2_y != usize::MAX) {
+            (false, true) => mark_abs_range(dirty_map, n1_y, n2_y),
+            (true, false) => mark_abs_range(dirty_map, s1_y, s2_y),
+            (true, true) => {
+                if s2_y < n1_y || n2_y < s1_y {
+                    mark_abs_range(dirty_map, s1_y, s2_y);
+                    mark_abs_range(dirty_map, n1_y, n2_y);
+                } else {
+                    if (s1_x, s1_y) != (n1_x, n1_y) {
+                        mark_abs_range(dirty_map, s1_y.min(n1_y), s1_y.max(n1_y));
+                    }
+                    if (s2_x, s2_y) != (n2_x, n2_y) {
+                        mark_abs_range(dirty_map, s2_y.min(n2_y), s2_y.max(n2_y));
+                    }
+                }
+            }
+            (false, false) => {}
+        }
+    }
+
     #[inline(always)]
     fn get_row_cursor_and_selection(
         pane: &CpuPaneRenderData,
@@ -2309,27 +2354,16 @@ impl CpuRenderer {
                 }
             }
             if state.last_selection_bounds != selection_bounds {
-                let ((_s1_x, s1_y), (_s2_x, s2_y)) = state.last_selection_bounds;
-                let ((_n1_x, n1_y), (_n2_x, n2_y)) = selection_bounds;
                 let vis_min = history_len.saturating_sub(grid.scroll_offset);
                 let vis_max =
                     (history_len + grid_h.saturating_sub(1)).saturating_sub(grid.scroll_offset);
-
-                let min_abs = s1_y.min(n1_y);
-                let max_abs = if s2_y == usize::MAX {
-                    n2_y
-                } else if n2_y == usize::MAX {
-                    s2_y
-                } else {
-                    s2_y.max(n2_y)
-                };
-                if max_abs != usize::MAX && max_abs >= vis_min && min_abs <= vis_max {
-                    let start_y = min_abs.saturating_sub(vis_min);
-                    let end_y = (max_abs.saturating_sub(vis_min) + 1).min(grid_h);
-                    for y in start_y..end_y {
-                        dirty_map[y] = true;
-                    }
-                }
+                Self::mark_selection_diff_rows(
+                    dirty_map,
+                    state.last_selection_bounds,
+                    selection_bounds,
+                    vis_min,
+                    vis_max,
+                );
             }
             if blink_changed {
                 for y in 0..grid_h {
@@ -3262,5 +3296,26 @@ mod tests {
         assert_eq!(dmg.y, expected.box_rect.1);
         assert_eq!(dmg.width, expected.box_rect.2);
         assert_eq!(dmg.height, expected.box_rect.3);
+    }
+
+    #[test]
+    fn test_selection_diff_rows_marks_only_changed_boundaries() {
+        let mut dirty = [false; 24];
+        // Viewport covers abs rows 480..=503 while selection spans 0..=500 -> 0..=501
+        CpuRenderer::mark_selection_diff_rows(
+            &mut dirty,
+            ((0, 0), (10, 500)),
+            ((0, 0), (12, 501)),
+            480,
+            503,
+        );
+        for (idx, &is_dirty) in dirty.iter().enumerate() {
+            let expected = idx == 20 || idx == 21; // abs 500 and 501
+            assert_eq!(
+                is_dirty, expected,
+                "row {} dirty mismatch: expected {}, got {}",
+                idx, expected, is_dirty
+            );
+        }
     }
 }

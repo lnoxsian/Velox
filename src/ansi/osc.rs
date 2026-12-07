@@ -178,8 +178,8 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
                 ("c", params[1])
             };
 
-            // Limit data_bytes length to 10 MB to prevent DOS / unbounded allocation
-            if data_bytes.len() > 10 * 1024 * 1024 {
+            // Limit data_bytes length to 10 MiB as defense-in-depth (also enforced during ingestion)
+            if data_bytes.len() > crate::ansi::parser::MAX_OSC52_DATA_BYTES {
                 return;
             }
 

@@ -1,15 +1,55 @@
+use std::fmt;
 use std::sync::{Arc, RwLock};
+
+/// Maximum clipboard payload size in bytes (10 MiB), consistent with X11 and OSC 52 policy.
+pub const MAX_CLIPBOARD_BYTES: usize = 10 * 1024 * 1024;
+
+/// Explicit failure returned when retrieving clipboard data fails (e.g., oversized payload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPasteError {
+    TooLarge { max_bytes: usize },
+    Timeout,
+    InvalidUtf8,
+    Io(String),
+}
+
+impl fmt::Display for ClipboardPasteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { max_bytes } => {
+                write!(f, "clipboard payload exceeds maximum size of {} bytes", max_bytes)
+            }
+            Self::Timeout => write!(f, "clipboard read timed out"),
+            Self::InvalidUtf8 => write!(f, "clipboard payload is not valid UTF-8"),
+            Self::Io(msg) => write!(f, "clipboard I/O error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for ClipboardPasteError {}
 
 /// Abstraction for platform-specific (Wayland / X11) native clipboard access.
 pub trait ClipboardProvider: Send + Sync {
     fn copy(&self, text: &str);
     fn copy_primary(&self, text: &str);
+    fn copy_arc(&self, text: Arc<String>) {
+        self.copy(&text);
+    }
+    fn copy_primary_arc(&self, text: Arc<String>) {
+        self.copy_primary(&text);
+    }
     fn paste(&self) -> Option<String>;
     fn primary_selection(&self) -> Option<String>;
+
+    /// Retrieves clipboard text, distinguishing explicit failures (such as oversized payloads)
+    /// from an empty selection.
+    fn try_paste(&self) -> Result<Option<String>, ClipboardPasteError> {
+        Ok(self.paste())
+    }
 }
 
-static INTERNAL_CLIPBOARD: RwLock<String> = RwLock::new(String::new());
-static INTERNAL_PRIMARY: RwLock<String> = RwLock::new(String::new());
+static INTERNAL_CLIPBOARD: RwLock<Option<Arc<String>>> = RwLock::new(None);
+static INTERNAL_PRIMARY: RwLock<Option<Arc<String>>> = RwLock::new(None);
 static ACTIVE_PROVIDER: RwLock<Option<Arc<dyn ClipboardProvider>>> = RwLock::new(None);
 
 /// Register an active native display clipboard provider (e.g., Wayland or X11 window).
@@ -38,21 +78,53 @@ pub fn copy(text: String) {
         return;
     }
 
-    // 1. Forward to active native display provider if registered
+    let shared = Arc::new(text);
+
+    // 1. Forward to active native display provider if registered (zero extra heap copies via Arc)
     if let Ok(lock) = ACTIVE_PROVIDER.read() {
         if let Some(ref provider) = *lock {
-            provider.copy(&text);
-            provider.copy_primary(&text);
+            provider.copy_arc(Arc::clone(&shared));
+            provider.copy_primary_arc(Arc::clone(&shared));
         }
     }
 
     // 2. Always retain in internal memory buffers (ensures zero data loss and test isolation)
     if let Ok(mut lock) = INTERNAL_CLIPBOARD.write() {
-        *lock = text.clone();
+        *lock = Some(Arc::clone(&shared));
     }
     if let Ok(mut lock) = INTERNAL_PRIMARY.write() {
-        *lock = text;
+        *lock = Some(shared);
     }
+}
+
+/// Retrieve text from clipboard with explicit error reporting:
+/// 1. Queries active native display server provider (`try_paste`).
+///    Explicit provider errors (such as oversized payloads) fail directly without falling back
+///    to stale in-memory buffers.
+/// 2. Falls back to in-memory internal clipboard buffer.
+/// 3. Falls back to primary selection.
+pub fn try_paste() -> Result<String, ClipboardPasteError> {
+    // 1. Try active native display server provider
+    if let Ok(lock) = ACTIVE_PROVIDER.read()
+        && let Some(ref provider) = *lock
+    {
+        if let Some(text) = provider.try_paste()?
+            && !text.is_empty()
+        {
+            return Ok(text);
+        }
+    }
+
+    // 2. Fall back to internal memory buffer
+    if let Ok(lock) = INTERNAL_CLIPBOARD.read()
+        && let Some(ref text) = *lock
+        && !text.is_empty()
+    {
+        return Ok(text.as_ref().clone());
+    }
+
+    // 3. Fall back to primary selection if clipboard is empty
+    Ok(primary_selection())
 }
 
 /// Retrieve text from clipboard:
@@ -60,26 +132,13 @@ pub fn copy(text: String) {
 /// 2. Falls back to in-memory internal clipboard buffer.
 /// 3. Falls back to primary selection.
 pub fn paste() -> String {
-    // 1. Try active native display server provider
-    if let Ok(lock) = ACTIVE_PROVIDER.read() {
-        if let Some(ref provider) = *lock {
-            if let Some(text) = provider.paste() {
-                if !text.is_empty() {
-                    return text;
-                }
-            }
+    match try_paste() {
+        Ok(text) => text,
+        Err(err) => {
+            log::warn!("Clipboard paste failed: {}", err);
+            String::new()
         }
     }
-
-    // 2. Fall back to internal memory buffer
-    if let Ok(lock) = INTERNAL_CLIPBOARD.read() {
-        if !lock.is_empty() {
-            return lock.clone();
-        }
-    }
-
-    // 3. Fall back to primary selection if clipboard is empty
-    primary_selection()
 }
 
 /// Retrieve text from primary selection:
@@ -99,8 +158,10 @@ pub fn primary_selection() -> String {
 
     // 2. Fall back to internal memory buffer
     if let Ok(lock) = INTERNAL_PRIMARY.read() {
-        if !lock.is_empty() {
-            return lock.clone();
+        if let Some(ref text) = *lock
+            && !text.is_empty()
+        {
+            return text.as_ref().clone();
         }
     }
 
@@ -209,17 +270,25 @@ mod tests {
         let _guard = TEST_MUTEX.lock().unwrap();
         unregister_provider();
         // Clear in-memory buffers for test isolation
-        *INTERNAL_CLIPBOARD.write().unwrap() = String::new();
-        *INTERNAL_PRIMARY.write().unwrap() = String::new();
+        *INTERNAL_CLIPBOARD.write().unwrap() = None;
+        *INTERNAL_PRIMARY.write().unwrap() = None;
 
         copy("Velox In-Memory Fallback Test".to_string());
         assert_eq!(
-            INTERNAL_CLIPBOARD.read().unwrap().as_str(),
-            "Velox In-Memory Fallback Test"
+            INTERNAL_CLIPBOARD
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.as_str()),
+            Some("Velox In-Memory Fallback Test")
         );
         assert_eq!(
-            INTERNAL_PRIMARY.read().unwrap().as_str(),
-            "Velox In-Memory Fallback Test"
+            INTERNAL_PRIMARY
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.as_str()),
+            Some("Velox In-Memory Fallback Test")
         );
 
         // paste() should return the stored string even without external tools
@@ -247,6 +316,49 @@ mod tests {
             "Provider Handled Data"
         );
         assert_eq!(paste(), "Provider Handled Data");
+
+        unregister_provider();
+    }
+
+    struct FailingMockProvider {
+        err: ClipboardPasteError,
+    }
+
+    impl ClipboardProvider for FailingMockProvider {
+        fn copy(&self, _text: &str) {}
+        fn copy_primary(&self, _text: &str) {}
+        fn paste(&self) -> Option<String> {
+            None
+        }
+        fn primary_selection(&self) -> Option<String> {
+            None
+        }
+        fn try_paste(&self) -> Result<Option<String>, ClipboardPasteError> {
+            Err(self.err.clone())
+        }
+    }
+
+    #[test]
+    fn test_clipboard_try_paste_explicit_error_no_stale_fallback() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        unregister_provider();
+        *INTERNAL_CLIPBOARD.write().unwrap() = Some(Arc::new("stale internal".to_string()));
+        *INTERNAL_PRIMARY.write().unwrap() = Some(Arc::new("stale primary".to_string()));
+
+        let provider = Arc::new(FailingMockProvider {
+            err: ClipboardPasteError::TooLarge {
+                max_bytes: MAX_CLIPBOARD_BYTES,
+            },
+        });
+        register_provider(provider);
+
+        assert_eq!(
+            try_paste(),
+            Err(ClipboardPasteError::TooLarge {
+                max_bytes: MAX_CLIPBOARD_BYTES
+            })
+        );
+        assert_eq!(paste(), "");
 
         unregister_provider();
     }

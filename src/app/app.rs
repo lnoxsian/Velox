@@ -10,7 +10,7 @@ use crate::renderer::{CpuPaneRenderData, CpuRenderer, SeparatorRenderData};
 use crate::terminal::terminal::Terminal;
 use crate::window::PlatformWindow;
 use crate::window::event::{CursorIcon, ModifiersState, PlatformEvent};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -201,6 +201,7 @@ pub struct WindowState {
     pub current_cursor_icon: CursorIcon,
     pub needs_redraw: bool,
     pub content_dirty: bool,
+    pub pending_key_echo_draw: bool,
     pub cursor_blink_enabled: bool,
     pub cursor_blink_on: bool,
     pub last_cursor_blink: std::time::Instant,
@@ -300,6 +301,7 @@ impl WindowState {
             current_cursor_icon: CursorIcon::Default,
             needs_redraw: false,
             content_dirty: false,
+            pending_key_echo_draw: false,
             cursor_blink_enabled: false,
             cursor_blink_on: true,
             last_cursor_blink: now,
@@ -749,22 +751,27 @@ impl WindowState {
     /// marks interaction, updates `last_key_instant` for zero-latency frame bypass,
     /// and triggers a redraw.
     pub fn paste_clipboard(&mut self) -> bool {
-        let text = crate::clipboard::clipboard::paste();
-        if !text.is_empty() {
-            let formatted = self.active_pane().terminal.format_paste(&text);
-            if self.active_pane().terminal.scroll_on_keystroke {
-                self.active_pane_mut()
-                    .terminal
-                    .active_grid_mut()
-                    .scroll_offset = 0;
+        match crate::clipboard::clipboard::try_paste() {
+            Ok(text) if !text.is_empty() => {
+                let formatted = self.active_pane().terminal.format_paste(&text);
+                if self.active_pane().terminal.scroll_on_keystroke {
+                    self.active_pane_mut()
+                        .terminal
+                        .active_grid_mut()
+                        .scroll_offset = 0;
+                }
+                self.write_to_active_pane(formatted.into_bytes());
+                self.last_key_instant = std::time::Instant::now();
+                self.pending_key_echo_draw = true;
+                self.mark_interaction();
+                self.needs_redraw = true;
+                true
             }
-            self.write_to_active_pane(formatted.into_bytes());
-            self.last_key_instant = std::time::Instant::now();
-            self.mark_interaction();
-            self.needs_redraw = true;
-            true
-        } else {
-            false
+            Ok(_) => false,
+            Err(err) => {
+                log::warn!("Skipping clipboard paste: {}", err);
+                false
+            }
         }
     }
 
@@ -2002,6 +2009,22 @@ impl WindowState {
     }
 }
 
+const ACTIVE_PTY_BUDGET_BYTES: usize = 256 * 1024;
+const BG_PTY_BUDGET_BYTES: usize = 128 * 1024;
+const BG_PTY_TYPING_BUDGET_BYTES: usize = 64 * 1024;
+const ACTIVE_PTY_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+const TOTAL_PTY_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+const BG_PTY_TYPING_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
+const PTY_ACK_THRESHOLD_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+pub(crate) struct PanePtyQueue {
+    pub(crate) chunks: VecDeque<Vec<u8>>,
+    pub(crate) total_bytes: usize,
+    pub(crate) unacked_bytes: usize,
+    pub(crate) pending_exit: bool,
+}
+
 pub struct App {
     pub(crate) event_loop_proxy: EventLoopProxy,
     pub(crate) event_receiver: Receiver<CustomEvent>,
@@ -2018,6 +2041,8 @@ pub struct App {
     pub(crate) config_diagnostics: Vec<crate::config::loader::ConfigDiagnostic>,
     pub(crate) config_path: Option<std::path::PathBuf>,
     pub(crate) config_watcher: Option<crate::config::watcher::ConfigWatcher>,
+    pub(crate) pending_pty_queues: HashMap<(WindowId, u64, PaneId), PanePtyQueue>,
+    pub(crate) bg_rr_cursor: usize,
 }
 
 impl Drop for App {
@@ -2055,7 +2080,7 @@ impl App {
         let wake_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(wake_raw) });
 
         let proxy = EventLoopProxy::from_owned_fd(sender, wake_fd.clone());
-        let pty_reactor = crate::pty::PtyReactor::new(proxy.clone())?;
+        let pty_reactor = crate::pty::PtyReactor::new_with_flow_control(proxy.clone())?;
         let daemon_mode = options.daemon;
         let single_instance_mode = options.single_instance;
 
@@ -2075,6 +2100,8 @@ impl App {
             config_diagnostics: diagnostics,
             config_path,
             config_watcher: None,
+            pending_pty_queues: HashMap::new(),
+            bg_rr_cursor: 0,
         })
     }
 
@@ -2103,6 +2130,8 @@ impl App {
             config_diagnostics: Vec::new(),
             config_path: None,
             config_watcher: None,
+            pending_pty_queues: HashMap::new(),
+            bg_rr_cursor: 0,
         };
         (app, proxy)
     }
@@ -2331,6 +2360,7 @@ impl App {
             current_cursor_icon: CursorIcon::Default,
             needs_redraw: false,
             content_dirty: false,
+            pending_key_echo_draw: false,
             cursor_blink_enabled,
             cursor_blink_on: true,
             last_cursor_blink: std::time::Instant::now(),
@@ -2421,17 +2451,49 @@ impl App {
         Ok(())
     }
 
-    /// Drain pending custom events with bounded coalescing for PTY data batches.
-    /// Reduces terminal state machine re-entry, avoids intermediate redraws, and bounds latency to 256 KiB.
+    /// Drain pending custom events with per-pane staging, active-tab priority, and bounded budgets.
     pub fn drain_custom_events(&mut self) -> bool {
         self.drain_custom_events_with_first(None)
     }
 
-    pub fn drain_custom_events_with_first(&mut self, mut first_event: Option<CustomEvent>) -> bool {
-        let mut last_affected_pane: Option<(WindowId, u64, PaneId)> = None;
-        let mut coalesced_bytes = 0usize;
+    pub fn drain_custom_events_with_first(&mut self, first_event: Option<CustomEvent>) -> bool {
+        self.stage_custom_events(first_event);
         let mut had_pty_data = false;
+        while self.has_pending_pty_data() {
+            had_pty_data |= self.process_pending_pty_queues(false);
+            self.stage_custom_events(None);
+        }
+        had_pty_data
+    }
 
+    #[inline]
+    pub(crate) fn has_pending_pty_data(&self) -> bool {
+        self.pending_pty_queues
+            .values()
+            .any(|q| !q.chunks.is_empty() || q.pending_exit)
+    }
+
+    fn recycle_pane_pty_queue(queue: &mut PanePtyQueue) {
+        while let Some(buf) = queue.chunks.pop_front() {
+            crate::pty::recycle_pty_buffer(buf);
+        }
+        queue.total_bytes = 0;
+    }
+
+    fn purge_window_pty_queues(&mut self, window_id: WindowId) {
+        self.pending_pty_queues.retain(|&(wid, _, _), queue| {
+            if wid == window_id {
+                Self::recycle_pane_pty_queue(queue);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Stage all immediately available channel events into per-pane queues without
+    /// running terminal parsing so background-tab bursts never block input polling.
+    pub(crate) fn stage_custom_events(&mut self, mut first_event: Option<CustomEvent>) {
         loop {
             let event = match first_event.take() {
                 Some(ev) => ev,
@@ -2449,39 +2511,203 @@ impl App {
                     data,
                 } => {
                     crate::diagnostics::StartupProfiler::mark_first_pty_output_once();
-                    had_pty_data = true;
+                    if data.is_empty() {
+                        crate::pty::recycle_pty_buffer(data);
+                        continue;
+                    }
                     let key = (window_id, tab_id, pane_id);
-                    if let Some(prev) = last_affected_pane {
-                        if prev != key || coalesced_bytes >= 256 * 1024 {
-                            self.flush_pane_output_and_redraw(prev.0, prev.1, prev.2);
-                            last_affected_pane = Some(key);
-                            coalesced_bytes = 0;
-                        }
-                    } else {
-                        last_affected_pane = Some(key);
-                    }
-
-                    if let Some(ws) = self.windows.get_mut(&window_id)
-                        && let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id)
-                        && let Some(pane) = tab.tree.find_pane_mut(pane_id)
+                    let queue = self.pending_pty_queues.entry(key).or_default();
+                    queue.total_bytes = queue.total_bytes.saturating_add(data.len());
+                    queue.chunks.push_back(data);
+                }
+                CustomEvent::PtyExit {
+                    window_id,
+                    tab_id,
+                    pane_id,
+                } => {
+                    let key = (window_id, tab_id, pane_id);
+                    if let Some(queue) = self.pending_pty_queues.get_mut(&key)
+                        && !queue.chunks.is_empty()
                     {
-                        pane.terminal.feed(&data);
-                        coalesced_bytes += data.len();
+                        queue.pending_exit = true;
+                        continue;
                     }
-                    crate::pty::recycle_pty_buffer(data);
+                    self.pending_pty_queues.remove(&key);
+                    self.handle_custom_event(CustomEvent::PtyExit {
+                        window_id,
+                        tab_id,
+                        pane_id,
+                    });
                 }
                 other => {
-                    if let Some(prev) = last_affected_pane.take() {
-                        self.flush_pane_output_and_redraw(prev.0, prev.1, prev.2);
-                        coalesced_bytes = 0;
-                    }
                     self.handle_custom_event(other);
                 }
             }
         }
+    }
 
-        if let Some(prev) = last_affected_pane {
-            self.flush_pane_output_and_redraw(prev.0, prev.1, prev.2);
+    fn feed_pane_queue_budgeted(
+        &mut self,
+        key: (WindowId, u64, PaneId),
+        max_bytes: usize,
+        deadline: std::time::Instant,
+    ) -> (usize, bool) {
+        let (window_id, tab_id, pane_id) = key;
+        let Some(mut queue) = self.pending_pty_queues.remove(&key) else {
+            return (0, false);
+        };
+
+        let mut bytes_fed = 0usize;
+        let mut exit_ready = false;
+
+        let pane_exists = if let Some(ws) = self.windows.get_mut(&window_id)
+            && let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id)
+            && let Some(pane) = tab.tree.find_pane_mut(pane_id)
+        {
+            while let Some(data) = queue.chunks.pop_front() {
+                let len = data.len();
+                queue.total_bytes = queue.total_bytes.saturating_sub(len);
+                pane.terminal.feed(&data);
+                crate::pty::recycle_pty_buffer(data);
+                bytes_fed = bytes_fed.saturating_add(len);
+                queue.unacked_bytes = queue.unacked_bytes.saturating_add(len);
+
+                if queue.unacked_bytes >= PTY_ACK_THRESHOLD_BYTES {
+                    ws.pty_reactor
+                        .ack_read(window_id, tab_id, pane_id, queue.unacked_bytes);
+                    queue.unacked_bytes = 0;
+                }
+
+                if bytes_fed >= max_bytes || std::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+
+            if queue.chunks.is_empty() && queue.unacked_bytes > 0 {
+                ws.pty_reactor
+                    .ack_read(window_id, tab_id, pane_id, queue.unacked_bytes);
+                queue.unacked_bytes = 0;
+            }
+
+            if bytes_fed > 0 {
+                self.flush_pane_output_and_redraw(window_id, tab_id, pane_id);
+            }
+
+            if queue.chunks.is_empty() && queue.pending_exit {
+                exit_ready = true;
+            }
+            true
+        } else {
+            false
+        };
+
+        if !pane_exists {
+            Self::recycle_pane_pty_queue(&mut queue);
+            return (0, false);
+        }
+
+        if exit_ready {
+            self.handle_custom_event(CustomEvent::PtyExit {
+                window_id,
+                tab_id,
+                pane_id,
+            });
+        } else if !queue.chunks.is_empty() || queue.pending_exit || queue.unacked_bytes > 0 {
+            self.pending_pty_queues.insert(key, queue);
+        }
+
+        (bytes_fed, bytes_fed > 0)
+    }
+
+    /// Process staged PTY output with strict active-tab priority and bounded per-tick budgets.
+    pub(crate) fn process_pending_pty_queues(&mut self, had_keyboard_input: bool) -> bool {
+        if self.pending_pty_queues.is_empty() {
+            return false;
+        }
+
+        let start = std::time::Instant::now();
+        let active_deadline = start + ACTIVE_PTY_BUDGET;
+        let total_deadline = start
+            + if had_keyboard_input {
+                BG_PTY_TYPING_BUDGET
+            } else {
+                TOTAL_PTY_BUDGET
+            };
+
+        let mut active_primary_keys: smallvec::SmallVec<[(WindowId, u64, PaneId); 4]> =
+            smallvec::SmallVec::new();
+        let mut active_split_keys: smallvec::SmallVec<[(WindowId, u64, PaneId); 8]> =
+            smallvec::SmallVec::new();
+        let mut bg_keys: smallvec::SmallVec<[(WindowId, u64, PaneId); 16]> =
+            smallvec::SmallVec::new();
+
+        for &key in self.pending_pty_queues.keys() {
+            let (wid, tid, pid) = key;
+            if let Some(ws) = self.windows.get(&wid)
+                && let Some(active_tab) = ws.tabs.get(ws.active_tab_index)
+                && active_tab.id == tid
+            {
+                if active_tab.active_pane_id == pid {
+                    active_primary_keys.push(key);
+                } else {
+                    active_split_keys.push(key);
+                }
+            } else {
+                bg_keys.push(key);
+            }
+        }
+
+        active_primary_keys.sort_unstable();
+        active_split_keys.sort_unstable();
+        bg_keys.sort_unstable();
+
+        let mut had_pty_data = false;
+        let mut active_bytes_fed = 0usize;
+
+        for key in active_primary_keys {
+            let remaining_bytes = ACTIVE_PTY_BUDGET_BYTES.saturating_sub(active_bytes_fed);
+            if remaining_bytes == 0 {
+                break;
+            }
+            let (fed, did_work) = self.feed_pane_queue_budgeted(key, remaining_bytes, active_deadline);
+            active_bytes_fed = active_bytes_fed.saturating_add(fed);
+            had_pty_data |= did_work;
+            if std::time::Instant::now() >= active_deadline {
+                break;
+            }
+        }
+
+        for key in active_split_keys {
+            let remaining_bytes = ACTIVE_PTY_BUDGET_BYTES.saturating_sub(active_bytes_fed);
+            if remaining_bytes == 0 || std::time::Instant::now() >= active_deadline {
+                break;
+            }
+            let (fed, did_work) = self.feed_pane_queue_budgeted(key, remaining_bytes, active_deadline);
+            active_bytes_fed = active_bytes_fed.saturating_add(fed);
+            had_pty_data |= did_work;
+        }
+
+        if !bg_keys.is_empty() && std::time::Instant::now() < total_deadline {
+            let bg_budget = if had_keyboard_input {
+                BG_PTY_TYPING_BUDGET_BYTES
+            } else {
+                BG_PTY_BUDGET_BYTES
+            };
+            let mut bg_bytes_fed = 0usize;
+            let len = bg_keys.len();
+            let start_idx = self.bg_rr_cursor % len;
+            for offset in 0..len {
+                if bg_bytes_fed >= bg_budget || std::time::Instant::now() >= total_deadline {
+                    break;
+                }
+                let idx = (start_idx + offset) % len;
+                let key = bg_keys[idx];
+                let remaining = bg_budget.saturating_sub(bg_bytes_fed);
+                let (fed, did_work) = self.feed_pane_queue_budgeted(key, remaining, total_deadline);
+                bg_bytes_fed = bg_bytes_fed.saturating_add(fed);
+                had_pty_data |= did_work;
+                self.bg_rr_cursor = (idx + 1) % len;
+            }
         }
 
         had_pty_data
@@ -2501,6 +2727,9 @@ impl App {
                 let _ = ws.pty_reactor.write(window_id, tab_id, pane_id, unwritten);
             }
             if ws.tabs.get(ws.active_tab_index).map(|t| t.id) == Some(tab_id) {
+                if ws.active_pane().id == pane_id {
+                    ws.search.invalidate_matches();
+                }
                 ws.needs_redraw = true;
                 ws.content_dirty = true;
             }
@@ -2571,6 +2800,7 @@ impl App {
                     }
                 }
                 if should_remove_window {
+                    self.purge_window_pty_queues(window_id);
                     if let Some(ws) = self.windows.remove(&window_id) {
                         for tab in &ws.tabs {
                             for pane in tab.tree.panes() {
@@ -2815,6 +3045,7 @@ impl App {
             }
 
             for wid in closed_windows {
+                self.purge_window_pty_queues(wid);
                 if let Some(ws) = self.windows.remove(&wid) {
                     for tab in &ws.tabs {
                         for pane in tab.tree.panes() {
@@ -2829,7 +3060,8 @@ impl App {
                 break;
             }
 
-            let _had_pty_data = self.drain_custom_events();
+            self.stage_custom_events(None);
+            let _had_pty_data = self.process_pending_pty_queues(had_keyboard_input);
 
             let now = std::time::Instant::now();
             let is_any_resizing = self.windows.values().any(|ws| {
@@ -2846,7 +3078,8 @@ impl App {
                     .event_receiver
                     .recv_timeout(std::time::Duration::from_micros(2500))
                 {
-                    self.drain_custom_events_with_first(Some(event));
+                    self.stage_custom_events(Some(event));
+                    self.process_pending_pty_queues(true);
                 }
             }
 
@@ -2925,19 +3158,19 @@ impl App {
 
                     let frame_duration = ws.frame_duration();
 
-                    // Zero-latency rendering for keyboard typing; interactive window resizing is
-                    // paced to display refresh rate (with immediate first-frame response when
-                    // `now >= next_frame`) so rapid resize/SIGWINCH bursts coalesce cleanly.
-                    let is_typing = now.duration_since(ws.last_key_instant)
-                        < std::time::Duration::from_millis(150);
+                    // Zero-latency rendering for the immediate key-echo frame only; continuous
+                    // PTY output remains paced to display refresh rate so bulk streams cannot
+                    // trigger uncapped full-screen redraws during typing bursts.
+                    let immediate_echo = ws.pending_key_echo_draw;
 
                     let next_frame = ws.last_frame_instant + frame_duration;
-                    let pacing_blocked = !is_typing && ws.window.is_frame_pacing_blocked();
+                    let pacing_blocked = !immediate_echo && ws.window.is_frame_pacing_blocked();
 
-                    if !pacing_blocked && (is_typing || now >= next_frame) {
+                    if !pacing_blocked && (immediate_echo || now >= next_frame) {
                         ws.draw();
                         ws.needs_redraw = false;
-                        if is_typing {
+                        ws.pending_key_echo_draw = false;
+                        if immediate_echo {
                             ws.last_frame_instant = now;
                         } else if now.duration_since(ws.last_frame_instant) > frame_duration * 2 {
                             ws.last_frame_instant = now;
@@ -2979,12 +3212,13 @@ impl App {
 
             let (timeout_ts, has_timeout) = Self::compute_ppoll_timeout(
                 min_next_wake,
-                self.windows.values().any(|w| w.needs_redraw),
+                self.windows.values().any(|w| w.needs_redraw) || self.has_pending_pty_data(),
             );
 
-            // If new custom events arrived while drawing or updating, drain immediately without sleeping
+            // If new custom events arrived while drawing or updating, stage them and loop
+            // back to poll window input first before processing more PTY output.
             if let Ok(event) = self.event_receiver.try_recv() {
-                self.drain_custom_events_with_first(Some(event));
+                self.stage_custom_events(Some(event));
                 continue;
             }
 
@@ -3015,7 +3249,7 @@ impl App {
 
             // Double check if an event arrived concurrently with draining wake_fd
             if let Ok(event) = self.event_receiver.try_recv() {
-                self.drain_custom_events_with_first(Some(event));
+                self.stage_custom_events(Some(event));
                 continue;
             }
 
@@ -3186,6 +3420,8 @@ mod tests {
             config_diagnostics: Vec::new(),
             config_path: None,
             config_watcher: None,
+            pending_pty_queues: HashMap::new(),
+            bg_rr_cursor: 0,
         };
 
         let ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
@@ -3229,6 +3465,8 @@ mod tests {
             config_diagnostics: Vec::new(),
             config_path: None,
             config_watcher: None,
+            pending_pty_queues: HashMap::new(),
+            bg_rr_cursor: 0,
         };
 
         let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
@@ -3271,6 +3509,8 @@ mod tests {
             config_diagnostics: Vec::new(),
             config_path: None,
             config_watcher: None,
+            pending_pty_queues: HashMap::new(),
+            bg_rr_cursor: 0,
         };
 
         // Rapidly create and exit 5 windows in succession
@@ -3690,5 +3930,106 @@ mod tests {
         });
         ws.refresh_confirm_exit_dialog();
         assert!(ws.confirm_exit_dialog.is_none());
+    }
+
+    #[test]
+    fn test_background_tab_flood_does_not_starve_active_tab_echo() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let proxy = EventLoopProxy::new(sender.clone(), -1);
+        let mut app = App {
+            event_loop_proxy: proxy,
+            event_receiver: receiver,
+            wake_fd: None,
+            modifiers: ModifiersState::empty(),
+            windows: HashMap::new(),
+            next_window_id: 2,
+            daemon_mode: false,
+            single_instance_mode: false,
+            ipc_listener: None,
+            initial_options: None,
+            pty_reactor: None,
+            config: Config::default(),
+            config_diagnostics: Vec::new(),
+            config_path: None,
+            config_watcher: None,
+            pending_pty_queues: HashMap::new(),
+            bg_rr_cursor: 0,
+        };
+
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        let bg_tab_id = ws.tabs[0].id;
+        let bg_pane_id = ws.tabs[0].active_pane_id;
+
+        // Add a second tab and make it the active tab
+        let active_tab_id = ws.next_tab_id;
+        ws.next_tab_id += 1;
+        let active_pane_id = ws.next_pane_id;
+        ws.next_pane_id += 1;
+        let active_pane = crate::app::pane::Pane::new(
+            active_pane_id,
+            Arc::new(PtyMaster::dummy()),
+            Terminal::new(80, 24),
+            14.0,
+            false,
+        );
+        let active_tab = Tab::with_pane(
+            active_tab_id,
+            active_pane,
+            None,
+            "active".to_string(),
+            false,
+            14.0,
+        );
+        ws.tabs.push(active_tab);
+        ws.active_tab_index = 1;
+        let wid = ws.window_id;
+        app.windows.insert(wid, ws);
+
+        // Flood 2 MiB into the background tab BEFORE the active tab's echo arrives
+        for _ in 0..32 {
+            sender
+                .send(CustomEvent::PtyData {
+                    window_id: wid,
+                    tab_id: bg_tab_id,
+                    pane_id: bg_pane_id,
+                    data: vec![b'B'; 64 * 1024],
+                })
+                .unwrap();
+        }
+        sender
+            .send(CustomEvent::PtyData {
+                window_id: wid,
+                tab_id: active_tab_id,
+                pane_id: active_pane_id,
+                data: b"echo-ok".to_vec(),
+            })
+            .unwrap();
+
+        // Single pass with typing=true must immediately feed active tab's echo while bounding background work
+        app.stage_custom_events(None);
+        let processed = app.process_pending_pty_queues(true);
+        assert!(processed);
+
+        let ws_ref = app.windows.get(&wid).unwrap();
+        let active_row: String = (0..7)
+            .map(|x| ws_ref.active_pane().terminal.active_grid().cells[x].character)
+            .collect();
+        assert_eq!(
+            active_row, "echo-ok",
+            "Active tab echo must not be delayed behind background tab backlog"
+        );
+        assert!(
+            app.has_pending_pty_data(),
+            "Background tab backlog must be throttled across ticks rather than processed unboundedly"
+        );
+
+        // Subsequent passes drain the remaining background backlog cleanly
+        for _ in 0..64 {
+            if !app.has_pending_pty_data() {
+                break;
+            }
+            app.process_pending_pty_queues(false);
+        }
+        assert!(!app.has_pending_pty_data());
     }
 }

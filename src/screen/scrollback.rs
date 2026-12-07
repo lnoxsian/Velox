@@ -23,7 +23,7 @@ pub const MAX_CONSECUTIVE_FLUSH_FAILURES: usize = 3;
 pub const MAX_SERIALIZED_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PENDING_CHUNK_ROWS: usize = SCROLLBACK_CHUNK_ROWS * 2;
 pub const FALLBACK_IN_MEMORY_LIMIT: usize = 2000;
-pub const SCROLLBACK_WORKER_QUEUE_CAPACITY: usize = 8;
+pub const SCROLLBACK_WORKER_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Debug)]
 pub enum ScrollbackError {
@@ -1416,12 +1416,31 @@ impl ScrollbackStorage {
         self.tick_counter.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn with_disk_row_slice<R>(
-        &self,
-        chunk_idx: usize,
-        row_offset: usize,
-        f: impl FnOnce(&[Cell], bool) -> R,
-    ) -> Option<R> {
+    fn find_disk_chunk_index(&self, index: usize) -> Option<usize> {
+        let guessed_idx = index / SCROLLBACK_CHUNK_ROWS;
+        if let Some(chunk) = self.chunks.get(guessed_idx) {
+            let start = chunk.first_line as usize;
+            let end = start.saturating_add(chunk.line_count as usize);
+            if index >= start && index < end {
+                return Some(guessed_idx);
+            }
+        }
+        self.chunks
+            .binary_search_by(|c| {
+                let s = c.first_line as usize;
+                let e = s.saturating_add(c.line_count as usize);
+                if index < s {
+                    std::cmp::Ordering::Greater
+                } else if index >= e {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok()
+    }
+
+    fn with_disk_chunk<R>(&self, chunk_idx: usize, f: impl FnOnce(&Chunk) -> R) -> Option<R> {
         let tick = self.next_tick();
 
         // 1. Check in-memory local chunk cache (lock released before invoking `f`)
@@ -1431,8 +1450,7 @@ impl ScrollbackStorage {
             .ok()
             .and_then(|mut cache| cache.get(chunk_idx, tick));
         if let Some(chunk) = local_hit {
-            let (cells, wrapped) = chunk.get_row_view(row_offset)?;
-            return Some(f(cells, wrapped));
+            return Some(f(&chunk));
         }
 
         // 2. Check global LRU chunk cache (locks released before invoking `f`)
@@ -1442,8 +1460,7 @@ impl ScrollbackStorage {
             .ok()
             .and_then(|mut gc| gc.get_and_pin_local(self.id, chunk_idx, &self.local_cache));
         if let Some(chunk) = global_hit {
-            let (cells, wrapped) = chunk.get_row_view(row_offset)?;
-            return Some(f(cells, wrapped));
+            return Some(f(&chunk));
         }
 
         // 3. Cache miss: Read chunk from disk using reusable buffer
@@ -1544,19 +1561,7 @@ impl ScrollbackStorage {
             }
         };
 
-        let (cells, wrapped) = match chunk.get_row_view(row_offset) {
-            Some(view) => view,
-            None => {
-                error!(
-                    "Scrollback chunk {} row offset {} out of bounds (chunk rows: {})",
-                    chunk_idx,
-                    row_offset,
-                    chunk.rows.len()
-                );
-                return None;
-            }
-        };
-        let result = f(cells, wrapped);
+        let result = f(&chunk);
         let arc_chunk = Arc::new(chunk);
 
         // 4. Insert into global cache and local cache under the aggregate byte budget
@@ -1570,6 +1575,29 @@ impl ScrollbackStorage {
         }
 
         Some(result)
+    }
+
+    fn with_disk_row_slice<R>(
+        &self,
+        chunk_idx: usize,
+        row_offset: usize,
+        f: impl FnOnce(&[Cell], bool) -> R,
+    ) -> Option<R> {
+        self.with_disk_chunk(chunk_idx, |chunk| {
+            let (cells, wrapped) = match chunk.get_row_view(row_offset) {
+                Some(view) => view,
+                None => {
+                    error!(
+                        "Scrollback chunk {} row offset {} out of bounds (chunk rows: {})",
+                        chunk_idx,
+                        row_offset,
+                        chunk.rows.len()
+                    );
+                    return None;
+                }
+            };
+            Some(f(cells, wrapped))
+        })?
     }
 }
 
@@ -1887,47 +1915,7 @@ impl Scrollback {
             let pending_len = storage.pending_chunk.len();
 
             if index < total_disk {
-                // O(1) Fast-Path: when chunks have uniform SCROLLBACK_CHUNK_ROWS sizing
-                let guessed_idx = index / SCROLLBACK_CHUNK_ROWS;
-                let chunk_idx = if let Some(chunk) = storage.chunks.get(guessed_idx) {
-                    let start = chunk.first_line as usize;
-                    let end = start.saturating_add(chunk.line_count as usize);
-                    if index >= start && index < end {
-                        guessed_idx
-                    } else {
-                        // Fallback to binary search for non-uniform chunks
-                        match storage.chunks.binary_search_by(|c| {
-                            let s = c.first_line as usize;
-                            let e = s.saturating_add(c.line_count as usize);
-                            if index < s {
-                                std::cmp::Ordering::Greater
-                            } else if index >= e {
-                                std::cmp::Ordering::Less
-                            } else {
-                                std::cmp::Ordering::Equal
-                            }
-                        }) {
-                            Ok(idx) => idx,
-                            Err(_) => return None,
-                        }
-                    }
-                } else {
-                    match storage.chunks.binary_search_by(|c| {
-                        let s = c.first_line as usize;
-                        let e = s.saturating_add(c.line_count as usize);
-                        if index < s {
-                            std::cmp::Ordering::Greater
-                        } else if index >= e {
-                            std::cmp::Ordering::Less
-                        } else {
-                            std::cmp::Ordering::Equal
-                        }
-                    }) {
-                        Ok(idx) => idx,
-                        Err(_) => return None,
-                    }
-                };
-
+                let chunk_idx = storage.find_disk_chunk_index(index)?;
                 let chunk = storage.chunks.get(chunk_idx)?;
                 let row_offset = index.saturating_sub(chunk.first_line as usize);
                 return storage.with_disk_row_slice(chunk_idx, row_offset, f);
@@ -1959,6 +1947,114 @@ impl Scrollback {
         }
 
         self.hot_rows.get(index).map(|r| f(&r.cells, r.wrapped))
+    }
+
+    /// Iterates sequentially across `[start_idx..=end_idx]`, locking/deserializing each
+    /// disk chunk once instead of once per row.
+    pub fn for_each_row_in_range(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+        mut f: impl FnMut(usize, &[Cell]),
+    ) {
+        if start_idx > end_idx {
+            return;
+        }
+        let total_len = self.len();
+        if start_idx >= total_len {
+            return;
+        }
+        let clamped_end = end_idx.min(total_len.saturating_sub(1));
+
+        if let Some(storage) = &self.storage {
+            let total_disk = storage.total_disk_lines as usize;
+            let in_flight_len = storage.in_flight_lines as usize;
+            let pending_len = storage.pending_chunk.len();
+            let mut cur = start_idx;
+
+            if cur < total_disk {
+                let disk_end = clamped_end.min(total_disk - 1);
+                if let Some(mut chunk_idx) = storage.find_disk_chunk_index(cur) {
+                    while cur <= disk_end {
+                        let Some(meta) = storage.chunks.get(chunk_idx).copied() else {
+                            break;
+                        };
+                        let chunk_start = meta.first_line as usize;
+                        let chunk_lines = meta.line_count as usize;
+                        if chunk_lines == 0 {
+                            chunk_idx += 1;
+                            continue;
+                        }
+                        let chunk_end = chunk_start.saturating_add(chunk_lines - 1);
+                        let range_end = disk_end.min(chunk_end);
+                        let loaded = storage.with_disk_chunk(chunk_idx, |chunk| {
+                            for abs_y in cur..=range_end {
+                                if let Some((cells, _)) = chunk.get_row_view(abs_y - chunk_start) {
+                                    f(abs_y, cells);
+                                }
+                            }
+                        });
+                        if loaded.is_none() {
+                            break;
+                        }
+                        cur = range_end + 1;
+                        chunk_idx += 1;
+                    }
+                }
+            }
+
+            if cur <= clamped_end && cur < total_disk.saturating_add(in_flight_len) {
+                let mut chunk_base = total_disk;
+                for inf in &storage.in_flight_chunks {
+                    let len = inf.chunk.len();
+                    let chunk_end = chunk_base.saturating_add(len);
+                    if cur < chunk_end && cur <= clamped_end {
+                        let end_row = clamped_end.min(chunk_end - 1);
+                        for abs_y in cur..=end_row {
+                            if let Some((cells, _)) = inf.chunk.get_row_view(abs_y - chunk_base) {
+                                f(abs_y, cells);
+                            }
+                        }
+                        cur = end_row + 1;
+                    }
+                    chunk_base = chunk_end;
+                    if cur > clamped_end {
+                        break;
+                    }
+                }
+            }
+
+            let pending_base = total_disk.saturating_add(in_flight_len);
+            let pending_end = pending_base.saturating_add(pending_len);
+            if cur <= clamped_end && cur >= pending_base && cur < pending_end {
+                let end_row = clamped_end.min(pending_end - 1);
+                for abs_y in cur..=end_row {
+                    if let Some((cells, _)) =
+                        storage.pending_chunk.get_row_view(abs_y - pending_base)
+                    {
+                        f(abs_y, cells);
+                    }
+                }
+                cur = end_row + 1;
+            }
+
+            let hot_base = pending_end;
+            if cur <= clamped_end && cur >= hot_base && !self.hot_rows.is_empty() {
+                let start_hot = cur - hot_base;
+                let end_hot = (clamped_end - hot_base).min(self.hot_rows.len() - 1);
+                for h in start_hot..=end_hot {
+                    f(hot_base + h, &self.hot_rows[h].cells);
+                }
+            }
+            return;
+        }
+
+        if !self.hot_rows.is_empty() {
+            let end_hot = clamped_end.min(self.hot_rows.len() - 1);
+            for h in start_idx..=end_hot {
+                f(h, &self.hot_rows[h].cells);
+            }
+        }
     }
 
     pub fn get_row(&self, index: usize) -> Option<Row> {

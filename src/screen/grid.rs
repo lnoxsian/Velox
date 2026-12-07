@@ -1472,70 +1472,73 @@ impl Grid {
         let num_lines = clamped_max_y - min_y + 1;
         let estimated_capacity = (num_lines * self.width.min(80)).min(20 * 1024 * 1024);
         let mut result = String::with_capacity(estimated_capacity);
+        let mut registry_guard: Option<std::sync::MutexGuard<'_, CombiningRegistry>> = None;
 
-        for y in min_y..=clamped_max_y {
+        let grid_width = self.width;
+        let mut append_row = |y: usize, cells: &[Cell]| {
             if y > min_y {
                 result.push('\n');
             }
-
             let start_col = if y == min_y { min_x } else { 0 };
             let end_col = if y == max_y {
-                max_x.min(self.width.saturating_sub(1))
+                max_x.min(grid_width.saturating_sub(1))
             } else {
-                self.width.saturating_sub(1)
+                grid_width.saturating_sub(1)
             };
-
-            if start_col > end_col {
-                continue;
+            if start_col > end_col || cells.is_empty() {
+                return;
             }
-
-            if y < history_len {
-                self.scrollback.with_row_slice(y, |cells, _| {
-                    if cells.is_empty() {
-                        return;
-                    }
-                    let upper = end_col.min(cells.len() - 1);
-                    let mut last_col = None;
-                    if upper >= start_col {
-                        for x in (start_col..=upper).rev() {
-                            if cells[x].character != ' ' {
-                                last_col = Some(x);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(last) = last_col {
-                        for x in start_col..=last {
-                            append_cell_char_to_string(cells[x].character, &mut result);
-                        }
-                    }
-                });
-            } else {
-                let grid_y = y - history_len;
-                if grid_y < self.height {
-                    let physical_y = self.physical_row(grid_y);
-                    let row_start = physical_y * self.width;
-                    if row_start + self.width <= self.cells.len() {
-                        let row_cells = &self.cells[row_start..row_start + self.width];
-                        if !row_cells.is_empty() {
-                            let upper = end_col.min(row_cells.len() - 1);
-                            let mut last_col = None;
-                            if upper >= start_col {
-                                for x in (start_col..=upper).rev() {
-                                    if row_cells[x].character != ' ' {
-                                        last_col = Some(x);
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(last) = last_col {
-                                for x in start_col..=last {
-                                    append_cell_char_to_string(row_cells[x].character, &mut result);
-                                }
-                            }
-                        }
+            let upper = end_col.min(cells.len() - 1);
+            let mut last_col = None;
+            if upper >= start_col {
+                for x in (start_col..=upper).rev() {
+                    if cells[x].character != ' ' {
+                        last_col = Some(x);
+                        break;
                     }
                 }
+            }
+            if let Some(last) = last_col {
+                for cell in &cells[start_col..=last] {
+                    let c = cell.character;
+                    if ('\u{100000}'..='\u{10ffff}').contains(&c) {
+                        let reg_idx = (c as u32 - 0x100000) as usize;
+                        if registry_guard.is_none() {
+                            registry_guard = get_combining_registry().lock().ok();
+                        }
+                        if let Some(ref reg) = registry_guard
+                            && let Some(seq) = reg.get_sequence(reg_idx)
+                        {
+                            result.push_str(seq);
+                            continue;
+                        }
+                    }
+                    result.push(c);
+                }
+            }
+        };
+
+        if min_y < history_len {
+            let sb_end = clamped_max_y.min(history_len - 1);
+            self.scrollback
+                .for_each_row_in_range(min_y, sb_end, |y, cells| {
+                    append_row(y, cells);
+                });
+        }
+
+        let grid_start_y = min_y.max(history_len);
+        for y in grid_start_y..=clamped_max_y {
+            let grid_y = y - history_len;
+            if grid_y < self.height {
+                let physical_y = self.physical_row(grid_y);
+                let row_start = physical_y * self.width;
+                if row_start + self.width <= self.cells.len() {
+                    append_row(y, &self.cells[row_start..row_start + self.width]);
+                } else {
+                    append_row(y, &[]);
+                }
+            } else {
+                append_row(y, &[]);
             }
         }
 
@@ -2064,5 +2067,36 @@ mod tests {
         grid.put_char('🚀', fg, bg, None, CellFlags::empty());
         assert_eq!(grid.cells[0].character, '🚀');
         assert!(!grid.cells[1].flags.contains(CellFlags::WIDE_CONTINUATION));
+    }
+
+    #[test]
+    fn test_extract_selection_text_across_disk_inflight_pending_hot_and_grid() {
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let mut grid = Grid::new(20, 4, fg, bg, 50, true);
+
+        // Push 1,400 lines: spans multiple 512-row disk chunks, pending_chunk, hot_rows, and active grid
+        for i in 0..1400 {
+            let line = format!("row-{:04}", i);
+            grid.put_ascii_slice(line.as_bytes(), fg, bg, None, CellFlags::empty());
+            grid.cursor.x = 0;
+            grid.scroll_or_move_down(bg);
+        }
+
+        // Select from row 10 (disk chunk 0) through row 1400 (active grid)
+        let last_abs = grid.scrollback.len() + 2;
+        grid.selection.start_selection(0, 10);
+        grid.selection.update_selection(19, last_abs);
+        let extracted = grid.extract_selection_text();
+        let lines: Vec<&str> = extracted.split('\n').collect();
+        assert_eq!(lines.len(), last_abs - 10 + 1);
+        assert_eq!(lines[0], "row-0010");
+        assert_eq!(lines[512 - 10], "row-0512");
+        assert_eq!(lines[1024 - 10], "row-1024");
+        assert_eq!(lines[1399 - 10], "row-1399");
     }
 }

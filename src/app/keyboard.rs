@@ -552,6 +552,7 @@ impl WindowState {
             }
             self.write_to_active_pane(bytes.to_vec());
             self.last_key_instant = std::time::Instant::now();
+            self.pending_key_echo_draw = true;
             self.mark_interaction();
             if self.hide_mouse_on_typing {
                 self.hide_mouse();
