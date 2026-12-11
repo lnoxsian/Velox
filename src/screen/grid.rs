@@ -1476,7 +1476,7 @@ impl Grid {
 
         let grid_width = self.width;
         let mut append_row = |y: usize, cells: &[Cell]| {
-            if y > min_y {
+            if y > min_y && !self.is_row_wrapped(y - 1) {
                 result.push('\n');
             }
             let start_col = if y == min_y { min_x } else { 0 };
@@ -1545,6 +1545,114 @@ impl Grid {
         result
     }
 
+    /// Returns the inclusive `((start_col, start_row), (end_col, end_row))` bounds of a
+    /// detected URL covering `(col, abs_row)`, spanning soft-wrapped rows when applicable.
+    pub fn detected_url_bounds_at(
+        &self,
+        col: usize,
+        abs_row: usize,
+    ) -> Option<((usize, usize), (usize, usize))> {
+        let total_lines = self.scrollback.len() + self.height;
+        if abs_row >= total_lines || self.width == 0 || col >= self.width {
+            return None;
+        }
+
+        let is_prev_wrapped = abs_row > 0 && self.is_row_wrapped(abs_row - 1);
+        let is_curr_wrapped = self.is_row_wrapped(abs_row);
+
+        let (start_r, end_r) = if !is_prev_wrapped && !is_curr_wrapped {
+            let has_trigger = self
+                .with_row_cells(abs_row, |cells| {
+                    cells
+                        .iter()
+                        .any(|c| c.character == ':' || c.character == '.')
+                })
+                .unwrap_or(false);
+            if !has_trigger {
+                return None;
+            }
+            (abs_row, abs_row)
+        } else {
+            self.logical_line_range(abs_row, total_lines)
+        };
+
+        let mut has_combining = false;
+        for r in start_r..=end_r {
+            let row_has_combining = self
+                .with_row_cells(r, |cells| {
+                    cells
+                        .iter()
+                        .any(|c| ('\u{100000}'..='\u{10ffff}').contains(&c.character))
+                })
+                .unwrap_or(false);
+            if row_has_combining {
+                has_combining = true;
+                break;
+            }
+        }
+
+        if !has_combining {
+            return URL_SCRATCH.with(|scratch| {
+                let mut logical_text = scratch.borrow_mut();
+                self.fill_logical_line_scratch(start_r, end_r, &mut logical_text);
+                let logical_col = (abs_row - start_r) * self.width + col;
+                let mut found = None;
+                crate::hyperlink::detector::for_each_url(&logical_text, |start_char, end_char| {
+                    if found.is_none() && logical_col >= start_char && logical_col < end_char {
+                        let last_char = end_char - 1;
+                        let start = (start_char % self.width, start_r + start_char / self.width);
+                        let end = (last_char % self.width, start_r + last_char / self.width);
+                        found = Some((start, end));
+                    }
+                });
+                found
+            });
+        }
+
+        // Combining sequences expand 1 cell into multiple Rust chars; track exact cell coords.
+        let mut logical_text = String::with_capacity((end_r - start_r + 1) * self.width);
+        let mut char_to_cell: Vec<(usize, usize)> =
+            Vec::with_capacity((end_r - start_r + 1) * self.width);
+        let mut target_char_idx = None;
+
+        for r in start_r..=end_r {
+            let _ = self.with_row_cells(r, |cells| {
+                for (c_idx, cell) in cells.iter().enumerate() {
+                    if r == abs_row && c_idx == col {
+                        target_char_idx = Some(char_to_cell.len());
+                    }
+                    let before_len = logical_text.len();
+                    append_cell_char_to_string(cell.character, &mut logical_text);
+                    let pushed_chars = logical_text[before_len..].chars().count();
+                    for _ in 0..pushed_chars {
+                        char_to_cell.push((c_idx, r));
+                    }
+                }
+                for c_idx in cells.len()..self.width {
+                    if r == abs_row && c_idx == col {
+                        target_char_idx = Some(char_to_cell.len());
+                    }
+                    logical_text.push(' ');
+                    char_to_cell.push((c_idx, r));
+                }
+            });
+        }
+
+        let target_char = target_char_idx?;
+        let mut found = None;
+        crate::hyperlink::detector::for_each_url(&logical_text, |start_char, end_char| {
+            if found.is_none() && target_char >= start_char && target_char < end_char {
+                if let (Some(&start), Some(&end)) = (
+                    char_to_cell.get(start_char),
+                    char_to_cell.get(end_char - 1),
+                ) {
+                    found = Some((start, end));
+                }
+            }
+        });
+        found
+    }
+
     pub fn select_word_at(&mut self, col: usize, abs_y: usize) {
         if self.width == 0 || self.height == 0 {
             return;
@@ -1552,6 +1660,17 @@ impl Grid {
         let history_len = self.scrollback.len();
         let total_lines = history_len + self.height;
         if abs_y >= total_lines || col >= self.width {
+            return;
+        }
+
+        if let Some(((start_col, start_y), (end_col, end_y))) =
+            self.detected_url_bounds_at(col, abs_y)
+        {
+            self.selection.start_x = start_col;
+            self.selection.start_y = start_y;
+            self.selection.end_x = end_col;
+            self.selection.end_y = end_y;
+            self.selection.active = true;
             return;
         }
 
@@ -2098,5 +2217,83 @@ mod tests {
         assert_eq!(lines[512 - 10], "row-0512");
         assert_eq!(lines[1024 - 10], "row-1024");
         assert_eq!(lines[1399 - 10], "row-1399");
+    }
+
+    #[test]
+    fn test_select_word_at_selects_full_detected_url() {
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let mut grid = Grid::new(100, 4, fg, bg, 100, false);
+
+        let line = "See https://example.com:8443/v1/items?foo=bar&baz=1#top, Thanks";
+        grid.put_ascii_slice(line.as_bytes(), fg, bg, None, CellFlags::empty());
+
+        let expected = "https://example.com:8443/v1/items?foo=bar&baz=1#top";
+        // Double-click in scheme, host, query, and fragment should all select the entire URL
+        for col in [4usize, 15, 38, 52] {
+            grid.select_word_at(col, 0);
+            assert_eq!(grid.extract_selection_text(), expected);
+        }
+
+        // Trailing punctuation and surrounding words should keep normal selection behavior
+        grid.select_word_at(55, 0);
+        assert_eq!(grid.extract_selection_text(), ",");
+        grid.select_word_at(0, 0);
+        assert_eq!(grid.extract_selection_text(), "See");
+        grid.select_word_at(57, 0);
+        assert_eq!(grid.extract_selection_text(), "Thanks");
+    }
+
+    #[test]
+    fn test_select_word_at_selects_wrapped_url_across_scrollback_and_grid() {
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let mut grid = Grid::new(40, 2, fg, bg, 100, false);
+
+        // 40-col grid: this wraps across 3 rows, and pushing a newline scrolls row 0 into scrollback
+        let url = "https://example.com/assets/release-v1/archive.tar.gz?token=abc123&raw=1";
+        let prefix = "URL: ";
+        for ch in prefix.chars().chain(url.chars()) {
+            grid.put_char(ch, fg, bg, None, CellFlags::empty());
+        }
+        grid.scroll_or_move_down(bg);
+        grid.cursor.x = 0;
+
+        let history_len = grid.scrollback.len();
+        assert!(history_len >= 1);
+
+        // Select from scrollback portion (row 0, col 6) and from active grid portion (row history_len, col 10)
+        grid.select_word_at(6, 0);
+        assert_eq!(grid.extract_selection_text(), url);
+
+        grid.select_word_at(10, history_len);
+        assert_eq!(grid.extract_selection_text(), url);
+    }
+
+    #[test]
+    fn test_select_word_at_url_after_combining_character() {
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let mut grid = Grid::new(80, 2, fg, bg, 100, false);
+
+        for ch in "cafe\u{0301} https://example.com/path?x=1".chars() {
+            grid.put_char(ch, fg, bg, None, CellFlags::empty());
+        }
+
+        // Cells: "café" takes 4 columns + space at col 4; URL starts at col 5
+        grid.select_word_at(5, 0);
+        assert_eq!(grid.extract_selection_text(), "https://example.com/path?x=1");
     }
 }

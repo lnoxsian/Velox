@@ -743,6 +743,61 @@ impl WindowState {
         self.write_to_pane(active_id, data);
     }
 
+    fn write_pasted_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let formatted = self.active_pane().terminal.format_paste(text);
+        if self.active_pane().terminal.scroll_on_keystroke {
+            self.active_pane_mut()
+                .terminal
+                .active_grid_mut()
+                .scroll_offset = 0;
+        }
+        self.write_to_active_pane(formatted.into_bytes());
+        self.last_key_instant = std::time::Instant::now();
+        self.pending_key_echo_draw = true;
+        self.mark_interaction();
+        self.needs_redraw = true;
+        true
+    }
+
+    fn focus_pane_at(&mut self, x: f64, y: f64) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let (pane_rects, _) = self.recalculate_panes_layout(self.active_tab_index);
+        if let Some(hit) = pane_rects.iter().find(|r| r.contains(x as f32, y as f32)) {
+            let pane_id = hit.pane_id;
+            let tab = self.active_tab_mut();
+            if tab.active_pane_id != pane_id {
+                tab.set_active_pane(pane_id);
+                self.sync_active_pane_font_size();
+                self.content_dirty = true;
+                self.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Pastes dropped file paths (shell-quoted and space-separated) into the pane at `(x, y)`.
+    pub fn handle_files_dropped(&mut self, paths: &[String], x: f64, y: f64) -> bool {
+        let formatted = crate::clipboard::clipboard::format_dropped_paths(paths);
+        if formatted.is_empty() {
+            return false;
+        }
+        self.focus_pane_at(x, y);
+        self.write_pasted_text(&formatted)
+    }
+
+    /// Pastes dropped plain text into the pane at `(x, y)`.
+    pub fn handle_text_dropped(&mut self, text: &str, x: f64, y: f64) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.focus_pane_at(x, y);
+        self.write_pasted_text(text)
+    }
+
     /// Paste text from the clipboard into the active pane.
     ///
     /// Retrieves text using `clipboard::paste()`, formats it according to
@@ -752,21 +807,7 @@ impl WindowState {
     /// and triggers a redraw.
     pub fn paste_clipboard(&mut self) -> bool {
         match crate::clipboard::clipboard::try_paste() {
-            Ok(text) if !text.is_empty() => {
-                let formatted = self.active_pane().terminal.format_paste(&text);
-                if self.active_pane().terminal.scroll_on_keystroke {
-                    self.active_pane_mut()
-                        .terminal
-                        .active_grid_mut()
-                        .scroll_offset = 0;
-                }
-                self.write_to_active_pane(formatted.into_bytes());
-                self.last_key_instant = std::time::Instant::now();
-                self.pending_key_echo_draw = true;
-                self.mark_interaction();
-                self.needs_redraw = true;
-                true
-            }
+            Ok(text) if !text.is_empty() => self.write_pasted_text(&text),
             Ok(_) => false,
             Err(err) => {
                 log::warn!("Skipping clipboard paste: {}", err);
@@ -2982,6 +3023,7 @@ impl App {
                                 ws.cursor_blink_on = true;
                                 ws.release_memory();
                             } else {
+                                ws.window.activate_clipboard();
                                 crate::window::csd::CsdPalette::invalidate_system_cache();
                                 ws.update_csd_theme_if_changed();
                                 ws.mark_interaction();
@@ -3023,6 +3065,16 @@ impl App {
                         }
                         PlatformEvent::MouseInput { state, button } => {
                             ws.handle_mouse_input(state, button, self.modifiers);
+                        }
+                        PlatformEvent::FilesDropped { paths, x, y } => {
+                            if ws.handle_files_dropped(&paths, x, y) {
+                                had_keyboard_input = true;
+                            }
+                        }
+                        PlatformEvent::TextDropped { text, x, y } => {
+                            if ws.handle_text_dropped(&text, x, y) {
+                                had_keyboard_input = true;
+                            }
                         }
                         PlatformEvent::RedrawRequested => {
                             ws.renderer.damage.mark_all();
@@ -3222,10 +3274,21 @@ impl App {
                 continue;
             }
 
-            // Flush all window connections (X11 / Wayland) before polling so that no rendering
-            // commands or property updates remain in userspace client buffers.
-            for ws in self.windows.values() {
+            // Flush any queued clipboard selections and window connections (X11 / Wayland)
+            // before polling so no selection requests or rendering commands remain buffered.
+            for ws in self.windows.values_mut() {
+                ws.window.flush_pending_clipboard();
                 ws.window.flush();
+            }
+
+            // If any X11/Wayland events were buffered in userspace (e.g. during an X11 reply or
+            // clipboard operation), process them immediately instead of sleeping in ppoll.
+            if self
+                .windows
+                .values_mut()
+                .any(|ws| ws.window.has_pending_events())
+            {
+                continue;
             }
 
             let raw_wake_fd = self.wake_fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);

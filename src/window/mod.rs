@@ -142,6 +142,19 @@ impl PlatformWindow {
     }
 
     #[inline]
+    pub fn activate_clipboard(&self) {
+        match self {
+            Self::X11(w) => {
+                crate::clipboard::clipboard::register_provider(w.clipboard_provider.clone());
+            }
+            Self::Wayland(w) => {
+                crate::clipboard::clipboard::register_provider(w.clipboard_provider.clone());
+            }
+            Self::Dummy { .. } => {}
+        }
+    }
+
+    #[inline]
     pub fn set_title(&self, title: &str) {
         match self {
             Self::X11(w) => w.set_title(title),
@@ -284,6 +297,22 @@ impl PlatformWindow {
                 let _ = w.conn.flush();
             }
             Self::Dummy { .. } => {}
+        }
+    }
+
+    #[inline]
+    pub fn flush_pending_clipboard(&mut self) {
+        if let Self::Wayland(w) = self {
+            w.flush_pending_clipboard();
+        }
+    }
+
+    #[inline]
+    pub fn has_pending_events(&mut self) -> bool {
+        match self {
+            Self::X11(w) => w.has_pending_events(),
+            Self::Wayland(w) => w.has_pending_events(),
+            Self::Dummy { .. } => false,
         }
     }
 

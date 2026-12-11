@@ -50,18 +50,47 @@ pub trait ClipboardProvider: Send + Sync {
 
 static INTERNAL_CLIPBOARD: RwLock<Option<Arc<String>>> = RwLock::new(None);
 static INTERNAL_PRIMARY: RwLock<Option<Arc<String>>> = RwLock::new(None);
-static ACTIVE_PROVIDER: RwLock<Option<Arc<dyn ClipboardProvider>>> = RwLock::new(None);
+static PROVIDER_STACK: RwLock<Vec<Arc<dyn ClipboardProvider>>> = RwLock::new(Vec::new());
 
-/// Register an active native display clipboard provider (e.g., Wayland or X11 window).
+fn active_provider() -> Option<Arc<dyn ClipboardProvider>> {
+    PROVIDER_STACK
+        .read()
+        .ok()
+        .and_then(|stack| stack.last().cloned())
+}
+
+/// Register or promote an active native display clipboard provider (e.g., Wayland or X11 window).
 pub fn register_provider(provider: Arc<dyn ClipboardProvider>) {
-    if let Ok(mut lock) = ACTIVE_PROVIDER.write() {
-        *lock = Some(provider);
+    if let Ok(mut stack) = PROVIDER_STACK.write() {
+        stack.retain(|existing| !Arc::ptr_eq(existing, &provider));
+        stack.push(provider);
     }
 }
 
-/// Unregister the active display clipboard provider (e.g. when window closes).
+/// Unregister all active display clipboard providers (e.g., for test isolation).
 pub fn unregister_provider() {
-    if let Ok(mut lock) = ACTIVE_PROVIDER.write() {
+    if let Ok(mut stack) = PROVIDER_STACK.write() {
+        stack.clear();
+    }
+}
+
+/// Unregister `provider` only, keeping any other surviving window's provider active.
+pub fn unregister_provider_if_same(provider: &Arc<dyn ClipboardProvider>) {
+    if let Ok(mut stack) = PROVIDER_STACK.write() {
+        stack.retain(|existing| !Arc::ptr_eq(existing, provider));
+    }
+}
+
+/// Clear the in-memory clipboard fallback buffer when external ownership replaces Velox's selection.
+pub fn clear_internal_clipboard() {
+    if let Ok(mut lock) = INTERNAL_CLIPBOARD.write() {
+        *lock = None;
+    }
+}
+
+/// Clear the in-memory primary selection fallback buffer when external ownership replaces Velox's selection.
+pub fn clear_internal_primary() {
+    if let Ok(mut lock) = INTERNAL_PRIMARY.write() {
         *lock = None;
     }
 }
@@ -81,11 +110,9 @@ pub fn copy(text: String) {
     let shared = Arc::new(text);
 
     // 1. Forward to active native display provider if registered (zero extra heap copies via Arc)
-    if let Ok(lock) = ACTIVE_PROVIDER.read() {
-        if let Some(ref provider) = *lock {
-            provider.copy_arc(Arc::clone(&shared));
-            provider.copy_primary_arc(Arc::clone(&shared));
-        }
+    if let Some(provider) = active_provider() {
+        provider.copy_arc(Arc::clone(&shared));
+        provider.copy_primary_arc(Arc::clone(&shared));
     }
 
     // 2. Always retain in internal memory buffers (ensures zero data loss and test isolation)
@@ -98,24 +125,26 @@ pub fn copy(text: String) {
 }
 
 /// Retrieve text from clipboard with explicit error reporting:
-/// 1. Queries active native display server provider (`try_paste`).
-///    Explicit provider errors (such as oversized payloads) fail directly without falling back
-///    to stale in-memory buffers.
-/// 2. Falls back to in-memory internal clipboard buffer.
-/// 3. Falls back to primary selection.
+/// 1. When an active native display server provider is registered, queries it directly
+///    (checking `CLIPBOARD`, then `PRIMARY`) without falling back to stale in-memory buffers.
+/// 2. When no native provider is registered (headless/test mode), falls back to in-memory buffers.
 pub fn try_paste() -> Result<String, ClipboardPasteError> {
     // 1. Try active native display server provider
-    if let Ok(lock) = ACTIVE_PROVIDER.read()
-        && let Some(ref provider) = *lock
-    {
+    if let Some(provider) = active_provider() {
         if let Some(text) = provider.try_paste()?
             && !text.is_empty()
         {
             return Ok(text);
         }
+        if let Some(text) = provider.primary_selection()
+            && !text.is_empty()
+        {
+            return Ok(text);
+        }
+        return Ok(String::new());
     }
 
-    // 2. Fall back to internal memory buffer
+    // 2. Headless/test fallback to internal memory buffer
     if let Ok(lock) = INTERNAL_CLIPBOARD.read()
         && let Some(ref text) = *lock
         && !text.is_empty()
@@ -123,14 +152,13 @@ pub fn try_paste() -> Result<String, ClipboardPasteError> {
         return Ok(text.as_ref().clone());
     }
 
-    // 3. Fall back to primary selection if clipboard is empty
+    // 3. Headless/test fallback to internal primary selection
     Ok(primary_selection())
 }
 
 /// Retrieve text from clipboard:
 /// 1. Queries active native display server provider.
-/// 2. Falls back to in-memory internal clipboard buffer.
-/// 3. Falls back to primary selection.
+/// 2. Falls back to in-memory internal clipboard buffer when no native provider is registered.
 pub fn paste() -> String {
     match try_paste() {
         Ok(text) => text,
@@ -142,21 +170,15 @@ pub fn paste() -> String {
 }
 
 /// Retrieve text from primary selection:
-/// 1. Queries active native display server provider.
-/// 2. Falls back to in-memory primary selection buffer.
+/// 1. Queries active native display server provider when registered.
+/// 2. Falls back to in-memory primary selection buffer only when no native provider is registered.
 pub fn primary_selection() -> String {
     // 1. Try active native display server provider
-    if let Ok(lock) = ACTIVE_PROVIDER.read() {
-        if let Some(ref provider) = *lock {
-            if let Some(text) = provider.primary_selection() {
-                if !text.is_empty() {
-                    return text;
-                }
-            }
-        }
+    if let Some(provider) = active_provider() {
+        return provider.primary_selection().unwrap_or_default();
     }
 
-    // 2. Fall back to internal memory buffer
+    // 2. Headless/test fallback to internal memory buffer
     if let Ok(lock) = INTERNAL_PRIMARY.read() {
         if let Some(ref text) = *lock
             && !text.is_empty()
@@ -235,6 +257,153 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(buf)
+}
+
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_encoded(encoded: &str) -> String {
+    let bytes = encoded.as_bytes();
+    if !bytes.contains(&b'%') {
+        return encoded.to_string();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) =
+                (decode_hex_nibble(bytes[i + 1]), decode_hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+/// Parses an RFC 2483 `text/uri-list` payload into local filesystem paths (decoding `file://`
+/// URIs and percent-encoded bytes) while preserving non-`file://` URIs and skipping comments.
+pub fn parse_uri_list(raw: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for raw_line in raw.split('\n') {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("file://") {
+            if rest.starts_with('/') {
+                paths.push(decode_percent_encoded(rest));
+            } else if let Some(local_path) = rest.strip_prefix("localhost")
+                && local_path.starts_with('/')
+            {
+                paths.push(decode_percent_encoded(local_path));
+            } else {
+                paths.push(line.to_string());
+            }
+        } else {
+            paths.push(line.to_string());
+        }
+    }
+    paths
+}
+
+/// Quotes a dropped file path or URI for safe POSIX shell pasting.
+/// Returns bare strings untouched when safe, single-quotes whitespace/metacharacters,
+/// and uses ANSI-C `$'...'` quoting when control bytes are present so raw newlines cannot execute.
+pub fn shell_quote_path(path: &str) -> String {
+    if path.is_empty() {
+        return "''".to_string();
+    }
+
+    let mut needs_quotes = false;
+    let mut has_control = false;
+    for &b in path.as_bytes() {
+        if b < 0x20 || b == 0x7f {
+            has_control = true;
+            needs_quotes = true;
+            break;
+        }
+        let safe = matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@'
+        );
+        if !safe {
+            needs_quotes = true;
+        }
+    }
+
+    if !needs_quotes {
+        return path.to_string();
+    }
+
+    if has_control {
+        let mut out = String::with_capacity(path.len() + 8);
+        out.push_str("$'");
+        for ch in path.chars() {
+            match ch {
+                '\0' => {}
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!("\\x{:02x}", c as u32),
+                    );
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('\'');
+    for ch in path.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Formats one or more dropped paths into a space-separated, shell-safe paste string.
+pub fn format_dropped_paths(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let estimated: usize = paths.iter().map(|p| p.len() + 3).sum();
+    let mut out = String::with_capacity(estimated);
+    for path in paths {
+        if path.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&shell_quote_path(path));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -361,5 +530,99 @@ mod tests {
         assert_eq!(paste(), "");
 
         unregister_provider();
+    }
+
+    #[test]
+    fn test_unregister_provider_if_same_preserves_newer_provider() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        unregister_provider();
+
+        let provider_a: Arc<dyn ClipboardProvider> = Arc::new(MockProvider {
+            data: RwLock::new("A".to_string()),
+            primary: RwLock::new(String::new()),
+        });
+        let provider_b: Arc<dyn ClipboardProvider> = Arc::new(MockProvider {
+            data: RwLock::new("B".to_string()),
+            primary: RwLock::new(String::new()),
+        });
+
+        register_provider(Arc::clone(&provider_a));
+        register_provider(Arc::clone(&provider_b));
+
+        // Closing window A must not unregister window B's active provider
+        unregister_provider_if_same(&provider_a);
+        assert_eq!(paste(), "B");
+
+        // Closing window B must restore window A if A is still registered
+        register_provider(Arc::clone(&provider_a));
+        register_provider(Arc::clone(&provider_b));
+        unregister_provider_if_same(&provider_b);
+        assert_eq!(paste(), "A");
+
+        unregister_provider_if_same(&provider_a);
+        unregister_provider();
+    }
+
+    #[test]
+    fn test_active_provider_empty_does_not_fallback_to_stale_internal_cache() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        unregister_provider();
+        *INTERNAL_CLIPBOARD.write().unwrap() = Some(Arc::new("stale internal".to_string()));
+        *INTERNAL_PRIMARY.write().unwrap() = Some(Arc::new("stale primary".to_string()));
+
+        let empty_provider: Arc<dyn ClipboardProvider> = Arc::new(MockProvider {
+            data: RwLock::new(String::new()),
+            primary: RwLock::new(String::new()),
+        });
+        register_provider(empty_provider);
+
+        assert_eq!(try_paste(), Ok(String::new()));
+        assert_eq!(primary_selection(), "");
+
+        unregister_provider();
+        clear_internal_clipboard();
+        clear_internal_primary();
+    }
+
+    #[test]
+    fn test_clear_internal_clipboard_and_primary() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        unregister_provider();
+        clear_internal_clipboard();
+        clear_internal_primary();
+
+        copy("cached item".to_string());
+        assert_eq!(paste(), "cached item");
+
+        clear_internal_clipboard();
+        clear_internal_primary();
+        assert_eq!(paste(), "");
+    }
+
+    #[test]
+    fn test_parse_uri_list_decodes_files_and_skips_comments() {
+        let raw = "# comment line\r\nfile:///tmp/plain.txt\r\n\r\nfile://localhost/home/user/my%20file%20%C3%A9.rs\nhttps://example.com/a?b=1&c=2\n";
+        assert_eq!(
+            parse_uri_list(raw),
+            vec![
+                "/tmp/plain.txt",
+                "/home/user/my file é.rs",
+                "https://example.com/a?b=1&c=2",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_shell_quote_path_and_format_dropped_paths() {
+        assert_eq!(shell_quote_path("/tmp/simple_file-1.txt"), "/tmp/simple_file-1.txt");
+        assert_eq!(shell_quote_path("/tmp/my file.txt"), "'/tmp/my file.txt'");
+        assert_eq!(shell_quote_path("/tmp/a'b$c.txt"), "'/tmp/a'\\''b$c.txt'");
+        assert_eq!(shell_quote_path("/tmp/bad\nline\0.txt"), "$'/tmp/bad\\nline.txt'");
+
+        let joined = format_dropped_paths(&[
+            "/tmp/one.txt".to_string(),
+            "/tmp/two words.txt".to_string(),
+        ]);
+        assert_eq!(joined, "/tmp/one.txt '/tmp/two words.txt'");
     }
 }

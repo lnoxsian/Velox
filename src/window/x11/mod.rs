@@ -10,6 +10,7 @@ use shm::X11Framebuffer;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::sync::{self, ConnectionExt as _};
@@ -28,6 +29,15 @@ pub struct X11IncrTransfer {
     pub offset: usize,
     pub chunk_size: usize,
     pub started_at: std::time::Instant,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct X11DndState {
+    source_window: xproto::Window,
+    version: u32,
+    selected_target: xproto::Atom,
+    last_root_x: i16,
+    last_root_y: i16,
 }
 
 pub struct X11Window {
@@ -51,11 +61,28 @@ pub struct X11Window {
     pub net_wm_icon: xproto::Atom,
     pub icon_applied: bool,
     pub utf8_string: xproto::Atom,
+    pub text_plain_utf8_atom: xproto::Atom,
+    pub text_plain_utf8_space_atom: xproto::Atom,
+    pub text_plain_atom: xproto::Atom,
+    pub text_atom: xproto::Atom,
+    pub timestamp_atom: xproto::Atom,
     pub clipboard_atom: xproto::Atom,
     pub primary_atom: xproto::Atom,
     pub targets_atom: xproto::Atom,
     pub velox_selection_atom: xproto::Atom,
     pub incr_atom: xproto::Atom,
+    pub xdnd_aware_atom: xproto::Atom,
+    pub xdnd_enter_atom: xproto::Atom,
+    pub xdnd_position_atom: xproto::Atom,
+    pub xdnd_status_atom: xproto::Atom,
+    pub xdnd_leave_atom: xproto::Atom,
+    pub xdnd_drop_atom: xproto::Atom,
+    pub xdnd_finished_atom: xproto::Atom,
+    pub xdnd_selection_atom: xproto::Atom,
+    pub xdnd_action_copy_atom: xproto::Atom,
+    pub xdnd_type_list_atom: xproto::Atom,
+    pub text_uri_list_atom: xproto::Atom,
+    dnd_state: X11DndState,
     pub incr_transfers: Vec<X11IncrTransfer>,
     pub clipboard_provider: Arc<clipboard::X11ClipboardProvider>,
     pub pending_raw_events: Arc<Mutex<VecDeque<x11rb::protocol::Event>>>,
@@ -77,6 +104,7 @@ pub struct X11Window {
     min_keycode: u8,
     max_keycode: u8,
     cached_refresh_rate: Option<u32>,
+    last_x11_time: Arc<AtomicU32>,
 }
 
 /// Find a 32-bit TrueColor visual supporting ARGB compositing with per-pixel alpha.
@@ -220,6 +248,7 @@ impl X11Window {
 
         let event_mask = EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE
             | EventMask::KEY_PRESS
             | EventMask::KEY_RELEASE
             | EventMask::BUTTON_PRESS
@@ -254,10 +283,26 @@ impl X11Window {
         let net_wm_icon_cookie = conn.intern_atom(false, b"_NET_WM_ICON")?;
         let net_wm_pid_cookie = conn.intern_atom(false, b"_NET_WM_PID")?;
         let utf8_string_cookie = conn.intern_atom(false, b"UTF8_STRING")?;
+        let text_plain_utf8_cookie = conn.intern_atom(false, b"text/plain;charset=utf-8")?;
+        let text_plain_utf8_space_cookie = conn.intern_atom(false, b"text/plain; charset=utf-8")?;
+        let text_plain_cookie = conn.intern_atom(false, b"text/plain")?;
+        let text_atom_cookie = conn.intern_atom(false, b"TEXT")?;
+        let timestamp_atom_cookie = conn.intern_atom(false, b"TIMESTAMP")?;
         let clipboard_atom_cookie = conn.intern_atom(false, b"CLIPBOARD")?;
         let targets_atom_cookie = conn.intern_atom(false, b"TARGETS")?;
         let velox_selection_cookie = conn.intern_atom(false, b"_VELOX_SELECTION")?;
         let incr_atom_cookie = conn.intern_atom(false, b"INCR")?;
+        let xdnd_aware_cookie = conn.intern_atom(false, b"XdndAware")?;
+        let xdnd_enter_cookie = conn.intern_atom(false, b"XdndEnter")?;
+        let xdnd_position_cookie = conn.intern_atom(false, b"XdndPosition")?;
+        let xdnd_status_cookie = conn.intern_atom(false, b"XdndStatus")?;
+        let xdnd_leave_cookie = conn.intern_atom(false, b"XdndLeave")?;
+        let xdnd_drop_cookie = conn.intern_atom(false, b"XdndDrop")?;
+        let xdnd_finished_cookie = conn.intern_atom(false, b"XdndFinished")?;
+        let xdnd_selection_cookie = conn.intern_atom(false, b"XdndSelection")?;
+        let xdnd_action_copy_cookie = conn.intern_atom(false, b"XdndActionCopy")?;
+        let xdnd_type_list_cookie = conn.intern_atom(false, b"XdndTypeList")?;
+        let text_uri_list_cookie = conn.intern_atom(false, b"text/uri-list")?;
         let wm_protocols_cookie = conn.intern_atom(false, b"WM_PROTOCOLS")?;
         let wm_delete_window_cookie = conn.intern_atom(false, b"WM_DELETE_WINDOW")?;
         let net_wm_sync_request_cookie = conn.intern_atom(false, b"_NET_WM_SYNC_REQUEST")?;
@@ -337,11 +382,36 @@ impl X11Window {
         let net_wm_icon = net_wm_icon_cookie.reply()?.atom;
         let net_wm_pid = net_wm_pid_cookie.reply()?.atom;
         let utf8_string = utf8_string_cookie.reply()?.atom;
+        let text_plain_utf8_atom = text_plain_utf8_cookie.reply()?.atom;
+        let text_plain_utf8_space_atom = text_plain_utf8_space_cookie.reply()?.atom;
+        let text_plain_atom = text_plain_cookie.reply()?.atom;
+        let text_atom = text_atom_cookie.reply()?.atom;
+        let timestamp_atom = timestamp_atom_cookie.reply()?.atom;
         let clipboard_atom = clipboard_atom_cookie.reply()?.atom;
         let targets_atom = targets_atom_cookie.reply()?.atom;
         let primary_atom = AtomEnum::PRIMARY.into();
         let velox_selection_atom = velox_selection_cookie.reply()?.atom;
         let incr_atom = incr_atom_cookie.reply()?.atom;
+        let xdnd_aware_atom = xdnd_aware_cookie.reply()?.atom;
+        let xdnd_enter_atom = xdnd_enter_cookie.reply()?.atom;
+        let xdnd_position_atom = xdnd_position_cookie.reply()?.atom;
+        let xdnd_status_atom = xdnd_status_cookie.reply()?.atom;
+        let xdnd_leave_atom = xdnd_leave_cookie.reply()?.atom;
+        let xdnd_drop_atom = xdnd_drop_cookie.reply()?.atom;
+        let xdnd_finished_atom = xdnd_finished_cookie.reply()?.atom;
+        let xdnd_selection_atom = xdnd_selection_cookie.reply()?.atom;
+        let xdnd_action_copy_atom = xdnd_action_copy_cookie.reply()?.atom;
+        let xdnd_type_list_atom = xdnd_type_list_cookie.reply()?.atom;
+        let text_uri_list_atom = text_uri_list_cookie.reply()?.atom;
+
+        // Advertise XDND v5 support on the window
+        conn.change_property32(
+            xproto::PropMode::REPLACE,
+            window_id,
+            xdnd_aware_atom,
+            AtomEnum::ATOM,
+            &[5u32],
+        )?;
 
         // Set EWMH & ICCCM Title
         conn.change_property8(
@@ -523,6 +593,7 @@ impl X11Window {
             });
 
         let pending_raw_events = Arc::new(Mutex::new(VecDeque::new()));
+        let last_x11_time = Arc::new(AtomicU32::new(x11rb::CURRENT_TIME));
         let clipboard_provider = Arc::new(clipboard::X11ClipboardProvider::new(
             Arc::clone(&conn),
             window_id,
@@ -530,8 +601,14 @@ impl X11Window {
             primary_atom,
             targets_atom,
             utf8_string,
+            text_plain_utf8_atom,
+            text_plain_utf8_space_atom,
+            text_plain_atom,
+            text_atom,
             velox_selection_atom,
+            incr_atom,
             Arc::clone(&pending_raw_events),
+            Arc::clone(&last_x11_time),
         ));
         crate::clipboard::clipboard::register_provider(clipboard_provider.clone());
 
@@ -556,11 +633,28 @@ impl X11Window {
             net_wm_icon,
             icon_applied: false,
             utf8_string,
+            text_plain_utf8_atom,
+            text_plain_utf8_space_atom,
+            text_plain_atom,
+            text_atom,
+            timestamp_atom,
             clipboard_atom,
             primary_atom,
             targets_atom,
             velox_selection_atom,
             incr_atom,
+            xdnd_aware_atom,
+            xdnd_enter_atom,
+            xdnd_position_atom,
+            xdnd_status_atom,
+            xdnd_leave_atom,
+            xdnd_drop_atom,
+            xdnd_finished_atom,
+            xdnd_selection_atom,
+            xdnd_action_copy_atom,
+            xdnd_type_list_atom,
+            text_uri_list_atom,
+            dnd_state: X11DndState::default(),
             incr_transfers: Vec::new(),
             clipboard_provider,
             pending_raw_events,
@@ -582,6 +676,7 @@ impl X11Window {
             min_keycode,
             max_keycode,
             cached_refresh_rate,
+            last_x11_time,
         })
     }
 
@@ -694,9 +789,7 @@ impl X11Window {
             });
             if let Some(blank) = blank {
                 let aux = ChangeWindowAttributesAux::new().cursor(blank);
-                if let Ok(cookie) = self.conn.change_window_attributes(self.window_id, &aux) {
-                    let _ = cookie.check();
-                }
+                let _ = self.conn.change_window_attributes(self.window_id, &aux);
                 let _ = self.conn.flush();
             }
         }
@@ -760,11 +853,7 @@ impl X11Window {
         };
         if let Some(cid) = cid {
             let aux = ChangeWindowAttributesAux::new().cursor(cid);
-            if let Ok(cookie) = self.conn.change_window_attributes(self.window_id, &aux) {
-                if let Err(e) = cookie.check() {
-                    eprintln!("X11 change_window_attributes cursor error: {:?}", e);
-                }
-            }
+            let _ = self.conn.change_window_attributes(self.window_id, &aux);
             let _ = self.conn.flush();
         }
     }
@@ -930,6 +1019,20 @@ impl X11Window {
         let _ = self.conn.flush();
     }
 
+    pub fn has_pending_events(&mut self) -> bool {
+        if !self.events.is_empty() {
+            return true;
+        }
+        if !self.pending_raw_events.lock().unwrap().is_empty() {
+            return true;
+        }
+        if let Ok(Some(raw_event)) = self.conn.poll_for_event() {
+            self.pending_raw_events.lock().unwrap().push_back(raw_event);
+            return true;
+        }
+        false
+    }
+
     pub fn poll_event(&mut self) -> Option<PlatformEvent> {
         if let Some(event) = self.events.pop_front() {
             return Some(event);
@@ -1031,9 +1134,22 @@ impl X11Window {
                         lo: data32[2],
                         hi: data32[3] as i32,
                     }));
+                } else if ev.type_ == self.xdnd_enter_atom {
+                    self.handle_xdnd_enter(data32);
+                } else if ev.type_ == self.xdnd_position_atom {
+                    self.handle_xdnd_position(data32);
+                } else if ev.type_ == self.xdnd_leave_atom {
+                    if data32[0] == self.dnd_state.source_window {
+                        self.dnd_state = X11DndState::default();
+                    }
+                } else if ev.type_ == self.xdnd_drop_atom {
+                    self.handle_xdnd_drop(data32);
                 }
             }
             x11rb::protocol::Event::KeyPress(ev) => {
+                if ev.time != 0 {
+                    self.last_x11_time.store(ev.time, Ordering::Release);
+                }
                 let old_mods = self.modifiers;
                 let mut mods = Self::parse_modifiers(ev.state);
                 if let Some(m) = self.modifier_for_keycode(ev.detail) {
@@ -1054,6 +1170,9 @@ impl X11Window {
                 }
             }
             x11rb::protocol::Event::KeyRelease(ev) => {
+                if ev.time != 0 {
+                    self.last_x11_time.store(ev.time, Ordering::Release);
+                }
                 let old_mods = self.modifiers;
                 let mut mods = Self::parse_modifiers(ev.state);
                 if let Some(m) = self.modifier_for_keycode(ev.detail) {
@@ -1073,6 +1192,9 @@ impl X11Window {
                 }
             }
             x11rb::protocol::Event::MotionNotify(ev) => {
+                if ev.time != 0 {
+                    self.last_x11_time.store(ev.time, Ordering::Release);
+                }
                 let old_mods = self.modifiers;
                 self.modifiers = Self::parse_modifiers(ev.state);
                 if self.modifiers != old_mods {
@@ -1090,6 +1212,9 @@ impl X11Window {
                 }
             }
             x11rb::protocol::Event::ButtonPress(ev) => {
+                if ev.time != 0 {
+                    self.last_x11_time.store(ev.time, Ordering::Release);
+                }
                 let old_mods = self.modifiers;
                 self.modifiers = Self::parse_modifiers(ev.state);
                 if self.modifiers != old_mods {
@@ -1131,6 +1256,9 @@ impl X11Window {
                 }
             }
             x11rb::protocol::Event::ButtonRelease(ev) => {
+                if ev.time != 0 {
+                    self.last_x11_time.store(ev.time, Ordering::Release);
+                }
                 let old_mods = self.modifiers;
                 self.modifiers = Self::parse_modifiers(ev.state);
                 if self.modifiers != old_mods {
@@ -1167,6 +1295,7 @@ impl X11Window {
                 }
             }
             x11rb::protocol::Event::FocusIn(_) => {
+                crate::clipboard::clipboard::register_provider(self.clipboard_provider.clone());
                 self.events.push_back(PlatformEvent::Focused(true));
             }
             x11rb::protocol::Event::FocusOut(_) => {
@@ -1194,7 +1323,22 @@ impl X11Window {
                 let mut reply_prop: xproto::Atom = AtomEnum::NONE.into();
 
                 if ev.target == self.targets_atom {
-                    let targets = [self.targets_atom, self.utf8_string, AtomEnum::STRING.into()];
+                    let base = clipboard::supported_targets(
+                        self.targets_atom,
+                        self.utf8_string,
+                        self.text_plain_utf8_atom,
+                        self.text_plain_atom,
+                    );
+                    let targets = [
+                        base[0],
+                        base[1],
+                        base[2],
+                        self.text_plain_utf8_space_atom,
+                        base[3],
+                        self.text_atom,
+                        base[4],
+                        self.timestamp_atom,
+                    ];
                     if self
                         .conn
                         .change_property32(
@@ -1208,7 +1352,50 @@ impl X11Window {
                     {
                         reply_prop = target_prop;
                     }
-                } else if ev.target == self.utf8_string || ev.target == AtomEnum::STRING.into() {
+                } else if ev.target == self.timestamp_atom
+                    && (ev.selection == self.primary_atom || ev.selection == self.clipboard_atom)
+                {
+                    let owner_ts = if ev.selection == self.primary_atom {
+                        self.clipboard_provider
+                            .primary_owner_time
+                            .load(Ordering::Acquire)
+                    } else {
+                        self.clipboard_provider
+                            .clipboard_owner_time
+                            .load(Ordering::Acquire)
+                    };
+                    let ts = if owner_ts != 0 {
+                        owner_ts
+                    } else {
+                        self.last_x11_time.load(Ordering::Acquire)
+                    };
+                    if self
+                        .conn
+                        .change_property32(
+                            xproto::PropMode::REPLACE,
+                            ev.requestor,
+                            target_prop,
+                            AtomEnum::INTEGER,
+                            &[ts],
+                        )
+                        .is_ok()
+                    {
+                        reply_prop = target_prop;
+                    }
+                } else if (clipboard::is_supported_text_target(
+                    ev.target,
+                    self.utf8_string,
+                    self.text_plain_utf8_atom,
+                    self.text_plain_atom,
+                ) || ev.target == self.text_plain_utf8_space_atom
+                    || ev.target == self.text_atom)
+                    && (ev.selection == self.primary_atom || ev.selection == self.clipboard_atom)
+                {
+                    let reply_type = if ev.target == self.text_atom {
+                        self.utf8_string
+                    } else {
+                        ev.target
+                    };
                     let text = if ev.selection == self.primary_atom {
                         Arc::clone(&*self.clipboard_provider.stored_primary.read().unwrap())
                     } else {
@@ -1226,7 +1413,7 @@ impl X11Window {
                                 xproto::PropMode::REPLACE,
                                 ev.requestor,
                                 target_prop,
-                                ev.target,
+                                reply_type,
                                 text.as_bytes(),
                             )
                             .is_ok()
@@ -1261,7 +1448,7 @@ impl X11Window {
                             self.incr_transfers.push(X11IncrTransfer {
                                 requestor: ev.requestor,
                                 property: target_prop,
-                                target: ev.target,
+                                target: reply_type,
                                 data: text,
                                 offset: 0,
                                 chunk_size: max_direct,
@@ -1287,6 +1474,9 @@ impl X11Window {
                 let _ = self.conn.flush();
             }
             x11rb::protocol::Event::PropertyNotify(ev) => {
+                if ev.time != 0 {
+                    self.last_x11_time.store(ev.time, Ordering::Release);
+                }
                 if ev.state == xproto::Property::DELETE
                     && let Some(pos) = self
                         .incr_transfers
@@ -1325,8 +1515,198 @@ impl X11Window {
                     let _ = self.conn.flush();
                 }
             }
-            x11rb::protocol::Event::SelectionClear(_) => {}
+            x11rb::protocol::Event::SelectionClear(ev) => {
+                // Only clear cached text if another X11 client actually owns the selection now;
+                // a late SelectionClear from a previous ownership must not wipe a newer copy.
+                let still_owner = self
+                    .conn
+                    .get_selection_owner(ev.selection)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|r| r.owner == self.window_id);
+                if !still_owner {
+                    if ev.selection == self.clipboard_atom {
+                        if let Ok(mut lock) = self.clipboard_provider.stored_clipboard.write() {
+                            *lock = Arc::new(String::new());
+                        }
+                        crate::clipboard::clipboard::clear_internal_clipboard();
+                    } else if ev.selection == self.primary_atom {
+                        if let Ok(mut lock) = self.clipboard_provider.stored_primary.write() {
+                            *lock = Arc::new(String::new());
+                        }
+                        crate::clipboard::clipboard::clear_internal_primary();
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn select_xdnd_target(&self, offered: &[xproto::Atom]) -> xproto::Atom {
+        let preferred = [
+            self.text_uri_list_atom,
+            self.utf8_string,
+            self.text_plain_utf8_atom,
+            self.text_plain_utf8_space_atom,
+            self.text_plain_atom,
+        ];
+        for &candidate in &preferred {
+            if candidate != 0 && offered.contains(&candidate) {
+                return candidate;
+            }
+        }
+        0
+    }
+
+    fn handle_xdnd_enter(&mut self, data32: [u32; 5]) {
+        let source_window = data32[0];
+        if source_window == 0 {
+            return;
+        }
+        let version = (data32[1] >> 24).min(5);
+        let has_type_list = (data32[1] & 1) != 0;
+
+        let mut offered = Vec::new();
+        if has_type_list {
+            if let Ok(cookie) = self.conn.get_property(
+                false,
+                source_window,
+                self.xdnd_type_list_atom,
+                AtomEnum::ATOM,
+                0,
+                1024,
+            ) && let Ok(reply) = cookie.reply()
+                && let Some(atoms) = reply.value32()
+            {
+                offered.extend(atoms.filter(|&a| a != 0));
+            }
+        } else {
+            for &atom in &data32[2..5] {
+                if atom != 0 {
+                    offered.push(atom);
+                }
+            }
+        }
+
+        let selected_target = self.select_xdnd_target(&offered);
+        self.dnd_state = X11DndState {
+            source_window,
+            version,
+            selected_target,
+            last_root_x: 0,
+            last_root_y: 0,
+        };
+    }
+
+    fn handle_xdnd_position(&mut self, data32: [u32; 5]) {
+        let source_window = data32[0];
+        if source_window == 0 || source_window != self.dnd_state.source_window {
+            return;
+        }
+        self.dnd_state.last_root_x = (data32[2] >> 16) as i16;
+        self.dnd_state.last_root_y = (data32[2] & 0xFFFF) as i16;
+        if self.dnd_state.version >= 1 && data32[3] != 0 {
+            self.last_x11_time.store(data32[3], Ordering::Release);
+        }
+
+        let accepted = self.dnd_state.selected_target != 0;
+        // Bit 0: accept drop; Bit 1: keep sending XdndPosition so split-pane coords stay exact.
+        let flags: u32 = if accepted { 0b11 } else { 0 };
+        let action: u32 = if accepted {
+            self.xdnd_action_copy_atom
+        } else {
+            0
+        };
+        let status = xproto::ClientMessageEvent {
+            response_type: xproto::CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: source_window,
+            type_: self.xdnd_status_atom,
+            data: xproto::ClientMessageData::from([self.window_id, flags, 0, 0, action]),
+        };
+        let _ = self
+            .conn
+            .send_event(false, source_window, EventMask::NO_EVENT, status);
+        let _ = self.conn.flush();
+    }
+
+    fn handle_xdnd_drop(&mut self, data32: [u32; 5]) {
+        let source_window = data32[0];
+        if source_window == 0 || source_window != self.dnd_state.source_window {
+            return;
+        }
+        let state = self.dnd_state;
+        self.dnd_state = X11DndState::default();
+
+        if state.selected_target == 0 {
+            let finished = xproto::ClientMessageEvent {
+                response_type: xproto::CLIENT_MESSAGE_EVENT,
+                format: 32,
+                sequence: 0,
+                window: source_window,
+                type_: self.xdnd_finished_atom,
+                data: xproto::ClientMessageData::from([self.window_id, 0, 0, 0, 0]),
+            };
+            let _ = self
+                .conn
+                .send_event(false, source_window, EventMask::NO_EVENT, finished);
+            let _ = self.conn.flush();
+            return;
+        }
+
+        let (x, y) = self
+            .conn
+            .translate_coordinates(self.root, self.window_id, state.last_root_x, state.last_root_y)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| (r.dst_x as f64, r.dst_y as f64))
+            .unwrap_or((0.0, 0.0));
+
+        let drop_ts = if state.version >= 1 { data32[2] } else { 0 };
+        let read_res = self.clipboard_provider.read_dnd_selection(
+            self.xdnd_selection_atom,
+            state.selected_target,
+            drop_ts,
+        );
+
+        let accepted = matches!(read_res, Ok(Some(ref s)) if !s.is_empty());
+        let flags: u32 = if accepted { 1 } else { 0 };
+        let action: u32 = if accepted {
+            self.xdnd_action_copy_atom
+        } else {
+            0
+        };
+        let finished = xproto::ClientMessageEvent {
+            response_type: xproto::CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: source_window,
+            type_: self.xdnd_finished_atom,
+            data: xproto::ClientMessageData::from([self.window_id, flags, action, 0, 0]),
+        };
+        let _ = self
+            .conn
+            .send_event(false, source_window, EventMask::NO_EVENT, finished);
+        let _ = self.conn.flush();
+
+        match read_res {
+            Ok(Some(payload)) if !payload.is_empty() => {
+                if state.selected_target == self.text_uri_list_atom {
+                    let paths = crate::clipboard::clipboard::parse_uri_list(&payload);
+                    if !paths.is_empty() {
+                        self.events
+                            .push_back(PlatformEvent::FilesDropped { paths, x, y });
+                    }
+                } else {
+                    self.events
+                        .push_back(PlatformEvent::TextDropped { text: payload, x, y });
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                log::warn!("X11 XDND selection read failed: {}", err);
+            }
         }
     }
 
@@ -1484,7 +1864,9 @@ impl Drop for X11Window {
         }
         let _ = self.conn.destroy_window(self.window_id);
         let _ = self.conn.flush();
-        crate::clipboard::clipboard::unregister_provider();
+        let provider: Arc<dyn crate::clipboard::clipboard::ClipboardProvider> =
+            self.clipboard_provider.clone();
+        crate::clipboard::clipboard::unregister_provider_if_same(&provider);
     }
 }
 
@@ -1817,6 +2199,66 @@ mod tests {
                 let res = h.load_cursor(&conn, name);
                 assert!(res.is_ok(), "Failed to load cursor '{}': {:?}", name, res.err());
             }
+        }
+    }
+
+    #[test]
+    fn test_x11_xdnd_enter_position_leave_state_transitions() {
+        if std::env::var("DISPLAY").is_err() {
+            return;
+        }
+        if let Ok(mut win) = X11Window::new("XDND Test", 320, 240, None) {
+            let source_win: xproto::Window = 0x1234_5678;
+            let enter_ev = xproto::ClientMessageEvent {
+                response_type: xproto::CLIENT_MESSAGE_EVENT,
+                format: 32,
+                sequence: 0,
+                window: win.window_id,
+                type_: win.xdnd_enter_atom,
+                data: xproto::ClientMessageData::from([
+                    source_win,
+                    5u32 << 24,
+                    win.text_uri_list_atom,
+                    win.utf8_string,
+                    0,
+                ]),
+            };
+            win.handle_raw_event(x11rb::protocol::Event::ClientMessage(enter_ev));
+            assert_eq!(win.dnd_state.source_window, source_win);
+            assert_eq!(win.dnd_state.version, 5);
+            assert_eq!(win.dnd_state.selected_target, win.text_uri_list_atom);
+
+            let packed_coords = ((120i16 as u16 as u32) << 16) | (85i16 as u16 as u32);
+            let pos_ev = xproto::ClientMessageEvent {
+                response_type: xproto::CLIENT_MESSAGE_EVENT,
+                format: 32,
+                sequence: 0,
+                window: win.window_id,
+                type_: win.xdnd_position_atom,
+                data: xproto::ClientMessageData::from([
+                    source_win,
+                    0,
+                    packed_coords,
+                    98765,
+                    win.xdnd_action_copy_atom,
+                ]),
+            };
+            win.handle_raw_event(x11rb::protocol::Event::ClientMessage(pos_ev));
+            assert_eq!(win.dnd_state.last_root_x, 120);
+            assert_eq!(win.dnd_state.last_root_y, 85);
+            assert_eq!(win.last_x11_time.load(Ordering::Acquire), 98765);
+
+            let leave_ev = xproto::ClientMessageEvent {
+                response_type: xproto::CLIENT_MESSAGE_EVENT,
+                format: 32,
+                sequence: 0,
+                window: win.window_id,
+                type_: win.xdnd_leave_atom,
+                data: xproto::ClientMessageData::from([source_win, 0, 0, 0, 0]),
+            };
+            win.handle_raw_event(x11rb::protocol::Event::ClientMessage(leave_ev));
+            assert_eq!(win.dnd_state.source_window, 0);
+            assert_eq!(win.dnd_state.selected_target, 0);
         }
     }
 }

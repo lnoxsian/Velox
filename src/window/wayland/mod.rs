@@ -17,7 +17,11 @@ use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+    zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
+};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
@@ -49,6 +53,9 @@ pub struct WaylandState {
     pub shm: Option<wl_shm::WlShm>,
     pub wm_base: Option<xdg_wm_base::XdgWmBase>,
     pub seat: Option<wl_seat::WlSeat>,
+    pub seat_global_name: Option<u32>,
+    pub data_device_mgr_global_name: Option<u32>,
+    pub primary_mgr_global_name: Option<u32>,
     pub surface: Option<wl_surface::WlSurface>,
     pub xdg_surface: Option<xdg_surface::XdgSurface>,
     pub xdg_toplevel: Option<xdg_toplevel::XdgToplevel>,
@@ -86,14 +93,36 @@ pub struct WaylandState {
     pub data_device: Option<wl_data_device::WlDataDevice>,
     pub current_selection_offer: Option<wl_data_offer::WlDataOffer>,
     pub current_dnd_offer: Option<wl_data_offer::WlDataOffer>,
+    pub dnd_mime_types: Vec<String>,
+    pub dnd_selected_mime: Option<String>,
+    pub dnd_enter_serial: u32,
+    pub dnd_x: f64,
+    pub dnd_y: f64,
     pub pending_offer: Option<wl_data_offer::WlDataOffer>,
     pub pending_mime_types: Vec<String>,
     pub active_offer: Arc<RwLock<Option<wl_data_offer::WlDataOffer>>>,
     pub active_mime_types: Arc<RwLock<Vec<String>>>,
     pub current_data_source: Option<wl_data_source::WlDataSource>,
+    pub primary_selection_manager:
+        Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
+    pub primary_selection_device:
+        Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+    pub current_primary_offer: Option<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1>,
+    pub pending_primary_offer: Option<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1>,
+    pub pending_primary_mime_types: Vec<String>,
+    pub active_primary_offer:
+        Arc<RwLock<Option<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1>>>,
+    pub active_primary_mime_types: Arc<RwLock<Vec<String>>>,
+    pub current_primary_source:
+        Option<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1>,
     pub clipboard_text: Arc<RwLock<Arc<String>>>,
     pub primary_text: Arc<RwLock<Arc<String>>>,
     pub copy_pending_requests: Arc<AtomicBool>,
+    pub owns_clipboard: Arc<AtomicBool>,
+    pub primary_pending_requests: Arc<AtomicBool>,
+    pub owns_primary: Arc<AtomicBool>,
+    pub awaiting_self_selection: Option<Instant>,
+    pub awaiting_self_primary: Option<Instant>,
     pub last_input_serial: u32,
 }
 
@@ -107,6 +136,9 @@ impl WaylandState {
             shm: None,
             wm_base: None,
             seat: None,
+            seat_global_name: None,
+            data_device_mgr_global_name: None,
+            primary_mgr_global_name: None,
             surface: None,
             xdg_surface: None,
             xdg_toplevel: None,
@@ -147,14 +179,32 @@ impl WaylandState {
             data_device: None,
             current_selection_offer: None,
             current_dnd_offer: None,
+            dnd_mime_types: Vec::new(),
+            dnd_selected_mime: None,
+            dnd_enter_serial: 0,
+            dnd_x: 0.0,
+            dnd_y: 0.0,
             pending_offer: None,
             pending_mime_types: Vec::new(),
             active_offer: Arc::new(RwLock::new(None)),
             active_mime_types: Arc::new(RwLock::new(Vec::new())),
             current_data_source: None,
+            primary_selection_manager: None,
+            primary_selection_device: None,
+            current_primary_offer: None,
+            pending_primary_offer: None,
+            pending_primary_mime_types: Vec::new(),
+            active_primary_offer: Arc::new(RwLock::new(None)),
+            active_primary_mime_types: Arc::new(RwLock::new(Vec::new())),
+            current_primary_source: None,
             clipboard_text: Arc::new(RwLock::new(Arc::new(String::new()))),
             primary_text: Arc::new(RwLock::new(Arc::new(String::new()))),
             copy_pending_requests: Arc::new(AtomicBool::new(false)),
+            owns_clipboard: Arc::new(AtomicBool::new(false)),
+            primary_pending_requests: Arc::new(AtomicBool::new(false)),
+            owns_primary: Arc::new(AtomicBool::new(false)),
+            awaiting_self_selection: None,
+            awaiting_self_primary: None,
             last_input_serial: 0,
         }
     }
@@ -246,14 +296,24 @@ impl WaylandWindow {
                 state.data_device = Some(mgr.get_data_device(seat, &qh, ()));
             }
         }
+        if state.primary_selection_device.is_none() {
+            if let (Some(seat), Some(mgr)) = (&state.seat, &state.primary_selection_manager) {
+                state.primary_selection_device = Some(mgr.get_device(seat, &qh, ()));
+            }
+        }
 
         let clipboard_provider = Arc::new(clipboard::WaylandClipboardProvider::new(
             Arc::clone(&state.clipboard_text),
             Arc::clone(&state.primary_text),
             Arc::clone(&state.copy_pending_requests),
+            Arc::clone(&state.owns_clipboard),
+            Arc::clone(&state.primary_pending_requests),
+            Arc::clone(&state.owns_primary),
             conn.clone(),
             Arc::clone(&state.active_offer),
             Arc::clone(&state.active_mime_types),
+            Arc::clone(&state.active_primary_offer),
+            Arc::clone(&state.active_primary_mime_types),
         ));
         crate::clipboard::clipboard::register_provider(clipboard_provider.clone());
 
@@ -269,7 +329,9 @@ impl WaylandWindow {
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
-        crate::clipboard::clipboard::unregister_provider();
+        let provider: Arc<dyn crate::clipboard::clipboard::ClipboardProvider> =
+            self.clipboard_provider.clone();
+        crate::clipboard::clipboard::unregister_provider_if_same(&provider);
         if let Some(offer) = self.state.current_selection_offer.take() {
             offer.destroy();
         }
@@ -281,6 +343,18 @@ impl Drop for WaylandWindow {
         }
         if let Some(source) = self.state.current_data_source.take() {
             source.destroy();
+        }
+        if let Some(offer) = self.state.current_primary_offer.take() {
+            offer.destroy();
+        }
+        if let Some(pending) = self.state.pending_primary_offer.take() {
+            pending.destroy();
+        }
+        if let Some(source) = self.state.current_primary_source.take() {
+            source.destroy();
+        }
+        if let Some(primary_device) = self.state.primary_selection_device.take() {
+            primary_device.destroy();
         }
         if let Some(data_device) = self.state.data_device.take() {
             data_device.release();
@@ -562,25 +636,92 @@ impl WaylandWindow {
             });
         }
     }
+}
 
-    pub fn poll_event(&mut self) -> Option<PlatformEvent> {
-        // Process any pending native clipboard copy requests
+const WAYLAND_OFFER_MIMES: [&str; 6] = [
+    "text/plain;charset=utf-8",
+    "text/plain; charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "STRING",
+    "TEXT",
+];
+
+impl WaylandWindow {
+    /// Flushes any queued clipboard/primary-selection ownership requests to the Wayland compositor.
+    pub fn flush_pending_clipboard(&mut self) {
         if self.state.copy_pending_requests.swap(false, Ordering::AcqRel) {
-            if let (Some(mgr), Some(device)) =
-                (&self.state.data_device_manager, &self.state.data_device)
+            let text_arc = self
+                .state
+                .clipboard_text
+                .read()
+                .ok()
+                .map(|g| Arc::clone(&*g))
+                .unwrap_or_default();
+            if !text_arc.is_empty()
+                && self.state.last_input_serial != 0
+                && let (Some(mgr), Some(device)) =
+                    (&self.state.data_device_manager, &self.state.data_device)
             {
                 if let Some(old_source) = self.state.current_data_source.take() {
                     old_source.destroy();
                 }
-                let source = mgr.create_data_source(&self.qh, ());
-                source.offer("text/plain;charset=utf-8".to_string());
-                source.offer("text/plain".to_string());
-                source.offer("UTF8_STRING".to_string());
-                source.offer("STRING".to_string());
+                let source = mgr.create_data_source(&self.qh, text_arc);
+                for mime in WAYLAND_OFFER_MIMES {
+                    source.offer(mime.to_string());
+                }
                 device.set_selection(Some(&source), self.state.last_input_serial);
                 self.state.current_data_source = Some(source);
+                self.state.awaiting_self_selection = Some(Instant::now());
+                self.state.owns_clipboard.store(true, Ordering::Release);
+            } else {
+                self.state.awaiting_self_selection = None;
+                self.state.owns_clipboard.store(false, Ordering::Release);
             }
         }
+
+        if self.state.primary_pending_requests.swap(false, Ordering::AcqRel) {
+            let text_arc = self
+                .state
+                .primary_text
+                .read()
+                .ok()
+                .map(|g| Arc::clone(&*g))
+                .unwrap_or_default();
+            if !text_arc.is_empty()
+                && self.state.last_input_serial != 0
+                && let (Some(mgr), Some(device)) = (
+                    &self.state.primary_selection_manager,
+                    &self.state.primary_selection_device,
+                )
+            {
+                if let Some(old_source) = self.state.current_primary_source.take() {
+                    old_source.destroy();
+                }
+                let source = mgr.create_source(&self.qh, text_arc);
+                for mime in WAYLAND_OFFER_MIMES {
+                    source.offer(mime.to_string());
+                }
+                device.set_selection(Some(&source), self.state.last_input_serial);
+                self.state.current_primary_source = Some(source);
+                self.state.awaiting_self_primary = Some(Instant::now());
+                self.state.owns_primary.store(true, Ordering::Release);
+            } else {
+                self.state.awaiting_self_primary = None;
+                self.state.owns_primary.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn has_pending_events(&self) -> bool {
+        !self.state.events.is_empty()
+            || self.state.copy_pending_requests.load(Ordering::Acquire)
+            || self.state.primary_pending_requests.load(Ordering::Acquire)
+    }
+
+    pub fn poll_event(&mut self) -> Option<PlatformEvent> {
+        self.flush_pending_clipboard();
 
         let _ = self.conn.flush();
         if let Some(guard) = self.conn.prepare_read() {
@@ -634,13 +775,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
@@ -652,11 +792,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 }
                 "wl_seat" => {
                     let seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ());
-                    if state.data_device.is_none() {
-                        if let Some(mgr) = &state.data_device_manager {
-                            state.data_device = Some(mgr.get_data_device(&seat, qh, ()));
-                        }
+                    if let Some(old_data_device) = state.data_device.take()
+                        && old_data_device.version() >= 2
+                    {
+                        old_data_device.release();
                     }
+                    if let Some(mgr) = &state.data_device_manager {
+                        state.data_device = Some(mgr.get_data_device(&seat, qh, ()));
+                    }
+                    if let Some(old_primary_device) = state.primary_selection_device.take() {
+                        old_primary_device.destroy();
+                    }
+                    if let Some(mgr) = &state.primary_selection_manager {
+                        state.primary_selection_device = Some(mgr.get_device(&seat, qh, ()));
+                    }
+                    state.seat_global_name = Some(name);
                     state.seat = Some(seat);
                 }
                 "wl_data_device_manager" => {
@@ -666,18 +816,84 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         qh,
                         (),
                     );
-                    if state.data_device.is_none() {
-                        if let Some(seat) = &state.seat {
-                            state.data_device = Some(mgr.get_data_device(seat, qh, ()));
-                        }
+                    if let Some(old_data_device) = state.data_device.take()
+                        && old_data_device.version() >= 2
+                    {
+                        old_data_device.release();
                     }
+                    if let Some(seat) = &state.seat {
+                        state.data_device = Some(mgr.get_data_device(seat, qh, ()));
+                    }
+                    state.data_device_mgr_global_name = Some(name);
                     state.data_device_manager = Some(mgr);
+                }
+                "zwp_primary_selection_device_manager_v1" => {
+                    let mgr = registry.bind::<
+                        zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+                        _,
+                        _,
+                    >(name, version.min(1), qh, ());
+                    if let Some(old_primary_device) = state.primary_selection_device.take() {
+                        old_primary_device.destroy();
+                    }
+                    if let Some(seat) = &state.seat {
+                        state.primary_selection_device = Some(mgr.get_device(seat, qh, ()));
+                    }
+                    state.primary_mgr_global_name = Some(name);
+                    state.primary_selection_manager = Some(mgr);
                 }
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                if state.seat_global_name == Some(name) {
+                    state.seat_global_name = None;
+                    state.active_repeat = None;
+                    state.last_input_serial = 0;
+                    state.pointer_enter_serial = 0;
+                    state.pointer_button_serial = 0;
+                    if let Some(pointer) = state.pointer.take() {
+                        pointer.release();
+                    }
+                    if let Some(keyboard) = state.keyboard.take() {
+                        keyboard.release();
+                    }
+                    if let Some(data_device) = state.data_device.take()
+                        && data_device.version() >= 2
+                    {
+                        data_device.release();
+                    }
+                    if let Some(primary_device) = state.primary_selection_device.take() {
+                        primary_device.destroy();
+                    }
+                    if let Some(seat) = state.seat.take()
+                        && seat.version() >= 5
+                    {
+                        seat.release();
+                    }
+                    state.reset_clipboard_offers();
+                    state.reset_primary_offers();
+                } else if state.data_device_mgr_global_name == Some(name) {
+                    state.data_device_mgr_global_name = None;
+                    state.data_device_manager = None;
+                    if let Some(data_device) = state.data_device.take()
+                        && data_device.version() >= 2
+                    {
+                        data_device.release();
+                    }
+                    state.reset_clipboard_offers();
+                } else if state.primary_mgr_global_name == Some(name) {
+                    state.primary_mgr_global_name = None;
+                    state.primary_selection_manager = None;
+                    if let Some(primary_device) = state.primary_selection_device.take() {
+                        primary_device.destroy();
+                    }
+                    state.reset_primary_offers();
+                }
             }
+            _ => {}
         }
     }
 }
@@ -873,6 +1089,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
                     state.keyboard = Some(seat.get_keyboard(qh, ()));
                 }
             } else if let Some(keyboard) = state.keyboard.take() {
+                state.active_repeat = None;
+                state.last_input_serial = 0;
                 keyboard.release();
             }
         }
@@ -943,8 +1161,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 state: btn_state,
                 ..
             } => {
-                state.pointer_button_serial = serial;
-                state.last_input_serial = serial;
+                let is_pressed = matches!(
+                    btn_state,
+                    wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed)
+                );
+                if is_pressed {
+                    state.pointer_button_serial = serial;
+                    // Keep the press/implicit-grab serial for wl_data_device::set_selection;
+                    // release serials are rejected by several Wayland compositors on mouse-drag copy.
+                    state.last_input_serial = serial;
+                } else if state.last_input_serial == 0 {
+                    state.last_input_serial = serial;
+                }
                 if let Some(PlatformEvent::CursorMoved { x, y }) = state.events.back_mut() {
                     *x = state.mouse_x;
                     *y = state.mouse_y;
@@ -1020,7 +1248,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                     state.xkb_handler.update_keymap(&fd, size);
                 }
             }
-            wl_keyboard::Event::Enter { .. } => {
+            wl_keyboard::Event::Enter { serial, .. } => {
+                if serial != 0 {
+                    state.last_input_serial = serial;
+                }
                 state.events.push_back(PlatformEvent::Focused(true));
             }
             wl_keyboard::Event::Leave { .. } => {
@@ -1040,11 +1271,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 state: key_state,
                 ..
             } => {
-                state.last_input_serial = serial;
                 let is_pressed = matches!(
                     key_state,
                     wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed)
                 );
+                if is_pressed || state.last_input_serial == 0 {
+                    state.last_input_serial = serial;
+                }
                 let (k, text, repeats, mods) =
                     state.xkb_handler.translate_key(key, state.modifiers);
                 if is_pressed {
@@ -1193,13 +1426,98 @@ impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for WaylandState 
     }
 }
 
+impl WaylandState {
+    fn update_dnd_offer_acceptance(&mut self) {
+        self.dnd_selected_mime = clipboard::preferred_dnd_mime(&self.dnd_mime_types);
+        if let Some(offer) = &self.current_dnd_offer {
+            offer.accept(self.dnd_enter_serial, self.dnd_selected_mime.clone());
+            if offer.version() >= 3 {
+                let action = if self.dnd_selected_mime.is_some() {
+                    wl_data_device_manager::DndAction::Copy
+                } else {
+                    wl_data_device_manager::DndAction::None
+                };
+                offer.set_actions(action, action);
+            }
+        }
+    }
+
+    fn reset_dnd_offer(&mut self) {
+        self.dnd_mime_types.clear();
+        self.dnd_selected_mime = None;
+        self.dnd_enter_serial = 0;
+        if let Some(old_dnd) = self.current_dnd_offer.take() {
+            old_dnd.destroy();
+        }
+    }
+
+    fn reset_clipboard_offers(&mut self) {
+        self.reset_dnd_offer();
+        self.awaiting_self_selection = None;
+        if let Some(offer) = self.current_selection_offer.take() {
+            offer.destroy();
+        }
+        if let Some(offer) = self.pending_offer.take() {
+            offer.destroy();
+        }
+        self.pending_mime_types.clear();
+        if let Some(source) = self.current_data_source.take() {
+            source.destroy();
+        }
+        if let Ok(mut lock) = self.active_offer.write() {
+            *lock = None;
+        }
+        if let Ok(mut lock) = self.active_mime_types.write() {
+            lock.clear();
+        }
+        self.clear_cached_clipboard();
+    }
+
+    fn reset_primary_offers(&mut self) {
+        self.awaiting_self_primary = None;
+        if let Some(offer) = self.current_primary_offer.take() {
+            offer.destroy();
+        }
+        if let Some(offer) = self.pending_primary_offer.take() {
+            offer.destroy();
+        }
+        self.pending_primary_mime_types.clear();
+        if let Some(source) = self.current_primary_source.take() {
+            source.destroy();
+        }
+        if let Ok(mut lock) = self.active_primary_offer.write() {
+            *lock = None;
+        }
+        if let Ok(mut lock) = self.active_primary_mime_types.write() {
+            lock.clear();
+        }
+        self.clear_cached_primary();
+    }
+
+    fn clear_cached_clipboard(&mut self) {
+        self.owns_clipboard.store(false, Ordering::Release);
+        if let Ok(mut lock) = self.clipboard_text.write() {
+            *lock = Arc::new(String::new());
+        }
+        crate::clipboard::clipboard::clear_internal_clipboard();
+    }
+
+    fn clear_cached_primary(&mut self) {
+        self.owns_primary.store(false, Ordering::Release);
+        if let Ok(mut lock) = self.primary_text.write() {
+            *lock = Arc::new(String::new());
+        }
+        crate::clipboard::clipboard::clear_internal_primary();
+    }
+}
+
 impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
     fn event(
         state: &mut Self,
         _: &wl_data_device::WlDataDevice,
         event: wl_data_device::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
@@ -1215,7 +1533,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
                 state.pending_mime_types.clear();
             }
             wl_data_device::Event::Selection { id } => {
-                if let Some(old_offer) = state.current_selection_offer.take() {
+                let prev_offer = state.current_selection_offer.take();
+                let is_same_offer = prev_offer.as_ref().is_some_and(|p| id.as_ref() == Some(p));
+                if let Some(old_offer) = prev_offer
+                    && !is_same_offer
+                {
                     old_offer.destroy();
                 }
                 if let Some(ref sel_id) = id {
@@ -1224,41 +1546,119 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
                         if let Ok(mut lock) = state.active_mime_types.write() {
                             *lock = std::mem::take(&mut state.pending_mime_types);
                         }
+                    } else if !is_same_offer
+                        && let Ok(mut lock) = state.active_mime_types.write()
+                    {
+                        lock.clear();
                     }
                     if let Ok(mut lock) = state.active_offer.write() {
                         *lock = Some(sel_id.clone());
                     }
+                    let is_self_ack = state
+                        .awaiting_self_selection
+                        .take()
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    if is_self_ack {
+                        state.owns_clipboard.store(true, Ordering::Release);
+                    } else {
+                        state.clear_cached_clipboard();
+                    }
                 } else {
+                    state.awaiting_self_selection = None;
                     if let Ok(mut lock) = state.active_offer.write() {
                         *lock = None;
                     }
                     if let Ok(mut lock) = state.active_mime_types.write() {
                         lock.clear();
                     }
+                    state.clear_cached_clipboard();
                 }
                 state.current_selection_offer = id;
             }
-            wl_data_device::Event::Enter { serial, id, .. } => {
-                if let Some(old_dnd) = state.current_dnd_offer.take() {
-                    old_dnd.destroy();
-                }
+            wl_data_device::Event::Enter {
+                serial, x, y, id, ..
+            } => {
+                state.reset_dnd_offer();
+                state.dnd_enter_serial = serial;
+                state.dnd_x = x;
+                state.dnd_y = y;
                 if let Some(dnd_offer) = id {
-                    dnd_offer.accept(serial, None);
                     if state.pending_offer.as_ref() == Some(&dnd_offer) {
                         state.pending_offer = None;
-                        state.pending_mime_types.clear();
+                        state.dnd_mime_types = std::mem::take(&mut state.pending_mime_types);
                     }
                     state.current_dnd_offer = Some(dnd_offer);
+                    state.update_dnd_offer_acceptance();
                 }
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                state.dnd_x = x;
+                state.dnd_y = y;
+                state.update_dnd_offer_acceptance();
             }
             wl_data_device::Event::Leave => {
-                if let Some(old_dnd) = state.current_dnd_offer.take() {
-                    old_dnd.destroy();
-                }
+                state.reset_dnd_offer();
             }
             wl_data_device::Event::Drop => {
-                if let Some(old_dnd) = state.current_dnd_offer.take() {
-                    old_dnd.destroy();
+                let dnd_offer = state.current_dnd_offer.take();
+                let selected_mime = state.dnd_selected_mime.take();
+                let drop_x = state.dnd_x;
+                let drop_y = state.dnd_y;
+                state.dnd_mime_types.clear();
+                state.dnd_enter_serial = 0;
+
+                if let Some(offer) = dnd_offer {
+                    if let Some(mime) = selected_mime {
+                        match clipboard::create_nonblocking_pipe() {
+                            Ok((read_fd, write_fd)) => {
+                                use std::os::fd::AsFd;
+                                offer.receive(mime.clone(), write_fd.as_fd());
+                                drop(write_fd);
+                                let _ = conn.flush();
+                                match clipboard::read_clipboard_for_mime(
+                                    read_fd,
+                                    &mime,
+                                    crate::clipboard::clipboard::MAX_CLIPBOARD_BYTES,
+                                    Duration::from_millis(1000),
+                                ) {
+                                    Ok(payload) if !payload.is_empty() => {
+                                        if mime.eq_ignore_ascii_case("text/uri-list") {
+                                            let paths =
+                                                crate::clipboard::clipboard::parse_uri_list(
+                                                    &payload,
+                                                );
+                                            if !paths.is_empty() {
+                                                state.events.push_back(
+                                                    PlatformEvent::FilesDropped {
+                                                        paths,
+                                                        x: drop_x,
+                                                        y: drop_y,
+                                                    },
+                                                );
+                                            }
+                                        } else {
+                                            state.events.push_back(PlatformEvent::TextDropped {
+                                                text: payload,
+                                                x: drop_x,
+                                                y: drop_y,
+                                            });
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        log::warn!("Wayland DnD drop read failed: {}", err);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!("Wayland DnD pipe creation failed: {}", err);
+                            }
+                        }
+                    }
+                    if offer.version() >= 3 {
+                        offer.finish();
+                    }
+                    offer.destroy();
                 }
             }
             _ => {}
@@ -1270,25 +1670,24 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
     ]);
 }
 
-impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandState {
+impl Dispatch<wl_data_source::WlDataSource, Arc<String>> for WaylandState {
     fn event(
         state: &mut Self,
         source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
-        _: &(),
+        text: &Arc<String>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             wl_data_source::Event::Send { mime_type: _, fd } => {
-                let text_arc = state.clipboard_text.read().ok().map(|guard| Arc::clone(&*guard));
-                if let Some(text) = text_arc {
-                    clipboard::write_selection_pipe_nonblocking(fd, text);
-                }
+                clipboard::write_selection_pipe_nonblocking(fd, Arc::clone(text));
             }
             wl_data_source::Event::Cancelled => {
                 if state.current_data_source.as_ref() == Some(source) {
                     state.current_data_source = None;
+                    state.awaiting_self_selection = None;
+                    state.clear_cached_clipboard();
                 }
                 source.destroy();
             }
@@ -1311,6 +1710,147 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandState {
                 state.pending_mime_types.push(mime_type);
             } else if state.current_selection_offer.as_ref() == Some(offer) {
                 if let Ok(mut lock) = state.active_mime_types.write() {
+                    lock.push(mime_type);
+                }
+            } else if state.current_dnd_offer.as_ref() == Some(offer) {
+                state.dnd_mime_types.push(mime_type);
+                state.update_dnd_offer_acceptance();
+            }
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1, ()>
+    for WaylandState
+{
+    fn event(
+        _: &mut Self,
+        _: &zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+        _: zwp_primary_selection_device_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        event: zwp_primary_selection_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_device_v1::Event::DataOffer { offer } => {
+                if let Some(old) = state.pending_primary_offer.take()
+                    && state.current_primary_offer.as_ref() != Some(&old)
+                {
+                    old.destroy();
+                }
+                state.pending_primary_offer = Some(offer);
+                state.pending_primary_mime_types.clear();
+            }
+            zwp_primary_selection_device_v1::Event::Selection { id } => {
+                let prev_offer = state.current_primary_offer.take();
+                let is_same_offer = prev_offer.as_ref().is_some_and(|p| id.as_ref() == Some(p));
+                if let Some(old_offer) = prev_offer
+                    && !is_same_offer
+                {
+                    old_offer.destroy();
+                }
+                if let Some(ref sel_id) = id {
+                    if state.pending_primary_offer.as_ref() == Some(sel_id) {
+                        state.pending_primary_offer = None;
+                        if let Ok(mut lock) = state.active_primary_mime_types.write() {
+                            *lock = std::mem::take(&mut state.pending_primary_mime_types);
+                        }
+                    } else if !is_same_offer
+                        && let Ok(mut lock) = state.active_primary_mime_types.write()
+                    {
+                        lock.clear();
+                    }
+                    if let Ok(mut lock) = state.active_primary_offer.write() {
+                        *lock = Some(sel_id.clone());
+                    }
+                    let is_self_ack = state
+                        .awaiting_self_primary
+                        .take()
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    if is_self_ack {
+                        state.owns_primary.store(true, Ordering::Release);
+                    } else {
+                        state.clear_cached_primary();
+                    }
+                } else {
+                    state.awaiting_self_primary = None;
+                    if let Ok(mut lock) = state.active_primary_offer.write() {
+                        *lock = None;
+                    }
+                    if let Ok(mut lock) = state.active_primary_mime_types.write() {
+                        lock.clear();
+                    }
+                    state.clear_cached_primary();
+                }
+                state.current_primary_offer = id;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(
+        WaylandState,
+        zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+        [
+            0 => (zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()),
+        ]
+    );
+}
+
+impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, Arc<String>>
+    for WaylandState
+{
+    fn event(
+        state: &mut Self,
+        source: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+        event: zwp_primary_selection_source_v1::Event,
+        text: &Arc<String>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_source_v1::Event::Send { mime_type: _, fd } => {
+                clipboard::write_selection_pipe_nonblocking(fd, Arc::clone(text));
+            }
+            zwp_primary_selection_source_v1::Event::Cancelled => {
+                if state.current_primary_source.as_ref() == Some(source) {
+                    state.current_primary_source = None;
+                    state.awaiting_self_primary = None;
+                    state.clear_cached_primary();
+                }
+                source.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        offer: &zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+        event: zwp_primary_selection_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event {
+            if state.pending_primary_offer.as_ref() == Some(offer) {
+                state.pending_primary_mime_types.push(mime_type);
+            } else if state.current_primary_offer.as_ref() == Some(offer) {
+                if let Ok(mut lock) = state.active_primary_mime_types.write() {
                     lock.push(mime_type);
                 }
             }

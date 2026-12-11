@@ -1,16 +1,18 @@
 use std::fmt;
 use std::io::Write;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use wayland_client::Connection;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::clipboard::clipboard::{ClipboardPasteError, ClipboardProvider, MAX_CLIPBOARD_BYTES};
 
-const WAYLAND_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(150);
+const WAYLAND_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(500);
+const WAYLAND_CLIPBOARD_MAX_DURATION: Duration = Duration::from_secs(3);
 
 /// Error returned while reading clipboard data from a Wayland selection pipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,9 +48,9 @@ impl fmt::Display for ClipboardReadError {
 
 impl std::error::Error for ClipboardReadError {}
 
-fn create_nonblocking_pipe() -> Result<(OwnedFd, OwnedFd), ClipboardReadError> {
+pub(crate) fn create_nonblocking_pipe() -> Result<(OwnedFd, OwnedFd), ClipboardReadError> {
     let mut fds = [-1i32; 2];
-    let res = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    let res = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
     if res != 0 {
         return Err(ClipboardReadError::Io(
             std::io::Error::last_os_error().to_string(),
@@ -57,6 +59,15 @@ fn create_nonblocking_pipe() -> Result<(OwnedFd, OwnedFd), ClipboardReadError> {
     // Safety: pipe2 succeeded and returned two valid owned file descriptors.
     let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    // Only the read end is non-blocking; the write end passed to external Wayland clients
+    // must remain blocking so synchronous writers exceeding the 64 KiB pipe buffer do not fail with EAGAIN.
+    let flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL, 0) };
+    if flags < 0 || unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(ClipboardReadError::Io(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
     Ok((read_fd, write_fd))
 }
 
@@ -71,12 +82,15 @@ fn read_pipe_bounded(
         revents: 0,
     };
 
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let hard_deadline = start + WAYLAND_CLIPBOARD_MAX_DURATION.max(timeout);
+    let mut idle_deadline = start + timeout;
     let mut data = Vec::new();
     let mut buf = [0u8; 8192];
 
     loop {
         let now = Instant::now();
+        let deadline = idle_deadline.min(hard_deadline);
         if now >= deadline {
             return Err(ClipboardReadError::Timeout);
         }
@@ -100,6 +114,7 @@ fn read_pipe_bounded(
 
         if (pollfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
             let mut eof = false;
+            let mut made_progress = false;
             loop {
                 // Read at most up to max_bytes + 1 total bytes so overflow is detected without
                 // silent truncation or unbounded buffering.
@@ -116,6 +131,7 @@ fn read_pipe_bounded(
                     )
                 };
                 if bytes_read > 0 {
+                    made_progress = true;
                     let n = bytes_read as usize;
                     if data.len().saturating_add(n) > max_bytes {
                         return Err(ClipboardReadError::TooLarge { max_bytes });
@@ -142,6 +158,9 @@ fn read_pipe_bounded(
             if eof {
                 break;
             }
+            if made_progress {
+                idle_deadline = Instant::now() + timeout;
+            }
         } else {
             return Err(ClipboardReadError::Io(format!(
                 "unexpected poll revents: 0x{:x}",
@@ -153,6 +172,60 @@ fn read_pipe_bounded(
     Ok(data)
 }
 
+fn is_utf8_plain_mime(mime: &str) -> bool {
+    let normalized: String = mime
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    normalized == "text/plain;charset=utf-8" || normalized == "text/plain;charset=utf8"
+}
+
+/// Orders offered Wayland text MIME types by preference: UTF-8 variants first, then plain/legacy text.
+pub fn preferred_offer_mimes(offered: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut push_matching = |pred: fn(&str) -> bool| {
+        for mime in offered {
+            if pred(mime) && !result.iter().any(|existing: &String| existing == mime) {
+                result.push(mime.clone());
+            }
+        }
+    };
+
+    push_matching(is_utf8_plain_mime);
+    push_matching(|m| m.eq_ignore_ascii_case("utf8_string"));
+    push_matching(|m| m.eq_ignore_ascii_case("text/plain"));
+    push_matching(|m| m.eq_ignore_ascii_case("string"));
+    push_matching(|m| m.eq_ignore_ascii_case("text"));
+    result
+}
+
+/// Selects the highest-priority MIME type for a Wayland drag-and-drop offer,
+/// preferring `text/uri-list` for file drops before falling back to plain text.
+pub fn preferred_dnd_mime(offered: &[String]) -> Option<String> {
+    for mime in offered {
+        if mime.eq_ignore_ascii_case("text/uri-list") {
+            return Some(mime.clone());
+        }
+    }
+    preferred_offer_mimes(offered).into_iter().next()
+}
+
+fn decode_offer_bytes(mime: &str, data: Vec<u8>) -> Result<String, ClipboardReadError> {
+    if data.is_empty() {
+        return Err(ClipboardReadError::Empty);
+    }
+    match String::from_utf8(data) {
+        Ok(text) => Ok(text),
+        Err(err) if mime.eq_ignore_ascii_case("string") => {
+            // ICCCM STRING is ISO-8859-1; preserve non-ASCII bytes when UTF-8 offers are unavailable.
+            Ok(err.into_bytes().into_iter().map(|b| b as char).collect())
+        }
+        Err(_) => Err(ClipboardReadError::InvalidUtf8),
+    }
+}
+
+#[cfg(test)]
 fn read_clipboard_utf8(
     read_fd: OwnedFd,
     max_bytes: usize,
@@ -165,9 +238,18 @@ fn read_clipboard_utf8(
     String::from_utf8(data).map_err(|_| ClipboardReadError::InvalidUtf8)
 }
 
+pub(crate) fn read_clipboard_for_mime(
+    read_fd: OwnedFd,
+    mime: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<String, ClipboardReadError> {
+    let data = read_pipe_bounded(read_fd, max_bytes, timeout)?;
+    decode_offer_bytes(mime, data)
+}
+
 fn resolve_offer_paste(
     offer_res: Result<String, ClipboardReadError>,
-    clipboard_text: &RwLock<Arc<String>>,
 ) -> Result<Option<String>, ClipboardPasteError> {
     match offer_res {
         Ok(text) if !text.is_empty() => Ok(Some(text)),
@@ -175,21 +257,14 @@ fn resolve_offer_paste(
             Err(ClipboardPasteError::TooLarge { max_bytes })
         }
         Err(ClipboardReadError::InvalidUtf8) => Err(ClipboardPasteError::InvalidUtf8),
+        Err(ClipboardReadError::Timeout) => Err(ClipboardPasteError::Timeout),
+        Err(ClipboardReadError::Io(msg)) => Err(ClipboardPasteError::Io(msg)),
         Ok(_)
         | Err(
             ClipboardReadError::NoOffer
             | ClipboardReadError::UnsupportedMime
-            | ClipboardReadError::Empty
-            | ClipboardReadError::Timeout
-            | ClipboardReadError::Io(_),
-        ) => {
-            let cached = clipboard_text
-                .read()
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.as_ref().clone());
-            Ok(cached)
-        }
+            | ClipboardReadError::Empty,
+        ) => Ok(None),
     }
 }
 
@@ -246,28 +321,85 @@ pub struct WaylandClipboardProvider {
     pub clipboard_text: Arc<RwLock<Arc<String>>>,
     pub primary_text: Arc<RwLock<Arc<String>>>,
     pub copy_pending_requests: Arc<AtomicBool>,
+    pub owns_clipboard: Arc<AtomicBool>,
+    pub primary_pending_requests: Arc<AtomicBool>,
+    pub owns_primary: Arc<AtomicBool>,
     pub conn: Connection,
     pub active_offer: Arc<RwLock<Option<WlDataOffer>>>,
     pub active_mime_types: Arc<RwLock<Vec<String>>>,
+    pub active_primary_offer: Arc<RwLock<Option<ZwpPrimarySelectionOfferV1>>>,
+    pub active_primary_mime_types: Arc<RwLock<Vec<String>>>,
 }
 
 impl WaylandClipboardProvider {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         clipboard_text: Arc<RwLock<Arc<String>>>,
         primary_text: Arc<RwLock<Arc<String>>>,
         copy_pending_requests: Arc<AtomicBool>,
+        owns_clipboard: Arc<AtomicBool>,
+        primary_pending_requests: Arc<AtomicBool>,
+        owns_primary: Arc<AtomicBool>,
         conn: Connection,
         active_offer: Arc<RwLock<Option<WlDataOffer>>>,
         active_mime_types: Arc<RwLock<Vec<String>>>,
+        active_primary_offer: Arc<RwLock<Option<ZwpPrimarySelectionOfferV1>>>,
+        active_primary_mime_types: Arc<RwLock<Vec<String>>>,
     ) -> Self {
         Self {
             clipboard_text,
             primary_text,
             copy_pending_requests,
+            owns_clipboard,
+            primary_pending_requests,
+            owns_primary,
             conn,
             active_offer,
             active_mime_types,
+            active_primary_offer,
+            active_primary_mime_types,
         }
+    }
+
+    fn read_offer_candidates<F>(
+        &self,
+        mime_types: &RwLock<Vec<String>>,
+        mut receive_fn: F,
+    ) -> Result<String, ClipboardReadError>
+    where
+        F: FnMut(String, BorrowedFd<'_>),
+    {
+        let candidate_mimes = {
+            let lock = mime_types
+                .read()
+                .map_err(|_| ClipboardReadError::UnsupportedMime)?;
+            preferred_offer_mimes(&lock)
+        };
+        if candidate_mimes.is_empty() {
+            return Err(ClipboardReadError::UnsupportedMime);
+        }
+
+        let mut last_err = ClipboardReadError::UnsupportedMime;
+        for mime in candidate_mimes {
+            let (read_fd, write_fd) = create_nonblocking_pipe()?;
+            receive_fn(mime.clone(), write_fd.as_fd());
+            drop(write_fd);
+            let _ = self.conn.flush();
+
+            match read_clipboard_for_mime(
+                read_fd,
+                &mime,
+                MAX_CLIPBOARD_BYTES,
+                WAYLAND_CLIPBOARD_TIMEOUT,
+            ) {
+                Ok(text) if !text.is_empty() => return Ok(text),
+                Ok(_) => last_err = ClipboardReadError::Empty,
+                Err(err @ ClipboardReadError::TooLarge { .. }) => return Err(err),
+                Err(err) => last_err = err,
+            }
+        }
+
+        Err(last_err)
     }
 
     pub fn read_from_offer(&self) -> Result<String, ClipboardReadError> {
@@ -277,29 +409,21 @@ impl WaylandClipboardProvider {
             .ok()
             .and_then(|lock| lock.clone())
             .ok_or(ClipboardReadError::NoOffer)?;
-        let chosen_mime = {
-            let lock = self
-                .active_mime_types
-                .read()
-                .map_err(|_| ClipboardReadError::UnsupportedMime)?;
-            lock.iter()
-                .find(|m| {
-                    m.eq_ignore_ascii_case("text/plain;charset=utf-8")
-                        || m.eq_ignore_ascii_case("text/plain")
-                        || m.eq_ignore_ascii_case("utf8_string")
-                        || m.eq_ignore_ascii_case("string")
-                        || m.eq_ignore_ascii_case("text")
-                })
-                .cloned()
-                .ok_or(ClipboardReadError::UnsupportedMime)?
-        };
+        self.read_offer_candidates(&self.active_mime_types, |mime, fd| {
+            offer.receive(mime, fd);
+        })
+    }
 
-        let (read_fd, write_fd) = create_nonblocking_pipe()?;
-        offer.receive(chosen_mime, write_fd.as_fd());
-        drop(write_fd);
-        let _ = self.conn.flush();
-
-        read_clipboard_utf8(read_fd, MAX_CLIPBOARD_BYTES, WAYLAND_CLIPBOARD_TIMEOUT)
+    pub fn read_from_primary_offer(&self) -> Result<String, ClipboardReadError> {
+        let offer = self
+            .active_primary_offer
+            .read()
+            .ok()
+            .and_then(|lock| lock.clone())
+            .ok_or(ClipboardReadError::NoOffer)?;
+        self.read_offer_candidates(&self.active_primary_mime_types, |mime, fd| {
+            offer.receive(mime, fd);
+        })
     }
 }
 
@@ -324,10 +448,22 @@ impl ClipboardProvider for WaylandClipboardProvider {
         if let Ok(mut lock) = self.primary_text.write() {
             *lock = text;
         }
+        self.primary_pending_requests.store(true, Ordering::Release);
+        let _ = self.conn.flush();
     }
 
     fn try_paste(&self) -> Result<Option<String>, ClipboardPasteError> {
-        resolve_offer_paste(self.read_from_offer(), &self.clipboard_text)
+        // Short-circuit self-paste to avoid deadlocking the main thread on our own wl_data_source::Send.
+        if self.owns_clipboard.load(Ordering::Acquire)
+            || self.copy_pending_requests.load(Ordering::Acquire)
+        {
+            if let Ok(cached) = self.clipboard_text.read()
+                && !cached.is_empty()
+            {
+                return Ok(Some(cached.as_ref().clone()));
+            }
+        }
+        resolve_offer_paste(self.read_from_offer())
     }
 
     fn paste(&self) -> Option<String> {
@@ -341,12 +477,18 @@ impl ClipboardProvider for WaylandClipboardProvider {
     }
 
     fn primary_selection(&self) -> Option<String> {
-        let cached = self.primary_text.read().ok()?;
-        if !cached.is_empty() {
-            Some(cached.as_ref().clone())
-        } else {
-            None
+        if self.owns_primary.load(Ordering::Acquire)
+            || self.primary_pending_requests.load(Ordering::Acquire)
+        {
+            if let Ok(cached) = self.primary_text.read()
+                && !cached.is_empty()
+            {
+                return Some(cached.as_ref().clone());
+            }
         }
+        resolve_offer_paste(self.read_from_primary_offer())
+            .ok()
+            .flatten()
     }
 }
 
@@ -514,34 +656,33 @@ mod tests {
 
     #[test]
     fn test_wayland_resolve_offer_paste_policy() {
-        let cached = RwLock::new(Arc::new("stale local".to_string()));
-
         assert_eq!(
-            resolve_offer_paste(Ok("fresh".to_string()), &cached),
+            resolve_offer_paste(Ok("fresh".to_string())),
             Ok(Some("fresh".to_string()))
         );
         assert_eq!(
-            resolve_offer_paste(
-                Err(ClipboardReadError::TooLarge {
-                    max_bytes: MAX_CLIPBOARD_BYTES
-                }),
-                &cached
-            ),
+            resolve_offer_paste(Err(ClipboardReadError::TooLarge {
+                max_bytes: MAX_CLIPBOARD_BYTES
+            })),
             Err(ClipboardPasteError::TooLarge {
                 max_bytes: MAX_CLIPBOARD_BYTES
             })
         );
         assert_eq!(
-            resolve_offer_paste(Err(ClipboardReadError::InvalidUtf8), &cached),
+            resolve_offer_paste(Err(ClipboardReadError::InvalidUtf8)),
             Err(ClipboardPasteError::InvalidUtf8)
         );
         assert_eq!(
-            resolve_offer_paste(Err(ClipboardReadError::Timeout), &cached),
-            Ok(Some("stale local".to_string()))
+            resolve_offer_paste(Err(ClipboardReadError::Timeout)),
+            Err(ClipboardPasteError::Timeout)
         );
         assert_eq!(
-            resolve_offer_paste(Err(ClipboardReadError::NoOffer), &cached),
-            Ok(Some("stale local".to_string()))
+            resolve_offer_paste(Err(ClipboardReadError::Io("broken pipe".to_string()))),
+            Err(ClipboardPasteError::Io("broken pipe".to_string()))
+        );
+        assert_eq!(
+            resolve_offer_paste(Err(ClipboardReadError::NoOffer)),
+            Ok(None)
         );
     }
 
@@ -576,5 +717,85 @@ mod tests {
         }
         assert_eq!(received.len(), payload.len());
         assert_eq!(received.as_slice(), payload.as_bytes());
+    }
+
+    #[test]
+    fn test_wayland_create_nonblocking_pipe_leaves_write_end_blocking() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().unwrap();
+        let read_flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL, 0) };
+        let write_flags = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_GETFL, 0) };
+        assert_ne!(read_flags & libc::O_NONBLOCK, 0, "read end must be O_NONBLOCK");
+        assert_eq!(
+            write_flags & libc::O_NONBLOCK,
+            0,
+            "write end must remain blocking for external Wayland clipboard sources"
+        );
+
+        // A standard blocking write_all (> 64 KiB pipe buffer) must succeed without WouldBlock
+        let expected = "Large Wayland 🦀 payload\n".repeat(10_000);
+        let payload = expected.clone();
+        let writer = std::thread::spawn(move || {
+            let mut file = std::fs::File::from(write_fd);
+            file.write_all(payload.as_bytes())
+                .expect("blocking write_all must succeed on write_fd");
+        });
+
+        let result = read_clipboard_for_mime(
+            read_fd,
+            "text/plain;charset=utf-8",
+            MAX_CLIPBOARD_BYTES,
+            Duration::from_secs(2),
+        );
+        writer.join().unwrap();
+        assert_eq!(result, Ok(expected));
+    }
+
+    #[test]
+    fn test_wayland_preferred_offer_mimes_prioritizes_utf8() {
+        let offered = vec![
+            "image/png".to_string(),
+            "STRING".to_string(),
+            "TEXT".to_string(),
+            "text/plain".to_string(),
+            "text/plain; charset=utf-8".to_string(),
+            "UTF8_STRING".to_string(),
+        ];
+        assert_eq!(
+            preferred_offer_mimes(&offered),
+            vec![
+                "text/plain; charset=utf-8",
+                "UTF8_STRING",
+                "text/plain",
+                "STRING",
+                "TEXT",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_wayland_decode_offer_bytes_latin1_string_fallback() {
+        assert_eq!(
+            decode_offer_bytes("STRING", vec![b'c', b'a', b'f', 0xe9]),
+            Ok("café".to_string())
+        );
+        assert_eq!(
+            decode_offer_bytes("text/plain;charset=utf-8", vec![0xff, 0xfe]),
+            Err(ClipboardReadError::InvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn test_wayland_preferred_dnd_mime_prefers_uri_list() {
+        let offered = vec![
+            "text/plain;charset=utf-8".to_string(),
+            "UTF8_STRING".to_string(),
+            "text/uri-list".to_string(),
+        ];
+        assert_eq!(preferred_dnd_mime(&offered), Some("text/uri-list".to_string()));
+        assert_eq!(
+            preferred_dnd_mime(&["text/plain".to_string(), "text/plain;charset=utf-8".to_string()]),
+            Some("text/plain;charset=utf-8".to_string())
+        );
+        assert_eq!(preferred_dnd_mime(&["image/png".to_string()]), None);
     }
 }

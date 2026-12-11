@@ -149,5 +149,15 @@ pub enum PlatformEvent {
     },
     Focused(bool),
     ModifiersChanged(ModifiersState),
+    FilesDropped {
+        paths: Vec<String>,
+        x: f64,
+        y: f64,
+    },
+    TextDropped {
+        text: String,
+        x: f64,
+        y: f64,
+    },
     CloseRequested,
 }
