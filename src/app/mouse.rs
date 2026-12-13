@@ -31,6 +31,50 @@ fn pane_cell_coords(
     (col_idx, row_idx)
 }
 
+/// Computes whether `mouse_y` is in the top (`-1`) or bottom (`+1`) selection
+/// auto-scroll zone of `pane_rect`, returning `(direction, lines_per_sec)`.
+///
+/// Includes a small inner edge/corner hot-zone so maximized and fullscreen
+/// windows still auto-scroll when the OS clamps the pointer at screen edges.
+#[inline]
+fn compute_selection_autoscroll(
+    pane_rect: &crate::app::split::PaneRect,
+    mouse_y: f64,
+) -> Option<(i32, f64)> {
+    if pane_rect.rows == 0 || pane_rect.cell_height <= 0.0 {
+        return None;
+    }
+    let pane_top = pane_rect.y as f64;
+    let pane_bottom = pane_top + pane_rect.height as f64;
+    let text_top = pane_top + pane_rect.padding_y as f64;
+    let text_bottom = text_top + (pane_rect.rows as f64) * (pane_rect.cell_height as f64);
+
+    let edge_margin = if pane_rect.height > 32.0 {
+        (pane_rect.cell_height as f64 * 0.35).clamp(4.0, 10.0)
+    } else {
+        0.0
+    };
+    let top_trigger = text_top.max(pane_top + edge_margin);
+    let bottom_trigger = text_bottom.min(pane_bottom - edge_margin);
+
+    if top_trigger >= bottom_trigger {
+        return None;
+    }
+
+    let overshoot = if mouse_y < top_trigger {
+        Some((-1, top_trigger - mouse_y))
+    } else if mouse_y >= bottom_trigger {
+        Some((1, mouse_y - bottom_trigger))
+    } else {
+        None
+    };
+
+    overshoot.map(|(dir, dist)| {
+        let speed = (18.0 + dist * 2.5).min(180.0);
+        (dir, speed)
+    })
+}
+
 #[inline(always)]
 fn pane_coords_if_in_text(
     pane_rect: &crate::app::split::PaneRect,
@@ -205,7 +249,118 @@ fn send_mouse_report(
 }
 
 impl WindowState {
+    #[inline]
+    fn reset_selection_autoscroll(&mut self) {
+        self.selection_autoscroll_last_tick = None;
+        self.selection_autoscroll_accum = 0.0;
+    }
+
+    /// Advances selection auto-scrolling when dragging text near or past the
+    /// top/bottom edges or corners of the active pane.
+    ///
+    /// Returns the next wake deadline (~60Hz) only while actively auto-scrolling,
+    /// keeping idle CPU usage at zero.
+    pub fn tick_selection_autoscroll(
+        &mut self,
+        now: std::time::Instant,
+        modifiers: ModifiersState,
+    ) -> Option<std::time::Instant> {
+        if !self.is_mouse_down
+            || self.last_mouse_button != 0
+            || self.dragging_separator.is_some()
+            || self.dragging_tab.is_some()
+            || self.tabs.is_empty()
+        {
+            self.reset_selection_autoscroll();
+            return None;
+        }
+
+        let drag_pane_id = match self.mouse_down_pane_id {
+            Some(id) => id,
+            None => {
+                self.reset_selection_autoscroll();
+                return None;
+            }
+        };
+
+        let (pane_rects, _) = self.recalculate_panes_layout(self.active_tab_index);
+        let pane_rect = match pane_rects.iter().find(|r| r.pane_id == drag_pane_id).copied() {
+            Some(r) => r,
+            None => {
+                self.reset_selection_autoscroll();
+                return None;
+            }
+        };
+
+        let (dir, lines_per_sec) = match compute_selection_autoscroll(&pane_rect, self.mouse_y) {
+            Some(v) => v,
+            None => {
+                self.reset_selection_autoscroll();
+                return None;
+            }
+        };
+
+        let (col_idx, row_idx) = pane_cell_coords(&pane_rect, self.mouse_x, self.mouse_y);
+        let mut can_scroll = false;
+
+        {
+            let tab = self.active_tab();
+            if let Some(pane) = tab.tree.find_pane(drag_pane_id) {
+                let reporting_motion = (pane.terminal.mouse_mode == 1002
+                    || pane.terminal.mouse_mode == 1003)
+                    && !modifiers.shift_key();
+                let active_grid = pane.terminal.active_grid();
+                let history_len = active_grid.scrollback.len();
+                if !reporting_motion && active_grid.selection.active && history_len > 0 {
+                    can_scroll = (dir < 0 && active_grid.scroll_offset < history_len)
+                        || (dir > 0 && active_grid.scroll_offset > 0);
+                }
+            }
+        }
+
+        if !can_scroll {
+            self.reset_selection_autoscroll();
+            return None;
+        }
+
+        if let Some(last_tick) = self.selection_autoscroll_last_tick {
+            let dt = now.saturating_duration_since(last_tick).as_secs_f64();
+            self.selection_autoscroll_accum += dt * lines_per_sec;
+        } else {
+            // Immediate 1-line step on entering the edge/corner zone for crisp response.
+            self.selection_autoscroll_accum = 1.0;
+        }
+        self.selection_autoscroll_last_tick = Some(now);
+
+        let steps = self.selection_autoscroll_accum.floor() as usize;
+        if steps > 0 {
+            self.selection_autoscroll_accum -= steps as f64;
+            let tab = self.active_tab_mut();
+            if let Some(pane) = tab.tree.find_pane_mut(drag_pane_id) {
+                let active_grid = pane.terminal.active_grid_mut();
+                let history_len = active_grid.scrollback.len();
+                let prev_offset = active_grid.scroll_offset;
+                if dir < 0 {
+                    active_grid.scroll_offset =
+                        active_grid.scroll_offset.saturating_add(steps).min(history_len);
+                } else {
+                    active_grid.scroll_offset = active_grid.scroll_offset.saturating_sub(steps);
+                }
+
+                if active_grid.scroll_offset != prev_offset {
+                    let abs_y = active_grid.display_row_to_abs(row_idx);
+                    active_grid.selection.update_selection(col_idx, abs_y);
+                    active_grid.damage.mark_all();
+                    self.needs_redraw = true;
+                }
+            }
+        }
+
+        Some(now + std::time::Duration::from_millis(16))
+    }
+
     fn confirm_dialog_layout(&self) -> Option<crate::renderer::ConfirmDialogLayout> {
+        let (pad_x, pad_y) = self.terminal_padding_px();
         crate::renderer::ConfirmDialogLayout::compute(
             self.window.width(),
             self.window.height(),
@@ -213,6 +368,8 @@ impl WindowState {
             self.renderer.tab_glyph_cache.cell_height,
             self.window.csd_title_bar_height(),
             self.banner_height() as u32,
+            pad_x,
+            pad_y,
         )
     }
 
@@ -1145,6 +1302,8 @@ impl WindowState {
             match button {
                 MouseButton::Left => {
                     self.is_mouse_down = true;
+                    self.last_mouse_button = 0;
+                    self.reset_selection_autoscroll();
                     if col_idx < grid_width && row_idx < grid_height {
                         let now = std::time::Instant::now();
                         let is_double_click = if let Some(last_time) = self.last_click_instant {
@@ -1223,6 +1382,7 @@ impl WindowState {
         } else {
             // ── Mouse Button Release ─────────────────────────────────────────
             self.is_mouse_down = false;
+            self.reset_selection_autoscroll();
 
             if let Some(pressed_btn) = self.pressed_csd_button.take() {
                 self.needs_redraw = true;
@@ -1590,5 +1750,164 @@ mod tests {
             std::str::from_utf8(&buf[..len_pixel_rel]).unwrap(),
             "\x1b[<0;121;341m"
         );
+    }
+
+    #[test]
+    fn test_compute_selection_autoscroll_zones_and_speed() {
+        let pane_rect = crate::app::split::PaneRect {
+            pane_id: 1,
+            x: 0.0,
+            y: 30.0,
+            width: 800.0,
+            height: 400.0,
+            padding_x: 4.0,
+            padding_y: 4.0,
+            cols: 80,
+            rows: 24,
+            cell_width: 10.0,
+            cell_height: 16.0,
+        };
+
+        // Inside normal text area -> None
+        assert_eq!(compute_selection_autoscroll(&pane_rect, 100.0), None);
+        assert_eq!(compute_selection_autoscroll(&pane_rect, 200.0), None);
+
+        // Top-left/top-right corner (clamped at pane_rect.y) -> upward (-1)
+        let top_edge = compute_selection_autoscroll(&pane_rect, 30.0).unwrap();
+        assert_eq!(top_edge.0, -1);
+        assert!(top_edge.1 >= 18.0);
+
+        // Farther above pane -> faster upward scroll
+        let far_above = compute_selection_autoscroll(&pane_rect, -20.0).unwrap();
+        assert_eq!(far_above.0, -1);
+        assert!(far_above.1 > top_edge.1);
+
+        // Bottom edge/corner -> downward (+1)
+        let bottom_edge = compute_selection_autoscroll(&pane_rect, 429.0).unwrap();
+        assert_eq!(bottom_edge.0, 1);
+        assert!(bottom_edge.1 >= 18.0);
+
+        // Farther below pane -> faster downward scroll
+        let far_below = compute_selection_autoscroll(&pane_rect, 480.0).unwrap();
+        assert_eq!(far_below.0, 1);
+        assert!(far_below.1 > bottom_edge.1);
+    }
+
+    #[test]
+    fn test_selection_autoscroll_top_and_bottom_corners() {
+        if let Ok(mut app) = App::new(CliOptions::default()) {
+            if let Ok(wid) = app.create_window(None, None, None, None) {
+                let ws = app.windows.get_mut(&wid).unwrap();
+                {
+                    let pane = ws.active_pane_mut();
+                    for i in 0..100 {
+                        pane.terminal
+                            .feed(format!("line {i:03}\r\n").as_bytes());
+                    }
+                }
+
+                let (pane_rects, _) = ws.recalculate_panes_layout(ws.active_tab_index);
+                let pane_rect = pane_rects[0];
+                let mid_x = pane_rect.center_x() as f64;
+                let mid_y = pane_rect.center_y() as f64;
+
+                // Start selection in the middle of the pane
+                ws.handle_cursor_moved((mid_x, mid_y), ModifiersState::empty());
+                ws.handle_mouse_input(
+                    ElementState::Pressed,
+                    MouseButton::Left,
+                    ModifiersState::empty(),
+                );
+                let start_y = ws.active_pane().terminal.grid.selection.start_y;
+                assert_eq!(ws.active_pane().terminal.grid.scroll_offset, 0);
+
+                // Drag to top-left corner of the pane
+                ws.handle_cursor_moved(
+                    (pane_rect.x as f64, pane_rect.y as f64),
+                    ModifiersState::empty(),
+                );
+                let t0 = std::time::Instant::now();
+                assert!(
+                    ws.tick_selection_autoscroll(t0, ModifiersState::empty())
+                        .is_some()
+                );
+                assert_eq!(ws.active_pane().terminal.grid.scroll_offset, 1);
+
+                // Advance 100ms -> should scroll further up and expand selection upward
+                let t1 = t0 + std::time::Duration::from_millis(100);
+                assert!(
+                    ws.tick_selection_autoscroll(t1, ModifiersState::empty())
+                        .is_some()
+                );
+                let scrolled_up = ws.active_pane().terminal.grid.scroll_offset;
+                assert!(scrolled_up > 1, "expected scroll_offset > 1, got {scrolled_up}");
+                assert!(ws.active_pane().terminal.grid.selection.end_y < start_y);
+
+                // Drag to bottom-right corner -> should scroll back down
+                ws.handle_cursor_moved(
+                    (
+                        (pane_rect.x + pane_rect.width - 1.0) as f64,
+                        (pane_rect.y + pane_rect.height - 1.0) as f64,
+                    ),
+                    ModifiersState::empty(),
+                );
+                let t2 = t1 + std::time::Duration::from_millis(100);
+                let _ = ws.tick_selection_autoscroll(t2, ModifiersState::empty());
+                assert!(
+                    ws.active_pane().terminal.grid.scroll_offset < scrolled_up,
+                    "expected scroll_offset to decrease when dragging to bottom corner"
+                );
+
+                // Releasing mouse button stops auto-scroll immediately
+                ws.handle_mouse_input(
+                    ElementState::Released,
+                    MouseButton::Left,
+                    ModifiersState::empty(),
+                );
+                let t3 = t2 + std::time::Duration::from_millis(50);
+                assert!(
+                    ws.tick_selection_autoscroll(t3, ModifiersState::empty())
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_selection_autoscroll_respects_mouse_reporting() {
+        if let Ok(mut app) = App::new(CliOptions::default()) {
+            if let Ok(wid) = app.create_window(None, None, None, None) {
+                let ws = app.windows.get_mut(&wid).unwrap();
+                {
+                    let pane = ws.active_pane_mut();
+                    for i in 0..80 {
+                        pane.terminal
+                            .feed(format!("line {i:03}\r\n").as_bytes());
+                    }
+                    pane.terminal.mouse_mode = 1002;
+                }
+
+                let (pane_rects, _) = ws.recalculate_panes_layout(ws.active_tab_index);
+                let pane_rect = pane_rects[0];
+                ws.handle_cursor_moved(
+                    (pane_rect.x as f64, pane_rect.y as f64),
+                    ModifiersState::empty(),
+                );
+                ws.handle_mouse_input(
+                    ElementState::Pressed,
+                    MouseButton::Left,
+                    ModifiersState::empty(),
+                );
+
+                assert!(
+                    ws.tick_selection_autoscroll(
+                        std::time::Instant::now(),
+                        ModifiersState::empty()
+                    )
+                    .is_none()
+                );
+                assert_eq!(ws.active_pane().terminal.grid.scroll_offset, 0);
+            }
+        }
     }
 }

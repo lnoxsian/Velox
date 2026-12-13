@@ -25,6 +25,8 @@ impl ConfirmDialogLayout {
         tab_ch: u32,
         csd_height: u32,
         banner_h: u32,
+        padding_x: u32,
+        padding_y: u32,
     ) -> Option<Self> {
         let cw = tab_cw.max(1);
         let ch = tab_ch.max(1);
@@ -32,19 +34,21 @@ impl ConfirmDialogLayout {
         let box_h = (ch + padding_v * 2).max(26);
         let avail_h = viewport_h
             .saturating_sub(csd_height)
-            .saturating_sub(banner_h);
-        if viewport_w < 120 || avail_h < box_h {
+            .saturating_sub(banner_h)
+            .saturating_sub(padding_y);
+        let box_w = viewport_w.saturating_sub(padding_x.saturating_mul(2));
+        if box_w < 120 || avail_h < box_h {
             return None;
         }
 
-        let box_w = viewport_w;
-        let box_x = 0u32;
+        let box_x = padding_x;
         let box_y = viewport_h
             .saturating_sub(banner_h)
+            .saturating_sub(padding_y)
             .saturating_sub(box_h);
 
         let right_pad = 10u32;
-        let use_compact = viewport_w < (cw * 28 + right_pad * 2);
+        let use_compact = box_w < (cw * 28 + right_pad * 2);
         let (yes_chars, gap_chars, no_chars) = if use_compact {
             (3u32, 1u32, 3u32) // "[Y]"  "[N]"
         } else {
@@ -54,7 +58,7 @@ impl ConfirmDialogLayout {
         let no_w = no_chars * cw;
         let gap = gap_chars * cw;
 
-        let no_x = box_w.saturating_sub(right_pad + no_w);
+        let no_x = box_x + box_w.saturating_sub(right_pad + no_w);
         let yes_x = no_x.saturating_sub(gap + yes_w);
 
         Some(Self {
@@ -1804,6 +1808,8 @@ impl CpuRenderer {
         &mut self,
         search: &crate::screen::search::SearchState,
         banner_h: u32,
+        padding_x: u32,
+        padding_y: u32,
     ) -> Option<crate::window::DamageRect> {
         if !search.is_open {
             return None;
@@ -1816,15 +1822,21 @@ impl CpuRenderer {
         let padding_v = 4u32;
         let box_h = (tab_ch + padding_v * 2).max(24);
 
-        let box_w = self.viewport_width;
-        if box_w < 100 {
+        let avail_h = self
+            .viewport_height
+            .saturating_sub(self.csd_height)
+            .saturating_sub(banner_h)
+            .saturating_sub(padding_y);
+        let box_w = self.viewport_width.saturating_sub(padding_x.saturating_mul(2));
+        if box_w < 100 || avail_h < box_h {
             return None;
         }
 
-        let box_x = 0u32;
+        let box_x = padding_x;
         let box_y = self
             .viewport_height
             .saturating_sub(banner_h)
+            .saturating_sub(padding_y)
             .saturating_sub(box_h);
 
         let bg_color = self.palette.default_bg;
@@ -1940,6 +1952,8 @@ impl CpuRenderer {
         &mut self,
         dialog: &crate::app::app::ConfirmExitDialog,
         banner_h: u32,
+        padding_x: u32,
+        padding_y: u32,
     ) -> Option<crate::window::DamageRect> {
         let tab_cw = self.tab_glyph_cache.cell_width.max(1);
         let tab_ch = self.tab_glyph_cache.cell_height.max(1);
@@ -1950,6 +1964,8 @@ impl CpuRenderer {
             tab_ch,
             self.csd_height,
             banner_h,
+            padding_x,
+            padding_y,
         )?;
 
         let (bx, by, bw, bh) = layout.box_rect;
@@ -3253,18 +3269,22 @@ mod tests {
 
     #[test]
     fn test_confirm_dialog_layout_and_render() {
-        assert!(ConfirmDialogLayout::compute(100, 100, 8, 16, 0, 0).is_none());
+        assert!(ConfirmDialogLayout::compute(100, 100, 8, 16, 0, 0, 0, 0).is_none());
 
-        let layout = ConfirmDialogLayout::compute(800, 600, 8, 16, 30, 26)
+        let layout = ConfirmDialogLayout::compute(800, 600, 8, 16, 30, 26, 8, 4)
             .expect("800x600 viewport must fit confirm bottom bar");
         let (bx, by, bw, bh) = layout.box_rect;
         let (yx, yy, yw, yh) = layout.yes_rect;
         let (nx, ny, nw, nh) = layout.no_rect;
 
-        assert_eq!(bx, 0);
-        assert_eq!(bw, 800);
+        assert_eq!(bx, 8);
+        assert_eq!(bw, 800 - 16);
         assert_eq!(bh, 26);
-        assert_eq!(by, 600 - 26 - bh, "bar must sit directly above alert banner");
+        assert_eq!(
+            by,
+            600 - 26 - 4 - bh,
+            "bar must sit above alert banner with bottom padding"
+        );
         assert!(yx >= bx && yx + yw <= bx + bw);
         assert!(nx >= bx && nx + nw <= bx + bw);
         assert!(yy >= by && yy + yh <= by + bh);
@@ -3280,9 +3300,13 @@ mod tests {
             renderer.tab_glyph_cache.cell_height,
             renderer.csd_height,
             0,
+            8,
+            4,
         )
         .expect("renderer tab glyph metrics must fit confirm bottom bar");
-        assert_eq!(expected.box_rect.1, 600 - expected.box_rect.3);
+        assert_eq!(expected.box_rect.0, 8);
+        assert_eq!(expected.box_rect.1, 600 - 4 - expected.box_rect.3);
+        assert_eq!(expected.box_rect.2, 800 - 16);
         let dialog = crate::app::app::ConfirmExitDialog {
             summary: "sleep (tab 1)".to_string(),
             selected_yes: false,
@@ -3290,12 +3314,36 @@ mod tests {
             hovered_no: false,
         };
         let dmg = renderer
-            .render_confirm_exit_dialog(&dialog, 0)
+            .render_confirm_exit_dialog(&dialog, 0, 8, 4)
             .expect("render_confirm_exit_dialog should return bottom bar damage rect");
         assert_eq!(dmg.x, expected.box_rect.0);
         assert_eq!(dmg.y, expected.box_rect.1);
         assert_eq!(dmg.width, expected.box_rect.2);
         assert_eq!(dmg.height, expected.box_rect.3);
+    }
+
+    #[test]
+    fn test_search_overlay_padding_layout() {
+        let theme = Theme::default();
+        let mut renderer = CpuRenderer::new("monospace", 14.0, 1.0, &theme, 800, 600, true, 1.0);
+        let mut search = crate::screen::search::SearchState::default();
+        search.open(1);
+
+        let expected_h = (renderer.tab_glyph_cache.cell_height.max(1) + 8).max(24);
+        let dmg = renderer
+            .render_search_overlay(&search, 0, 12, 6)
+            .expect("800x600 viewport must fit padded search bottom bar");
+        assert_eq!(dmg.x, 12);
+        assert_eq!(dmg.width, 800 - 24);
+        assert_eq!(dmg.height, expected_h);
+        assert_eq!(dmg.y, 600 - 6 - expected_h);
+
+        let dmg_with_banner = renderer
+            .render_search_overlay(&search, 26, 12, 6)
+            .expect("800x600 viewport must fit padded search bottom bar above banner");
+        assert_eq!(dmg_with_banner.x, 12);
+        assert_eq!(dmg_with_banner.width, 800 - 24);
+        assert_eq!(dmg_with_banner.y, 600 - 26 - 6 - expected_h);
     }
 
     #[test]

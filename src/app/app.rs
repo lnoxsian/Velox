@@ -191,6 +191,8 @@ pub struct WindowState {
     pub is_mouse_down: bool,
     pub mouse_down_pane_id: Option<PaneId>,
     pub last_mouse_button: u8,
+    pub selection_autoscroll_last_tick: Option<std::time::Instant>,
+    pub selection_autoscroll_accum: f64,
     pub last_click_instant: Option<std::time::Instant>,
     pub last_click_pos: (usize, usize),
     pub last_click_pane_id: Option<PaneId>,
@@ -291,6 +293,8 @@ impl WindowState {
             is_mouse_down: false,
             mouse_down_pane_id: None,
             last_mouse_button: 0,
+            selection_autoscroll_last_tick: None,
+            selection_autoscroll_accum: 0.0,
             last_click_instant: None,
             last_click_pos: (0, 0),
             last_click_pane_id: None,
@@ -675,15 +679,20 @@ impl WindowState {
             return None;
         }
 
-        let box_w = self.window.width() as f64;
+        let (pad_x, pad_y) = self.terminal_padding_px();
+        let box_w = (self.window.width().saturating_sub(pad_x.saturating_mul(2))) as f64;
         if box_w < 100.0 {
             return None;
         }
-        let box_h = self.search_height() as f64;
+        let box_h = self.search_box_height() as f64;
         let banner_h = self.banner_height() as f64;
         let win_h = self.window.height() as f64;
-        let box_x = 0.0;
-        let box_y = (win_h - banner_h - box_h).max(0.0);
+        let csd_h = self.window.csd_title_bar_height() as f64;
+        if (win_h - csd_h - banner_h - pad_y as f64) < box_h {
+            return None;
+        }
+        let box_x = pad_x as f64;
+        let box_y = (win_h - banner_h - pad_y as f64 - box_h).max(0.0);
 
         Some((box_x, box_y, box_w, box_h))
     }
@@ -856,14 +865,31 @@ impl WindowState {
     }
 
     #[inline(always)]
+    pub fn terminal_padding_px(&self) -> (u32, u32) {
+        (
+            self.padding_x.round().max(0.0) as u32,
+            self.padding_y.round().max(0.0) as u32,
+        )
+    }
+
+    #[inline(always)]
     pub fn banner_height(&self) -> f32 {
         if self.banner.is_some() { 26.0 } else { 0.0 }
     }
 
     #[inline(always)]
-    pub fn search_height(&self) -> f32 {
+    pub fn search_box_height(&self) -> f32 {
         if self.search.is_open {
             (self.renderer.tab_glyph_cache.cell_height.max(1) + 8).max(24) as f32
+        } else {
+            0.0
+        }
+    }
+
+    #[inline(always)]
+    pub fn search_height(&self) -> f32 {
+        if self.search.is_open {
+            self.search_box_height() + self.terminal_padding_px().1 as f32
         } else {
             0.0
         }
@@ -1767,7 +1793,10 @@ impl WindowState {
 
         if self.search.is_open && !pane_rects.is_empty() {
             let banner_h = self.banner_height() as u32;
-            if let Some(search_damage) = self.renderer.render_search_overlay(&self.search, banner_h)
+            let (pad_x, pad_y) = self.terminal_padding_px();
+            if let Some(search_damage) =
+                self.renderer
+                    .render_search_overlay(&self.search, banner_h, pad_x, pad_y)
             {
                 final_damage = Some(match final_damage {
                     Some(dmg) => dmg.union(search_damage),
@@ -1822,9 +1851,10 @@ impl WindowState {
 
         if let Some(ref dialog) = self.confirm_exit_dialog {
             let banner_h = self.banner_height() as u32;
+            let (pad_x, pad_y) = self.terminal_padding_px();
             if let Some(dialog_damage) = self
                 .renderer
-                .render_confirm_exit_dialog(dialog, banner_h)
+                .render_confirm_exit_dialog(dialog, banner_h, pad_x, pad_y)
             {
                 final_damage = Some(match final_damage {
                     Some(dmg) => dmg.union(dialog_damage),
@@ -2391,6 +2421,8 @@ impl App {
             is_mouse_down: false,
             mouse_down_pane_id: None,
             last_mouse_button: 0,
+            selection_autoscroll_last_tick: None,
+            selection_autoscroll_accum: 0.0,
             last_click_instant: None,
             last_click_pos: (0, 0),
             last_click_pane_id: None,
@@ -3018,6 +3050,8 @@ impl App {
                                 self.modifiers = ModifiersState::empty();
                                 ws.is_mouse_down = false;
                                 ws.mouse_down_pane_id = None;
+                                ws.selection_autoscroll_last_tick = None;
+                                ws.selection_autoscroll_accum = 0.0;
                                 ws.dragging_separator = None;
                                 ws.dragging_tab = None;
                                 ws.cursor_blink_on = true;
@@ -3193,6 +3227,11 @@ impl App {
 
                 if let Some(repeat_wake) = ws.window.next_wake_time() {
                     min_next_wake = Some(min_next_wake.map_or(repeat_wake, |t| t.min(repeat_wake)));
+                }
+
+                if let Some(autoscroll_wake) = ws.tick_selection_autoscroll(now, self.modifiers) {
+                    min_next_wake =
+                        Some(min_next_wake.map_or(autoscroll_wake, |t| t.min(autoscroll_wake)));
                 }
 
                 if ws.needs_redraw {
