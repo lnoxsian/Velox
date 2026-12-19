@@ -2918,7 +2918,7 @@ impl App {
                         }
                     }
                     let _ = ws.close_pane_in_tab(tab_id, pane_id);
-                    crate::pty::master::reap_exited_children();
+                    let _ = crate::pty::master::reap_exited_children();
                     if !ws.tabs.is_empty() {
                         ws.refresh_confirm_exit_dialog();
                     }
@@ -3353,8 +3353,7 @@ impl App {
             }
 
             // Sweep any asynchronously exiting child PIDs that finished after PtyMaster::drop
-            crate::pty::master::reap_exited_children();
-            if crate::pty::master::has_pending_reap_pids() {
+            if crate::pty::master::reap_exited_children() {
                 let reap_wake = now + std::time::Duration::from_millis(100);
                 min_next_wake = Some(min_next_wake.map_or(reap_wake, |t| t.min(reap_wake)));
             }

@@ -31,8 +31,10 @@ pub fn open(url: &str) -> std::io::Result<()> {
 /// Uses a stack-allocated `SmallVec` to avoid heap allocations for common lines.
 fn scan_raw_matches(text: &str) -> smallvec::SmallVec<[(usize, usize); 4]> {
     let bytes = text.as_bytes();
-    // Fast-exit: all supported schemes require ':' or '.'
-    if !bytes.iter().any(|&b| b == b':' || b == b'.') {
+    // Fast-exit: colon schemes require ':', and "www." requires '.'
+    let has_colon = bytes.contains(&b':');
+    let has_dot = bytes.contains(&b'.');
+    if !has_colon && !has_dot {
         return smallvec::SmallVec::new();
     }
 
@@ -42,6 +44,12 @@ fn scan_raw_matches(text: &str) -> smallvec::SmallVec<[(usize, usize); 4]> {
 
     let mut candidates: smallvec::SmallVec<[(usize, usize, usize); 8]> = smallvec::SmallVec::new();
     for (scheme_idx, scheme) in schemes.iter().enumerate() {
+        if scheme_idx < 7 && !has_colon {
+            continue;
+        }
+        if scheme_idx == 7 && !has_dot {
+            continue;
+        }
         let mut start_search = 0;
         while start_search < bytes.len() {
             while start_search < bytes.len() && !text.is_char_boundary(start_search) {
@@ -339,5 +347,14 @@ mod tests {
         let line = "https://a ".repeat(4000);
         let urls = detect(&line);
         assert_eq!(urls.len(), 4000);
+    }
+
+    #[test]
+    fn test_dot_only_prose_without_colons_matches_www_accurately() {
+        let prose = "Version 1.2.3 released. Visit www.velox.dev for notes.";
+        let urls = detect(prose);
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].2, "www.velox.dev");
+        assert!(detect("Just numbers 1.2.3 and filenames foo.rs here.").is_empty());
     }
 }

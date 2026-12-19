@@ -1,5 +1,71 @@
 use crate::window::event::{Key, KeypadKey, ModifiersState, NamedKey};
 use std::os::fd::AsRawFd;
+use std::sync::{Arc, Condvar, Mutex};
+
+struct XkbCompileState {
+    latest_gen: u64,
+    pending_job: Option<(u64, Vec<u8>)>,
+    compiled: Option<(u64, kbvm::lookup::LookupTable)>,
+    worker_active: bool,
+}
+
+struct XkbCompileWorker {
+    state: Mutex<XkbCompileState>,
+    cvar: Condvar,
+}
+
+impl XkbCompileWorker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(XkbCompileState {
+                latest_gen: 0,
+                pending_job: None,
+                compiled: None,
+                worker_active: false,
+            }),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn run_worker_loop(worker: Arc<Self>) {
+        loop {
+            let (job_gen, bytes) = {
+                let mut state = worker
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(job) = state.pending_job.take() else {
+                    state.worker_active = false;
+                    worker.cvar.notify_all();
+                    return;
+                };
+                if job.0 != state.latest_gen {
+                    continue;
+                }
+                job
+            };
+
+            let ctx = kbvm::xkb::Context::default();
+            let table = match ctx.keymap_from_bytes(kbvm::xkb::diagnostic::WriteToLog, None, &bytes)
+            {
+                Ok(keymap) => Some(keymap.to_builder().build_lookup_table()),
+                Err(e) => {
+                    log::error!("kbvm failed to compile Wayland keymap: {}", e);
+                    None
+                }
+            };
+
+            let mut state = worker
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if job_gen == state.latest_gen && state.pending_job.is_none() {
+                state.compiled = table.map(|t| (job_gen, t));
+                worker.cvar.notify_all();
+            }
+        }
+    }
+}
 
 /// Key repeat timing configuration sent by compositor.
 #[derive(Debug, Clone, Copy)]
@@ -22,7 +88,7 @@ pub struct ActiveKeyRepeat {
 /// State machine wrapping pure-Rust `kbvm` with an evdev fallback.
 pub struct XkbHandler {
     lookup_table: Option<kbvm::lookup::LookupTable>,
-    pending_compile: Option<std::thread::JoinHandle<Option<kbvm::lookup::LookupTable>>>,
+    compile_worker: Arc<XkbCompileWorker>,
     components: kbvm::Components,
 }
 
@@ -36,9 +102,19 @@ impl XkbHandler {
     pub fn new() -> Self {
         Self {
             lookup_table: None,
-            pending_compile: None,
+            compile_worker: XkbCompileWorker::new(),
             components: kbvm::Components::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn has_pending_compile(&self) -> bool {
+        let state = self
+            .compile_worker
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending_job.is_some() || state.worker_active
     }
 
     /// Compile a new keymap from the compositor's shared memory fd using pure-Rust `kbvm`.
@@ -84,30 +160,70 @@ impl XkbHandler {
 
         let bytes = mmap[..len].to_vec();
         self.lookup_table = None;
-        if let Some(prev) = self.pending_compile.take() {
-            let _ = prev.join();
+        let need_spawn = {
+            let mut state = self
+                .compile_worker
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.latest_gen = state.latest_gen.saturating_add(1);
+            let job_gen = state.latest_gen;
+            state.pending_job = Some((job_gen, bytes));
+            state.compiled = None;
+            if state.worker_active {
+                false
+            } else {
+                state.worker_active = true;
+                true
+            }
+        };
+        if need_spawn {
+            let worker = Arc::clone(&self.compile_worker);
+            if std::thread::Builder::new()
+                .name("velox-xkb".into())
+                .spawn(move || XkbCompileWorker::run_worker_loop(worker))
+                .is_err()
+            {
+                let mut state = self
+                    .compile_worker
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.worker_active = false;
+                self.compile_worker.cvar.notify_all();
+            }
         }
-        self.pending_compile = std::thread::Builder::new()
-            .name("velox-xkb".into())
-            .spawn(move || {
-                let ctx = kbvm::xkb::Context::default();
-                match ctx.keymap_from_bytes(kbvm::xkb::diagnostic::WriteToLog, None, &bytes) {
-                    Ok(keymap) => Some(keymap.to_builder().build_lookup_table()),
-                    Err(e) => {
-                        log::error!("kbvm failed to compile Wayland keymap: {}", e);
-                        None
-                    }
-                }
-            })
-            .ok();
     }
 
     #[inline]
     fn ensure_lookup_table(&mut self) {
-        if let Some(handle) = self.pending_compile.take()
-            && let Ok(Some(table)) = handle.join()
-        {
-            self.lookup_table = Some(table);
+        if self.lookup_table.is_some() {
+            return;
+        }
+        let mut state = self
+            .compile_worker
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.latest_gen == 0 {
+            return;
+        }
+        loop {
+            if let Some((compiled_gen, _)) = &state.compiled
+                && *compiled_gen == state.latest_gen
+                && let Some((_, table)) = state.compiled.take()
+            {
+                self.lookup_table = Some(table);
+                return;
+            }
+            if !state.worker_active && state.pending_job.is_none() {
+                return;
+            }
+            state = self
+                .compile_worker
+                .cvar
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
@@ -743,10 +859,51 @@ xkb_keymap {
 
         // Requesting 1024 bytes from a 5-byte file must be rejected cleanly without SIGBUS
         handler.update_keymap(&owned, 1024);
-        assert!(handler.pending_compile.is_none());
+        assert!(!handler.has_pending_compile());
 
         // Oversized (> 16 MiB) must be rejected cleanly
         handler.update_keymap(&owned, 32 * 1024 * 1024);
-        assert!(handler.pending_compile.is_none());
+        assert!(!handler.has_pending_compile());
+    }
+
+    #[test]
+    fn test_consecutive_update_keymap_supersedes_without_blocking_and_uses_latest() {
+        use std::io::Write;
+        use std::os::fd::{FromRawFd, IntoRawFd};
+
+        const KM_X: &str = r#"xkb_keymap {
+            xkb_keycodes "evdev" { <AD01> = 24; };
+            xkb_types "complete" {
+                type "ALPHABETIC" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Caps"; };
+            };
+            xkb_compatibility "complete" {};
+            xkb_symbols "pc" { key <AD01> { type = "ALPHABETIC", symbols[Group1] = [ x, X ] }; };
+        };"#;
+        const KM_Q: &str = r#"xkb_keymap {
+            xkb_keycodes "evdev" { <AD01> = 24; };
+            xkb_types "complete" {
+                type "ALPHABETIC" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Caps"; };
+            };
+            xkb_compatibility "complete" {};
+            xkb_symbols "pc" { key <AD01> { type = "ALPHABETIC", symbols[Group1] = [ q, Q ] }; };
+        };"#;
+
+        let make_fd = |data: &[u8]| {
+            let mut tmp = tempfile::tempfile().unwrap();
+            tmp.write_all(data).unwrap();
+            tmp.flush().unwrap();
+            unsafe { std::os::fd::OwnedFd::from_raw_fd(tmp.into_raw_fd()) }
+        };
+
+        let fd1 = make_fd(KM_X.as_bytes());
+        let fd2 = make_fd(KM_Q.as_bytes());
+
+        let mut handler = XkbHandler::new();
+        handler.update_keymap(&fd1, KM_X.len() as u32);
+        handler.update_keymap(&fd2, KM_Q.len() as u32);
+
+        let (key, text, _, _) = handler.translate_key(16, ModifiersState::empty());
+        assert_eq!(key, Some(Key::Character("q".to_string())));
+        assert_eq!(text, Some("q".to_string()));
     }
 }

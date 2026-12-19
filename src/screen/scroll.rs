@@ -9,7 +9,7 @@ impl Grid {
         if self.selection.active
             || self.active_prompt_start_abs_row.is_some()
             || self.resize_anchor_abs_row.is_some()
-            || !self.hyperlinks.rows.is_empty()
+            || !self.hyperlinks.is_empty()
         {
             let prev_len = self.scrollback.len();
             self.scrollback.push_line(&self.cells[start..end], wrapped);

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+const REBASE_THRESHOLD: usize = 1_000_000;
+
 /// An explicit OSC 8 hyperlink definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hyperlink {
@@ -17,15 +19,109 @@ pub struct HyperlinkSpan {
 }
 
 /// Sparse, row-indexed storage for explicit OSC 8 hyperlinks.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Stored keys are offset by `base_row` so `shift_up` runs in O(evicted) amortized time.
+#[derive(Debug, Clone, Default)]
 pub struct HyperlinkStore {
-    pub rows: BTreeMap<usize, Vec<HyperlinkSpan>>,
+    rows: BTreeMap<usize, Vec<HyperlinkSpan>>,
+    base_row: usize,
 }
+
+impl PartialEq for HyperlinkStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows.len() == other.rows.len()
+            && self
+                .rows
+                .iter()
+                .zip(other.rows.iter())
+                .all(|((ka, va), (kb, vb))| {
+                    ka.saturating_sub(self.base_row) == kb.saturating_sub(other.base_row)
+                        && va == vb
+                })
+    }
+}
+
+impl Eq for HyperlinkStore {}
 
 impl HyperlinkStore {
     pub fn new() -> Self {
         Self {
             rows: BTreeMap::new(),
+            base_row: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[inline]
+    pub fn contains_row(&self, abs_row: usize) -> bool {
+        self.base_row
+            .checked_add(abs_row)
+            .is_some_and(|k| self.rows.contains_key(&k))
+    }
+
+    #[inline]
+    pub fn row_spans(&self, abs_row: usize) -> Option<&[HyperlinkSpan]> {
+        let key = self.base_row.checked_add(abs_row)?;
+        self.rows.get(&key).map(|v| v.as_slice())
+    }
+
+    #[inline]
+    fn same_link(a: &Hyperlink, b: &Hyperlink) -> bool {
+        a.url == b.url && a.id == b.id
+    }
+
+    fn rebase(&mut self) {
+        if self.base_row == 0 {
+            return;
+        }
+        let base = self.base_row;
+        self.base_row = 0;
+        let old = std::mem::take(&mut self.rows);
+        for (row, spans) in old {
+            if let Some(shifted) = row.checked_sub(base) {
+                self.rows.insert(shifted, spans);
+            }
+        }
+    }
+
+    #[inline]
+    fn raw_key(&mut self, abs_row: usize) -> usize {
+        if self.base_row.checked_add(abs_row).is_none() {
+            self.rebase();
+        }
+        self.base_row + abs_row
+    }
+
+    fn remove_cell_at(
+        spans: &mut Vec<HyperlinkSpan>,
+        idx: usize,
+        col: usize,
+        next_col: usize,
+    ) {
+        let old_start = spans[idx].start_col;
+        let old_end = spans[idx].end_col;
+        if col == old_start {
+            spans[idx].start_col = next_col;
+            if spans[idx].start_col >= spans[idx].end_col {
+                spans.remove(idx);
+            }
+        } else if next_col == old_end {
+            spans[idx].end_col = col;
+        } else {
+            // Only clone Arc<Hyperlink> when splitting an interior span into two halves
+            let old_link = spans[idx].link.clone();
+            spans[idx].end_col = col;
+            spans.insert(
+                idx + 1,
+                HyperlinkSpan {
+                    start_col: next_col,
+                    end_col: old_end,
+                    link: old_link,
+                },
+            );
         }
     }
 
@@ -34,127 +130,151 @@ impl HyperlinkStore {
         let Some(next_col) = col.checked_add(1) else {
             return;
         };
-        let spans = self.rows.entry(abs_row).or_default();
+        let key = self.raw_key(abs_row);
+        let spans = self.rows.entry(key).or_default();
 
-        // Fast path: extend the latest span if contiguous and identical
-        if let Some(last) = spans.last_mut()
-            && last.end_col == col
-            && last.link.url == link.url
-            && last.link.id == link.id
-        {
-            last.end_col = next_col;
-            return;
-        }
-
-        // If an existing span already covers this column with the same link, nothing to change
-        if spans.iter().any(|s| {
-            col >= s.start_col
-                && col < s.end_col
-                && s.link.url == link.url
-                && s.link.id == link.id
-        }) {
-            return;
-        }
-
-        Self::remove_cell_from_spans(spans, col);
-
-        if let Some(last) = spans.last_mut()
-            && last.end_col == col
-            && last.link.url == link.url
-            && last.link.id == link.id
-        {
-            last.end_col = next_col;
-            return;
-        }
-
-        spans.push(HyperlinkSpan {
-            start_col: col,
-            end_col: next_col,
-            link,
-        });
-    }
-
-    fn remove_cell_from_spans(spans: &mut Vec<HyperlinkSpan>, col: usize) {
-        let Some(next_col) = col.checked_add(1) else {
-            return;
-        };
-        let mut i = 0;
-        while i < spans.len() {
-            if col >= spans[i].start_col && col < spans[i].end_col {
-                let old_end = spans[i].end_col;
-                let old_start = spans[i].start_col;
-                let old_link = spans[i].link.clone();
-
-                if col == old_start {
-                    spans[i].start_col = next_col;
-                    if spans[i].start_col >= spans[i].end_col {
-                        spans.remove(i);
-                        continue;
-                    }
-                } else if next_col == old_end {
-                    spans[i].end_col = col;
-                } else {
-                    // Split span into two halves around the removed column
-                    spans[i].end_col = col;
-                    spans.insert(
-                        i + 1,
-                        HyperlinkSpan {
-                            start_col: next_col,
-                            end_col: old_end,
-                            link: old_link,
-                        },
-                    );
-                    i += 1;
-                }
+        if let Some(last) = spans.last_mut() {
+            if last.end_col == col && Self::same_link(&last.link, &link) {
+                last.end_col = next_col;
+                return;
             }
-            i += 1;
+            if last.end_col < col {
+                spans.push(HyperlinkSpan {
+                    start_col: col,
+                    end_col: next_col,
+                    link,
+                });
+                return;
+            }
+        } else {
+            spans.push(HyperlinkSpan {
+                start_col: col,
+                end_col: next_col,
+                link,
+            });
+            return;
+        }
+
+        let idx = spans.partition_point(|s| s.end_col <= col);
+        if idx < spans.len() && col >= spans[idx].start_col {
+            if Self::same_link(&spans[idx].link, &link) {
+                return;
+            }
+            Self::remove_cell_at(spans, idx, col, next_col);
+        }
+
+        let ins = spans.partition_point(|s| s.start_col < col);
+        let merge_left = ins > 0
+            && spans[ins - 1].end_col == col
+            && Self::same_link(&spans[ins - 1].link, &link);
+        let merge_right = ins < spans.len()
+            && spans[ins].start_col == next_col
+            && Self::same_link(&spans[ins].link, &link);
+
+        match (merge_left, merge_right) {
+            (true, true) => {
+                let right_end = spans[ins].end_col;
+                spans[ins - 1].end_col = right_end;
+                spans.remove(ins);
+            }
+            (true, false) => {
+                spans[ins - 1].end_col = next_col;
+            }
+            (false, true) => {
+                spans[ins].start_col = col;
+            }
+            (false, false) => {
+                spans.insert(
+                    ins,
+                    HyperlinkSpan {
+                        start_col: col,
+                        end_col: next_col,
+                        link,
+                    },
+                );
+            }
         }
     }
 
     /// Remove any explicit hyperlink at `(abs_row, col)` if a cell is overwritten without a link.
     pub fn remove_cell(&mut self, abs_row: usize, col: usize) {
-        if let Some(spans) = self.rows.get_mut(&abs_row) {
-            Self::remove_cell_from_spans(spans, col);
-            if spans.is_empty() {
-                self.rows.remove(&abs_row);
+        let Some(next_col) = col.checked_add(1) else {
+            return;
+        };
+        let Some(key) = self.base_row.checked_add(abs_row) else {
+            return;
+        };
+        if let Some(spans) = self.rows.get_mut(&key) {
+            let idx = spans.partition_point(|s| s.end_col <= col);
+            if idx < spans.len() && col >= spans[idx].start_col {
+                Self::remove_cell_at(spans, idx, col, next_col);
+                if spans.is_empty() {
+                    self.rows.remove(&key);
+                    if self.rows.is_empty() {
+                        self.base_row = 0;
+                    }
+                }
             }
         }
     }
 
     /// Retrieve the explicit hyperlink at `(abs_row, col)` if one exists.
     pub fn get(&self, abs_row: usize, col: usize) -> Option<Arc<Hyperlink>> {
-        let spans = self.rows.get(&abs_row)?;
-        for span in spans {
-            if col >= span.start_col && col < span.end_col {
-                return Some(span.link.clone());
-            }
-        }
-        None
+        let key = self.base_row.checked_add(abs_row)?;
+        let spans = self.rows.get(&key)?;
+        let idx = spans.partition_point(|s| s.end_col <= col);
+        let span = spans.get(idx)?;
+        (col >= span.start_col).then(|| span.link.clone())
     }
 
     /// Prune history rows older than `min_abs_row` when scrollback evicts lines.
     pub fn prune_before(&mut self, min_abs_row: usize) {
-        if min_abs_row > 0 {
-            self.rows.retain(|&abs_row, _| abs_row >= min_abs_row);
+        if min_abs_row == 0 || self.rows.is_empty() {
+            return;
+        }
+        let cutoff = self.base_row.saturating_add(min_abs_row);
+        while let Some((&k, _)) = self.rows.first_key_value() {
+            if k < cutoff {
+                self.rows.pop_first();
+            } else {
+                break;
+            }
+        }
+        if self.rows.is_empty() {
+            self.base_row = 0;
         }
     }
 
     /// Prunes rows `< evicted` and shifts surviving row keys down by `evicted` on scrollback eviction.
     pub fn shift_up(&mut self, evicted: usize) {
         if evicted == 0 || self.rows.is_empty() {
+            if self.rows.is_empty() {
+                self.base_row = 0;
+            }
             return;
         }
-        let old = std::mem::take(&mut self.rows);
-        for (row, spans) in old {
-            if row >= evicted {
-                self.rows.insert(row - evicted, spans);
+        if self.base_row.checked_add(evicted).is_none() {
+            self.rebase();
+        }
+        self.base_row = self.base_row.saturating_add(evicted);
+        while let Some((&k, _)) = self.rows.first_key_value() {
+            if k < self.base_row {
+                self.rows.pop_first();
+            } else {
+                break;
             }
+        }
+        if self.rows.is_empty() {
+            self.base_row = 0;
+        } else if self.base_row >= REBASE_THRESHOLD {
+            self.rebase();
         }
     }
 
     /// Clear all stored hyperlinks.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.base_row = 0;
     }
 }
 
@@ -280,12 +400,45 @@ mod tests {
         assert_eq!(store.get(0, 0).unwrap().id, "49");
         assert_eq!(store.get(0, 1).as_deref(), Some(&*link_b));
         assert_eq!(store.get(0, 2).as_deref(), Some(&*link_a));
-        assert_eq!(store.rows.get(&0).unwrap().len(), 3);
+        assert_eq!(store.row_spans(0).unwrap().len(), 3);
 
         // Shift up by 1 evicts row 0 and shifts row 5 -> row 4
         store.insert(5, 0, link_b.clone());
         store.shift_up(1);
         assert_eq!(store.get(0, 0), None);
         assert_eq!(store.get(4, 0).as_deref(), Some(&*link_b));
+    }
+
+    #[test]
+    fn test_hyperlink_store_shift_up_rebase_and_coalesce() {
+        let mut store = HyperlinkStore::new();
+        let link_a = Arc::new(Hyperlink {
+            id: "a".to_string(),
+            url: "https://a.example".to_string(),
+        });
+        let link_b = Arc::new(Hyperlink {
+            id: "b".to_string(),
+            url: "https://b.example".to_string(),
+        });
+
+        // Build [0..5) A, punch middle col 2 with B, then restore col 2 with A -> coalesces back to 1 span
+        for col in 0..5 {
+            store.insert(0, col, link_a.clone());
+        }
+        store.insert(0, 2, link_b);
+        assert_eq!(store.row_spans(0).unwrap().len(), 3);
+        store.insert(0, 2, link_a.clone());
+        assert_eq!(store.row_spans(0).unwrap().len(), 1);
+        assert_eq!(store.row_spans(0).unwrap()[0].start_col, 0);
+        assert_eq!(store.row_spans(0).unwrap()[0].end_col, 5);
+
+        // Crossing REBASE_THRESHOLD must keep surviving logical keys intact
+        let target_row = REBASE_THRESHOLD + 42;
+        store.insert(target_row, 1, link_a.clone());
+        store.shift_up(REBASE_THRESHOLD + 10);
+        assert!(!store.contains_row(0));
+        assert!(store.contains_row(32));
+        assert_eq!(store.get(32, 1).as_deref(), Some(&*link_a));
+        assert_eq!(store.base_row, 0);
     }
 }

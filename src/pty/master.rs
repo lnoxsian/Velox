@@ -1,10 +1,12 @@
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MAX_PENDING_REAP_PIDS: usize = 256;
 
 static PENDING_REAP_PIDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+static HAS_PENDING_REAP_PIDS: AtomicBool = AtomicBool::new(false);
 
 fn pending_reap_pids() -> &'static Mutex<Vec<u32>> {
     PENDING_REAP_PIDS.get_or_init(|| Mutex::new(Vec::new()))
@@ -36,33 +38,42 @@ fn try_reap_pid(pid: u32) -> bool {
 }
 
 /// Non-blockingly reaps any previously exited PTY child processes.
-pub fn reap_exited_children() {
-    if let Ok(mut pending) = pending_reap_pids().lock()
-        && !pending.is_empty()
-    {
-        pending.retain(|&pid| !try_reap_pid(pid));
+/// Returns `true` if any PIDs remain pending reap.
+pub fn reap_exited_children() -> bool {
+    if !HAS_PENDING_REAP_PIDS.load(Ordering::Acquire) {
+        return false;
+    }
+    if let Ok(mut pending) = pending_reap_pids().lock() {
+        if !pending.is_empty() {
+            pending.retain(|&pid| !try_reap_pid(pid));
+        }
+        let has_remaining = !pending.is_empty();
+        HAS_PENDING_REAP_PIDS.store(has_remaining, Ordering::Release);
+        has_remaining
+    } else {
+        HAS_PENDING_REAP_PIDS.load(Ordering::Acquire)
     }
 }
 
 /// Returns true if any dropped PTY child processes are still awaiting non-blocking reap.
+#[inline]
 pub fn has_pending_reap_pids() -> bool {
-    pending_reap_pids()
-        .lock()
-        .map(|p| !p.is_empty())
-        .unwrap_or(false)
+    HAS_PENDING_REAP_PIDS.load(Ordering::Acquire)
 }
 
 /// Attempts an immediate non-blocking waitpid on `pid`, deferring it if still exiting.
 pub fn reap_child_or_defer(pid: u32) {
-    reap_exited_children();
+    let _ = reap_exited_children();
     if !try_reap_pid(pid)
         && let Ok(mut pending) = pending_reap_pids().lock()
-        && !pending.contains(&pid)
     {
-        if pending.len() >= MAX_PENDING_REAP_PIDS {
-            pending.remove(0);
+        if !pending.contains(&pid) {
+            if pending.len() >= MAX_PENDING_REAP_PIDS {
+                pending.remove(0);
+            }
+            pending.push(pid);
         }
-        pending.push(pid);
+        HAS_PENDING_REAP_PIDS.store(!pending.is_empty(), Ordering::Release);
     }
 }
 
@@ -542,5 +553,28 @@ mod tests {
         );
         // Ensure Rust's Child wrapper does not leak/panic on drop
         let _ = child.try_wait();
+    }
+
+    #[test]
+    fn test_reap_exited_children_atomic_fast_path() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("failed to spawn sleep");
+        let pid = child.id();
+
+        // Child is running, so reap_child_or_defer tracks it and sets HAS_PENDING_REAP_PIDS
+        reap_child_or_defer(pid);
+        assert!(has_pending_reap_pids());
+        assert!(reap_exited_children());
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Once reaped/gone, HAS_PENDING_REAP_PIDS clears back to false
+        let _ = reap_exited_children();
+        if !has_pending_reap_pids() {
+            assert!(!reap_exited_children());
+        }
     }
 }

@@ -439,7 +439,7 @@ impl ShmPoolBacking {
         }
         guard.fd = fd;
 
-        if let Err(err) = allocate_shm_fd(fd, alloc_bytes) {
+        if let Err(err) = allocate_shm_fd(fd, 0, alloc_bytes) {
             return Err(WaylandBufferError::Ftruncate {
                 size: alloc_bytes,
                 source: err,
@@ -495,7 +495,11 @@ impl ShmPoolBacking {
         let i32_alloc = i32::try_from(alloc_bytes)
             .map_err(|_| WaylandBufferError::ProtocolLimitExceeded("pool size exceeds i32::MAX"))?;
 
-        if let Err(err) = allocate_shm_fd(self.fd, alloc_bytes) {
+        if let Err(err) = allocate_shm_fd(
+            self.fd,
+            self.capacity_bytes,
+            alloc_bytes.saturating_sub(self.capacity_bytes),
+        ) {
             return Err(WaylandBufferError::Ftruncate {
                 size: alloc_bytes,
                 source: err,
@@ -555,11 +559,16 @@ impl Drop for ShmPoolBacking {
     }
 }
 
-fn allocate_shm_fd(fd: RawFd, alloc_bytes: usize) -> Result<(), std::io::Error> {
+fn allocate_shm_fd(fd: RawFd, offset: usize, len: usize) -> Result<(), std::io::Error> {
+    if len == 0 {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     {
         let rc = loop {
-            let r = unsafe { libc::posix_fallocate(fd, 0, alloc_bytes as libc::off_t) };
+            let r = unsafe {
+                libc::posix_fallocate(fd, offset as libc::off_t, len as libc::off_t)
+            };
             if r != libc::EINTR {
                 break r;
             }
@@ -571,7 +580,8 @@ fn allocate_shm_fd(fd: RawFd, alloc_bytes: usize) -> Result<(), std::io::Error> 
             return Err(std::io::Error::from_raw_os_error(rc));
         }
     }
-    let trunc_res = unsafe { libc::ftruncate(fd, alloc_bytes as libc::off_t) };
+    let total_size = offset.saturating_add(len);
+    let trunc_res = unsafe { libc::ftruncate(fd, total_size as libc::off_t) };
     if trunc_res < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -818,5 +828,16 @@ mod tests {
             }
         }
         assert_eq!(pool.retired_count(), MAX_RETIRED_BUFFERS);
+    }
+
+    #[test]
+    fn test_allocate_shm_fd_tail_extension_preserves_full_size() {
+        use std::os::unix::io::AsRawFd;
+        let file = tempfile::tempfile().unwrap();
+        let fd = file.as_raw_fd();
+        allocate_shm_fd(fd, 0, 4096).unwrap();
+        allocate_shm_fd(fd, 4096, 8192).unwrap();
+        let meta = file.metadata().unwrap();
+        assert_eq!(meta.len(), 12288);
     }
 }

@@ -1,7 +1,8 @@
 use crate::font::storage::{FontStorage, create_font_arc};
 use ab_glyph::{Font, FontArc};
+use ahash::AHashSet;
 use fontdb::Database;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -75,10 +76,10 @@ impl FallbackFont {
 
 pub struct FallbackManager {
     db: Option<Arc<Database>>,
-    loaded_paths: HashSet<PathBuf>,
-    non_color_faces: HashSet<(PathBuf, u32)>,
+    loaded_paths: AHashSet<PathBuf>,
+    non_color_faces: AHashSet<(PathBuf, u32)>,
     pub fallbacks: Vec<FallbackFont>,
-    missing_chars: HashSet<char>,
+    missing_chars: AHashSet<char>,
     missing_chars_order: VecDeque<char>,
     usage_counter: u64,
     pub resident_bytes: usize,
@@ -123,10 +124,10 @@ impl FallbackManager {
     pub fn new() -> Self {
         Self {
             db: None,
-            loaded_paths: HashSet::new(),
-            non_color_faces: HashSet::new(),
+            loaded_paths: AHashSet::new(),
+            non_color_faces: AHashSet::new(),
             fallbacks: Vec::new(),
-            missing_chars: HashSet::new(),
+            missing_chars: AHashSet::new(),
             missing_chars_order: VecDeque::new(),
             usage_counter: 0,
             resident_bytes: 0,
@@ -140,10 +141,10 @@ impl FallbackManager {
     pub fn with_database(db: Database) -> Self {
         Self {
             db: Some(Arc::new(db)),
-            loaded_paths: HashSet::new(),
-            non_color_faces: HashSet::new(),
+            loaded_paths: AHashSet::new(),
+            non_color_faces: AHashSet::new(),
             fallbacks: Vec::new(),
-            missing_chars: HashSet::new(),
+            missing_chars: AHashSet::new(),
             missing_chars_order: VecDeque::new(),
             usage_counter: 0,
             resident_bytes: 0,
@@ -157,10 +158,10 @@ impl FallbackManager {
     pub fn with_shared_database(db: Arc<Database>) -> Self {
         Self {
             db: Some(db),
-            loaded_paths: HashSet::new(),
-            non_color_faces: HashSet::new(),
+            loaded_paths: AHashSet::new(),
+            non_color_faces: AHashSet::new(),
             fallbacks: Vec::new(),
-            missing_chars: HashSet::new(),
+            missing_chars: AHashSet::new(),
             missing_chars_order: VecDeque::new(),
             usage_counter: 0,
             resident_bytes: 0,

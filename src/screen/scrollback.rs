@@ -2115,18 +2115,13 @@ impl Scrollback {
             }
 
             if in_flight_len > 0 && clamped_end >= total_disk && start_idx < pending_base {
-                let mut bases = Vec::with_capacity(storage.in_flight_chunks.len());
-                let mut base = total_disk;
-                for inf in &storage.in_flight_chunks {
-                    bases.push(base);
-                    base = base.saturating_add(inf.chunk.len());
-                }
-                for (inf, inf_base) in storage.in_flight_chunks.iter().zip(bases).rev() {
+                let mut inf_end = pending_base;
+                for inf in storage.in_flight_chunks.iter().rev() {
                     let len = inf.chunk.len();
                     if len == 0 {
                         continue;
                     }
-                    let inf_end = inf_base.saturating_add(len);
+                    let inf_base = inf_end.saturating_sub(len);
                     if clamped_end >= inf_base && start_idx < inf_end {
                         let r_start = start_idx.saturating_sub(inf_base);
                         let r_end = (clamped_end - inf_base).min(len - 1);
@@ -2137,6 +2132,10 @@ impl Scrollback {
                                 return;
                             }
                         }
+                    }
+                    inf_end = inf_base;
+                    if inf_end <= start_idx {
+                        break;
                     }
                 }
             }
@@ -2683,5 +2682,29 @@ mod tests {
         assert_eq!(target_slice[0].character, 'A');
         assert_eq!(target_slice[1].character, 'B');
         assert_eq!(target_slice[2].character, ' ');
+    }
+
+    #[test]
+    fn test_for_each_row_with_wrapped_rev_covers_hot_pending_and_disk_in_order() {
+        let mut sb = Scrollback::new(0, true);
+        for i in 0..600u32 {
+            let ch = char::from_u32(('A' as u32) + (i % 26)).unwrap();
+            sb.push_line(&[make_test_cell(ch, 255)], i % 2 == 1);
+        }
+        let mut seen = Vec::new();
+        sb.for_each_row_with_wrapped_rev(500, 599, |idx, cells, wrapped| {
+            seen.push((idx, cells[0].character, wrapped));
+            true
+        });
+        assert_eq!(seen.len(), 100);
+        assert_eq!(seen[0].0, 599);
+        assert_eq!(seen[99].0, 500);
+        for (pos, &(idx, ch, wrapped)) in seen.iter().enumerate() {
+            let expected_idx = 599 - pos;
+            let expected_ch = char::from_u32(('A' as u32) + (expected_idx as u32 % 26)).unwrap();
+            assert_eq!(idx, expected_idx);
+            assert_eq!(ch, expected_ch);
+            assert_eq!(wrapped, expected_idx % 2 == 1);
+        }
     }
 }

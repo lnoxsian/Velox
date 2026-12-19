@@ -817,7 +817,7 @@ impl Grid {
         if let Some(ref link) = self.current_hyperlink {
             let abs_row = self.scrollback.len() + self.cursor.y;
             self.hyperlinks.insert(abs_row, self.cursor.x, link.clone());
-        } else if !self.hyperlinks.rows.is_empty() {
+        } else if !self.hyperlinks.is_empty() {
             let abs_row = self.scrollback.len() + self.cursor.y;
             self.hyperlinks.remove_cell(abs_row, self.cursor.x);
         }
@@ -890,7 +890,7 @@ impl Grid {
             return;
         }
 
-        let has_hyperlinks = !self.hyperlinks.rows.is_empty();
+        let has_hyperlinks = !self.hyperlinks.is_empty();
         let has_current_link = self.current_hyperlink.is_some();
 
         let template_cell = Cell {
@@ -979,7 +979,7 @@ impl Grid {
                 }
             } else if has_hyperlinks {
                 let abs_row = self.scrollback.len() + self.cursor.y;
-                if self.hyperlinks.rows.contains_key(&abs_row) {
+                if self.hyperlinks.contains_row(abs_row) {
                     for col in self.cursor.x..self.cursor.x + chunk_len {
                         self.hyperlinks.remove_cell(abs_row, col);
                     }
@@ -1115,7 +1115,7 @@ impl Grid {
                 self.hyperlinks.insert(abs_row, self.cursor.x, link.clone());
                 self.hyperlinks
                     .insert(abs_row, self.cursor.x + 1, link.clone());
-            } else if !self.hyperlinks.rows.is_empty() {
+            } else if !self.hyperlinks.is_empty() {
                 let abs_row = self.scrollback.len() + self.cursor.y;
                 self.hyperlinks.remove_cell(abs_row, self.cursor.x);
                 self.hyperlinks.remove_cell(abs_row, self.cursor.x + 1);
@@ -1152,7 +1152,7 @@ impl Grid {
             if let Some(ref link) = self.current_hyperlink {
                 let abs_row = self.scrollback.len() + self.cursor.y;
                 self.hyperlinks.insert(abs_row, self.cursor.x, link.clone());
-            } else if !self.hyperlinks.rows.is_empty() {
+            } else if !self.hyperlinks.is_empty() {
                 let abs_row = self.scrollback.len() + self.cursor.y;
                 self.hyperlinks.remove_cell(abs_row, self.cursor.x);
             }
