@@ -9,6 +9,7 @@ impl Grid {
         if self.selection.active
             || self.active_prompt_start_abs_row.is_some()
             || self.resize_anchor_abs_row.is_some()
+            || !self.hyperlinks.rows.is_empty()
         {
             let prev_len = self.scrollback.len();
             self.scrollback.push_line(&self.cells[start..end], wrapped);
@@ -30,6 +31,7 @@ impl Grid {
                 if let Some(a) = self.resize_anchor_abs_row {
                     self.resize_anchor_abs_row = a.checked_sub(evicted);
                 }
+                self.hyperlinks.shift_up(evicted);
             }
         } else {
             self.scrollback.push_line(&self.cells[start..end], wrapped);

@@ -1,3 +1,18 @@
+pub const MAX_FRAMEBUFFER_DIMENSION: u32 = 16_384;
+pub const MAX_FRAMEBUFFER_BYTES: usize = 256 * 1024 * 1024;
+
+#[inline]
+fn clamp_framebuffer_dimensions(width: u32, height: u32) -> (u32, u32, usize) {
+    let w = width.clamp(1, MAX_FRAMEBUFFER_DIMENSION);
+    let max_h_for_bytes =
+        ((MAX_FRAMEBUFFER_BYTES / std::mem::size_of::<u32>()) / w as usize).max(1);
+    let h = height
+        .clamp(1, MAX_FRAMEBUFFER_DIMENSION)
+        .min(max_h_for_bytes.min(u32::MAX as usize) as u32);
+    let len = (w as usize).saturating_mul(h as usize);
+    (w, h, len)
+}
+
 /// A persistent, CPU-resident 32-bit linear pixel framebuffer (`0x00RRGGBB`).
 #[derive(Debug, Clone)]
 pub struct Framebuffer {
@@ -9,11 +24,7 @@ pub struct Framebuffer {
 
 impl Framebuffer {
     pub fn new(width: u32, height: u32) -> Self {
-        let w = width.max(1);
-        let h = height.max(1);
-        let len = (w as usize)
-            .checked_mul(h as usize)
-            .expect("framebuffer dimensions too large");
+        let (w, h, len) = clamp_framebuffer_dimensions(width, height);
         Self {
             pixels: vec![0; len],
             width: w,
@@ -24,17 +35,12 @@ impl Framebuffer {
 
     /// Resize the persistent framebuffer if dimensions change. Returns `true` if dimensions changed.
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
-        let w = width.max(1);
-        let h = height.max(1);
+        let (w, h, pixel_count) = clamp_framebuffer_dimensions(width, height);
         if self.width == w && self.height == h {
             return false;
         }
 
         crate::diagnostics::ResizeStats::record_framebuffer_resize();
-
-        let pixel_count = (w as usize)
-            .checked_mul(h as usize)
-            .expect("framebuffer dimensions are too large");
 
         if self.pixels.len() < pixel_count {
             crate::diagnostics::ResizeStats::record_framebuffer_growth();
@@ -94,13 +100,17 @@ impl Framebuffer {
         if x >= self.width || y >= self.height || w == 0 || h == 0 {
             return;
         }
-        let x_end = (x + w).min(self.width) as usize;
-        let y_end = (y + h).min(self.height) as usize;
+        let x_end = x.saturating_add(w).min(self.width) as usize;
+        let y_end = y.saturating_add(h).min(self.height) as usize;
         let x_start = x as usize;
+        let y_start = y as usize;
+        if x_end <= x_start || y_end <= y_start {
+            return;
+        }
         let stride = self.stride;
 
         if x_start == 0 && x_end == stride {
-            let start = (y as usize) * stride;
+            let start = y_start * stride;
             let end = y_end * stride;
             if end <= self.pixels.len() {
                 self.pixels[start..end].fill(color);
@@ -108,7 +118,12 @@ impl Framebuffer {
             return;
         }
 
-        let total_needed = (y_end - 1) * stride + x_end;
+        let Some(total_needed) = (y_end - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(x_end))
+        else {
+            return;
+        };
         if total_needed > self.pixels.len() {
             return;
         }
@@ -156,17 +171,17 @@ impl Framebuffer {
 
         let stride = self.stride;
         let dst_start = (top_px as usize) * stride;
-        let src_start = ((top_px + lines_px).min(bottom_px) as usize) * stride;
+        let src_start = (top_px.saturating_add(lines_px).min(bottom_px) as usize) * stride;
         let src_end = (bottom_px as usize) * stride;
 
-        if src_start < src_end {
+        if src_start < src_end && src_end <= self.pixels.len() {
             self.pixels.copy_within(src_start..src_end, dst_start);
         }
 
         // Fill newly exposed rows at the bottom
         let fill_start = (bottom_px.saturating_sub(lines_px).max(top_px) as usize) * stride;
         let fill_end = (bottom_px as usize) * stride;
-        if fill_start < fill_end {
+        if fill_start < fill_end && fill_end <= self.pixels.len() {
             self.pixels[fill_start..fill_end].fill(fill_color);
         }
     }
@@ -186,16 +201,18 @@ impl Framebuffer {
         let stride = self.stride;
         let src_start = (top_px as usize) * stride;
         let src_end = (bottom_px.saturating_sub(lines_px).max(top_px) as usize) * stride;
-        let dst_start = ((top_px + lines_px).min(bottom_px) as usize) * stride;
+        let dst_start = (top_px.saturating_add(lines_px).min(bottom_px) as usize) * stride;
 
-        if src_start < src_end {
+        if src_start < src_end
+            && dst_start + (src_end - src_start) <= self.pixels.len()
+        {
             self.pixels.copy_within(src_start..src_end, dst_start);
         }
 
         // Fill newly exposed rows at the top
         let fill_start = (top_px as usize) * stride;
-        let fill_end = ((top_px + lines_px).min(bottom_px) as usize) * stride;
-        if fill_start < fill_end {
+        let fill_end = (top_px.saturating_add(lines_px).min(bottom_px) as usize) * stride;
+        if fill_start < fill_end && fill_end <= self.pixels.len() {
             self.pixels[fill_start..fill_end].fill(fill_color);
         }
     }
@@ -261,5 +278,20 @@ mod tests {
         assert_eq!(fb.pixels[8], 2);
         // Row 3 should have old row 2's content (3)
         assert_eq!(fb.pixels[12], 3);
+    }
+
+    #[test]
+    fn test_framebuffer_clamps_extreme_dimensions_without_panic_or_oom() {
+        let mut fb = Framebuffer::new(u32::MAX, 1);
+        assert_eq!(fb.width, MAX_FRAMEBUFFER_DIMENSION);
+        assert_eq!(fb.height, 1);
+
+        fb.resize(MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_DIMENSION);
+        assert!(fb.pixels.len() * std::mem::size_of::<u32>() <= MAX_FRAMEBUFFER_BYTES);
+
+        // Extreme coordinates / lengths must not overflow u32
+        fb.fill_span(1, 1, u32::MAX, u32::MAX, 0x123456);
+        fb.scroll_region_up(0, 10, u32::MAX, 0);
+        fb.scroll_region_down(0, 10, u32::MAX, 0);
     }
 }

@@ -1,5 +1,5 @@
 use std::ptr;
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shm::{self, ConnectionExt as ShmConnectionExt};
 use x11rb::protocol::xproto::{
     self, ConnectionExt as XprotoConnectionExt, Drawable, Gcontext, Visualid,
@@ -346,10 +346,16 @@ impl X11Framebuffer {
         width: u32,
         height: u32,
     ) -> Result<(), X11BufferError> {
+        validate_x11_buffer_dimensions(width, height)?;
+        let prev_slot = self.active_slot;
         if self.has_shm {
             self.active_slot = 1 - self.active_slot;
         }
-        self.ensure_active_slot_size(conn, width, height)
+        if let Err(e) = self.ensure_active_slot_size(conn, width, height) {
+            self.active_slot = prev_slot;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn resize(
@@ -424,28 +430,26 @@ impl X11Framebuffer {
                     guard.addr = addr;
 
                     if let Ok(seg) = conn.generate_id() {
-                        let attach_res = if !self.shm_verified {
-                            conn.shm_attach(seg, shm_id as u32, false)
-                                .map_err(|e| e.to_string())
-                                .and_then(|cookie| cookie.check().map_err(|e| e.to_string()))
-                        } else {
-                            conn.shm_attach(seg, shm_id as u32, false)
-                                .map(|_| ())
-                                .map_err(|e| e.to_string())
-                        };
+                        let attach_res = conn
+                            .shm_attach(seg, shm_id as u32, false)
+                            .map_err(|e| e.to_string())
+                            .and_then(|cookie| cookie.check().map_err(|e| e.to_string()));
 
                         match attach_res {
                             Ok(_) => {
-                                if !self.shm_verified {
-                                    let _ = conn.flush();
-                                    self.shm_verified = true;
-                                }
+                                let _ = conn.flush();
+                                self.shm_verified = true;
+                                // Mark SHM segment IPC_RMID immediately after X server attachment
+                                // so the kernel reclaims it automatically even on abort / SIGKILL.
+                                let rmid_ret = unsafe {
+                                    libc::shmctl(shm_id, libc::IPC_RMID, ptr::null_mut())
+                                };
                                 // Disarm guard: successfully attached
                                 guard.shm_id = -1;
                                 guard.addr = ptr::null_mut();
 
                                 self.slots[slot_idx].shm_seg = Some(seg);
-                                self.slots[slot_idx].shm_id = shm_id;
+                                self.slots[slot_idx].shm_id = if rmid_ret == 0 { -1 } else { shm_id };
                                 self.slots[slot_idx].shm_addr = addr as *mut u32;
                                 self.slots[slot_idx].shm_capacity_bytes = layout.alloc_bytes;
                                 self.slots[slot_idx].has_complete_frame = false;
@@ -499,7 +503,9 @@ impl X11Framebuffer {
     pub fn pixels_mut(&mut self) -> &mut [u32] {
         let slot = &self.slots[self.active_slot];
         if !slot.shm_addr.is_null() {
-            unsafe { std::slice::from_raw_parts_mut(slot.shm_addr, self.pixel_count) }
+            let cap_pixels = slot.shm_capacity_bytes / std::mem::size_of::<u32>();
+            let len = self.pixel_count.min(cap_pixels);
+            unsafe { std::slice::from_raw_parts_mut(slot.shm_addr, len) }
         } else {
             &mut self.buffer
         }
@@ -580,28 +586,45 @@ impl X11Framebuffer {
             };
             let end_px = end_px.min(self.buffer.len());
 
-            if start_px < end_px {
-                let Some(byte_len) = (end_px - start_px).checked_mul(4) else {
-                    return;
-                };
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        self.buffer[start_px..end_px].as_ptr() as *const u8,
-                        byte_len,
-                    )
-                };
-                let _ = conn.put_image(
-                    xproto::ImageFormat::Z_PIXMAP,
-                    drawable,
-                    gc,
-                    w_u16,
-                    damaged_h_u16,
-                    0,
-                    damaged_y_i16,
-                    0,
-                    self.depth,
-                    bytes,
-                );
+            if start_px < end_px && stride > 0 {
+                let row_bytes = stride.saturating_mul(4);
+                let max_req = conn.maximum_request_bytes().saturating_sub(64).max(row_bytes);
+                let max_strip_rows = (max_req / row_bytes).max(1);
+                let total_rows = (end_px - start_px) / stride;
+                let mut row_offset = 0usize;
+                while row_offset < total_rows {
+                    let strip_rows = (total_rows - row_offset).min(max_strip_rows);
+                    let strip_start_px = start_px + row_offset * stride;
+                    let strip_end_px = strip_start_px + strip_rows * stride;
+                    let Some(byte_len) = (strip_end_px - strip_start_px).checked_mul(4) else {
+                        break;
+                    };
+                    let Ok(strip_h_u16) = u16::try_from(strip_rows) else {
+                        break;
+                    };
+                    let Ok(strip_y_i16) = i16::try_from(damaged_y as usize + row_offset) else {
+                        break;
+                    };
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            self.buffer[strip_start_px..strip_end_px].as_ptr() as *const u8,
+                            byte_len,
+                        )
+                    };
+                    let _ = conn.put_image(
+                        xproto::ImageFormat::Z_PIXMAP,
+                        drawable,
+                        gc,
+                        w_u16,
+                        strip_h_u16,
+                        0,
+                        strip_y_i16,
+                        0,
+                        self.depth,
+                        bytes,
+                    );
+                    row_offset += strip_rows;
+                }
             }
         }
         let _ = conn.flush();
@@ -619,5 +642,29 @@ impl Drop for X11Framebuffer {
         for slot in &mut self.slots {
             slot.cleanup(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pixels_mut_clamps_to_shm_slot_capacity() {
+        let mut backing = vec![0xAAu32; 16]; // 64 bytes
+        let mut fb = X11Framebuffer::new_software(8, 8, 24).expect("software fb");
+        fb.has_shm = true;
+        fb.active_slot = 0;
+        fb.pixel_count = 64; // Simulate mismatched larger pixel_count
+        fb.slots[0].shm_addr = backing.as_mut_ptr();
+        fb.slots[0].shm_capacity_bytes = backing.len() * std::mem::size_of::<u32>();
+
+        let slice = fb.pixels_mut();
+        assert_eq!(slice.len(), 16, "pixels_mut must never exceed slot SHM capacity");
+        slice.fill(0x11223344);
+
+        // Null out raw pointer before Drop so X11Framebuffer::drop does not shmdt a Vec
+        fb.slots[0].shm_addr = ptr::null_mut();
+        fb.slots[0].shm_capacity_bytes = 0;
     }
 }

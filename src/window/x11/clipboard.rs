@@ -204,9 +204,17 @@ impl X11ClipboardProvider {
 
         if owner_reply.owner == self.window_id {
             let text = if selection == self.primary_atom {
-                self.stored_primary.read().unwrap().as_ref().clone()
+                self.stored_primary
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .clone()
             } else {
-                self.stored_clipboard.read().unwrap().as_ref().clone()
+                self.stored_clipboard
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .clone()
             };
             if !text.is_empty() {
                 return Ok(Some(text));
@@ -296,7 +304,10 @@ impl X11ClipboardProvider {
                     data.extend_from_slice(&reply.value);
                 }
                 other => {
-                    self.pending_events.lock().unwrap().push_back(other);
+                    self.pending_events
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push_back(other);
                 }
             }
         }
@@ -399,11 +410,17 @@ impl X11ClipboardProvider {
                         };
                     } else {
                         // Queue any unrelated events for the main window loop
-                        self.pending_events.lock().unwrap().push_back(event);
+                        self.pending_events
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push_back(event);
                     }
                 }
                 other => {
-                    self.pending_events.lock().unwrap().push_back(other);
+                    self.pending_events
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push_back(other);
                 }
             }
         }

@@ -210,6 +210,21 @@ pub fn spawn_process_with_size(
             guard.disarmed = true;
             unsafe {
                 libc::close(err_read_fd);
+                libc::close(master_fd);
+
+                // Relocate err_write_fd above 0..=2 before dup2 overwrites stdio descriptors.
+                let mut err_write_fd = err_write_fd;
+                if err_write_fd <= 2 {
+                    let relocated = libc::fcntl(err_write_fd, libc::F_DUPFD_CLOEXEC, 3);
+                    if relocated < 0 {
+                        let err = libc::__errno_location().read();
+                        let _ =
+                            libc::write(err_write_fd, &err as *const _ as *const libc::c_void, 4);
+                        libc::_exit(127);
+                    }
+                    libc::close(err_write_fd);
+                    err_write_fd = relocated;
+                }
 
                 if libc::setsid() < 0 {
                     let err = libc::__errno_location().read();
@@ -231,7 +246,6 @@ pub fn spawn_process_with_size(
                     libc::_exit(127);
                 }
 
-                libc::close(master_fd);
                 if slave_fd > 2 {
                     libc::close(slave_fd);
                 }
@@ -304,25 +318,46 @@ pub fn spawn_process_with_size(
                 }
             }
 
-            // Check if child reported an exec error synchronously
-            let mut err_code = 0i32;
-            let n = unsafe {
-                libc::read(
-                    err_read_fd,
-                    &mut err_code as *mut _ as *mut libc::c_void,
-                    std::mem::size_of::<i32>(),
-                )
-            };
+            // Check if child reported an exec error synchronously (retrying EINTR and short reads)
+            let mut err_buf = [0u8; 4];
+            let mut err_read_total = 0usize;
+            while err_read_total < err_buf.len() {
+                let r = unsafe {
+                    libc::read(
+                        err_read_fd,
+                        err_buf[err_read_total..].as_mut_ptr() as *mut libc::c_void,
+                        err_buf.len() - err_read_total,
+                    )
+                };
+                if r > 0 {
+                    err_read_total += r as usize;
+                } else if r == 0 {
+                    break;
+                } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
             unsafe {
                 libc::close(err_read_fd);
             }
             guard.err_read_fd = -1;
 
-            if n > 0 {
+            if err_read_total == err_buf.len() || err_read_total > 0 {
+                let err_code = if err_read_total == err_buf.len() {
+                    i32::from_ne_bytes(err_buf)
+                } else {
+                    libc::EIO
+                };
                 // Child failed to execute: reap child process immediately to prevent zombies
                 let mut status = 0;
+                loop {
+                    let w = unsafe { libc::waitpid(child.as_raw(), &mut status, 0) };
+                    if w >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        break;
+                    }
+                }
                 unsafe {
-                    libc::waitpid(child.as_raw(), &mut status, 0);
                     libc::close(master_fd);
                 }
                 guard.master_fd = -1;

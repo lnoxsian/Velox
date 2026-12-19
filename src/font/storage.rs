@@ -5,19 +5,35 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
+const MAX_OWNED_FONT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_FONT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Storage backing for font bytes: memory-mapped file, owned byte slice, or shared dynamic buffer.
 #[derive(Clone)]
 pub enum FontStorage {
     Mmap(Arc<memmap2::Mmap>),
-    #[cfg(test)]
     Owned(Arc<[u8]>),
     Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
 }
 
 impl FontStorage {
-    /// Attempt to memory-map a font file from the filesystem.
+    /// Load a regular font file safely: reads fonts `<= 2 MiB` into owned memory (immune to
+    /// concurrent truncation/`SIGBUS`) and memory-maps larger fonts up to `128 MiB`.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, std::io::Error> {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid or oversized font file",
+            ));
+        }
+        if meta.len() <= MAX_OWNED_FONT_BYTES {
+            use std::io::Read;
+            let mut buf = Vec::with_capacity(meta.len() as usize);
+            file.read_to_end(&mut buf)?;
+            return Ok(Self::Owned(Arc::from(buf.into_boxed_slice())));
+        }
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
         Ok(Self::Mmap(Arc::new(mmap)))
     }
@@ -38,7 +54,6 @@ impl FontStorage {
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Mmap(mmap) => mmap.as_ref(),
-            #[cfg(test)]
             Self::Owned(bytes) => bytes.as_ref(),
             Self::Shared(shared) => shared.as_ref().as_ref(),
         }

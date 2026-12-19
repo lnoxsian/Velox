@@ -2,8 +2,98 @@ use crate::window::csd::CsdButtonLayout;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+static STARTUP_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// Captures `DESKTOP_STARTUP_ID`, clears activation env vars, and seeds `XCURSOR_*` once
+/// during single-threaded process startup so runtime window creation never mutates env.
+pub fn init_startup_env() {
+    let _ = STARTUP_ID.get_or_init(|| {
+        let val = std::env::var("DESKTOP_STARTUP_ID")
+            .ok()
+            .filter(|s| !s.is_empty());
+        unsafe {
+            if val.is_some() {
+                std::env::remove_var("DESKTOP_STARTUP_ID");
+            }
+            if std::env::var("XDG_ACTIVATION_TOKEN").is_ok() {
+                std::env::remove_var("XDG_ACTIVATION_TOKEN");
+            }
+        }
+        Mutex::new(val)
+    });
+
+    if std::env::var("XCURSOR_THEME").is_err() || std::env::var("XCURSOR_SIZE").is_err() {
+        let (theme, size) = detect_cursor_theme_and_size();
+        unsafe {
+            if std::env::var("XCURSOR_THEME").is_err() {
+                std::env::set_var("XCURSOR_THEME", &theme);
+            }
+            if std::env::var("XCURSOR_SIZE").is_err() {
+                std::env::set_var("XCURSOR_SIZE", size.to_string());
+            }
+        }
+    }
+}
+
+/// Returns and clears the captured `DESKTOP_STARTUP_ID` at most once (thread-safe).
+pub fn take_startup_id() -> Option<String> {
+    STARTUP_ID
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|mut g| g.take())
+}
+
+const GSETTINGS_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn run_gsettings_with_timeout(args: &[&str]) -> Option<String> {
+    run_command_stdout_with_timeout("gsettings", args, GSETTINGS_TIMEOUT)
+}
+
+fn run_command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return Some(out);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
 
 pub const DESKTOP_CACHE_VERSION: u32 = 1;
 
@@ -55,13 +145,24 @@ impl DesktopCache {
     pub fn cache_path() -> PathBuf {
         let base = std::env::var("XDG_CACHE_HOME")
             .ok()
+            .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var("HOME")
                     .ok()
+                    .filter(|s| !s.is_empty())
                     .map(|h| PathBuf::from(h).join(".cache"))
             })
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+            .or_else(|| {
+                std::env::var("XDG_RUNTIME_DIR")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| {
+                let uid = unsafe { libc::getuid() };
+                PathBuf::from(format!("/tmp/velox-{uid}"))
+            });
         base.join("velox/desktop_cache.bin")
     }
 
@@ -70,8 +171,19 @@ impl DesktopCache {
         desktop_env: &str,
         dconf_mtime: (u64, u32),
     ) -> Option<CachedDesktopSettings> {
+        use bincode::Options;
+        const MAX_DESKTOP_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_DESKTOP_CACHE_BYTES {
+            return None;
+        }
         let bytes = fs::read(path).ok()?;
-        let cached: CachedDesktopSettings = bincode::deserialize(&bytes).ok()?;
+        let cached: CachedDesktopSettings = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(MAX_DESKTOP_CACHE_BYTES)
+            .deserialize(&bytes)
+            .ok()?;
         if cached.cache_version != DESKTOP_CACHE_VERSION {
             return None;
         }
@@ -375,19 +487,13 @@ pub fn detect_button_layout() -> CsdButtonLayout {
     };
 
     for schema in schemas {
-        if let Ok(out) = Command::new("gsettings")
-            .args(["get", schema, "button-layout"])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                if s.contains(':') {
-                    let s_owned = s.trim().to_string();
-                    DesktopCache::update(|entry| {
-                        entry.button_layout = Some(s_owned.clone());
-                    });
-                    return CsdButtonLayout::parse(&s_owned);
-                }
+        if let Some(s) = run_gsettings_with_timeout(&["get", schema, "button-layout"]) {
+            if s.contains(':') {
+                let s_owned = s.trim().to_string();
+                DesktopCache::update(|entry| {
+                    entry.button_layout = Some(s_owned.clone());
+                });
+                return CsdButtonLayout::parse(&s_owned);
             }
         }
     }
@@ -449,19 +555,16 @@ pub fn detect_is_dark() -> bool {
         return is_dark;
     }
 
-    if let Ok(out) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-        .output()
+    if let Some(out_s) =
+        run_gsettings_with_timeout(&["get", "org.gnome.desktop.interface", "color-scheme"])
     {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            if s.contains("prefer-dark") {
-                DesktopCache::update(|entry| entry.is_dark = Some(true));
-                return true;
-            } else if s.contains("prefer-light") {
-                DesktopCache::update(|entry| entry.is_dark = Some(false));
-                return false;
-            }
+        let s = out_s.to_lowercase();
+        if s.contains("prefer-dark") {
+            DesktopCache::update(|entry| entry.is_dark = Some(true));
+            return true;
+        } else if s.contains("prefer-light") {
+            DesktopCache::update(|entry| entry.is_dark = Some(false));
+            return false;
         }
     }
 
@@ -507,18 +610,12 @@ pub fn detect_gtk_theme_name() -> Option<String> {
     };
 
     for schema in schemas {
-        if let Ok(out) = Command::new("gsettings")
-            .args(["get", schema, "gtk-theme"])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let trimmed = s.trim().trim_matches('\'').trim_matches('"');
-                if !trimmed.is_empty() {
-                    let owned = trimmed.to_string();
-                    DesktopCache::update(|entry| entry.gtk_theme_name = Some(owned.clone()));
-                    return Some(owned);
-                }
+        if let Some(s) = run_gsettings_with_timeout(&["get", schema, "gtk-theme"]) {
+            let trimmed = s.trim().trim_matches('\'').trim_matches('"');
+            if !trimmed.is_empty() {
+                let owned = trimmed.to_string();
+                DesktopCache::update(|entry| entry.gtk_theme_name = Some(owned.clone()));
+                return Some(owned);
             }
         }
     }
@@ -729,34 +826,22 @@ pub fn detect_cursor_theme_and_size() -> (String, u32) {
 
             for schema in schemas {
                 if theme.is_none() {
-                    if let Ok(out) = Command::new("gsettings")
-                        .args(["get", schema, "cursor-theme"])
-                        .output()
-                    {
-                        if out.status.success() {
-                            let s = String::from_utf8_lossy(&out.stdout);
-                            let cleaned = s.trim().trim_matches('\'').trim_matches('"').trim();
-                            if !cleaned.is_empty() {
-                                let owned = cleaned.to_string();
-                                theme = Some(owned.clone());
-                                queried_theme = Some(owned);
-                            }
+                    if let Some(s) = run_gsettings_with_timeout(&["get", schema, "cursor-theme"]) {
+                        let cleaned = s.trim().trim_matches('\'').trim_matches('"').trim();
+                        if !cleaned.is_empty() {
+                            let owned = cleaned.to_string();
+                            theme = Some(owned.clone());
+                            queried_theme = Some(owned);
                         }
                     }
                 }
 
                 if size.is_none() {
-                    if let Ok(out) = Command::new("gsettings")
-                        .args(["get", schema, "cursor-size"])
-                        .output()
-                    {
-                        if out.status.success() {
-                            let s = String::from_utf8_lossy(&out.stdout);
-                            if let Ok(sz) = s.trim().parse::<u32>() {
-                                if sz > 0 {
-                                    size = Some(sz);
-                                    queried_size = Some(sz);
-                                }
+                    if let Some(s) = run_gsettings_with_timeout(&["get", schema, "cursor-size"]) {
+                        if let Ok(sz) = s.trim().parse::<u32>() {
+                            if sz > 0 {
+                                size = Some(sz);
+                                queried_size = Some(sz);
                             }
                         }
                     }
@@ -859,5 +944,28 @@ gtk-decoration-layout = ':minimize,maximize,close'
         let (theme, size) = detect_cursor_theme_and_size();
         assert!(!theme.is_empty());
         assert!((12..=128).contains(&size));
+    }
+
+    #[test]
+    fn test_desktop_cache_rejects_corrupt_length_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop_cache.bin");
+        let mut corrupt = vec![0u8; 16];
+        corrupt[0..4].copy_from_slice(&DESKTOP_CACHE_VERSION.to_le_bytes());
+        corrupt[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&path, &corrupt).unwrap();
+        assert!(DesktopCache::load_valid_from_path(&path, "GNOME", (0, 0)).is_none());
+    }
+
+    #[test]
+    fn test_command_timeout_kills_hanging_process() {
+        let start = Instant::now();
+        let res = run_command_stdout_with_timeout(
+            "/bin/sleep",
+            &["5"],
+            Duration::from_millis(40),
+        );
+        assert!(res.is_none());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

@@ -709,7 +709,9 @@ impl WindowState {
         if data.is_empty() {
             return;
         }
-        let tab = self.active_tab();
+        let Some(tab) = self.tabs.get(self.active_tab_index) else {
+            return;
+        };
         if let Some(pane) = tab.tree.find_pane(pane_id) {
             if self.pty_reactor.is_stopped() {
                 let _ = pane.pty_master.write(&data);
@@ -1160,6 +1162,15 @@ impl WindowState {
             - search_h
             - self.padding_y * 2.0)
             .max(10.0);
+        let tab_count_panes = self.active_tab().tree.pane_count();
+        if tab_count_panes >= crate::app::split::MAX_SPLIT_PANES {
+            log::warn!(
+                "Maximum split pane limit ({}) reached",
+                crate::app::split::MAX_SPLIT_PANES
+            );
+            return None;
+        }
+
         let cols = ((avail_w as u32) / self.base_cell_width.max(1)).max(1);
         let rows = ((avail_h as u32) / self.base_cell_height.max(1)).max(1);
 
@@ -1175,21 +1186,35 @@ impl WindowState {
         let mut terminal = Terminal::with_config(cols as usize, rows as usize, &self.config);
         terminal.set_cell_dimensions(self.base_cell_width, self.base_cell_height);
 
-        let _ = self
-            .pty_reactor
-            .register(self.window_id, tab_id, new_pane_id, pty_master.clone());
-
         let font_size = self.default_font_size;
-        let new_pane = Pane::new(new_pane_id, pty_master, terminal, font_size, false);
+        let new_pane = Pane::new(new_pane_id, pty_master.clone(), terminal, font_size, false);
 
-        let tab = self.active_tab_mut();
-        let split_success = tab
-            .tree
-            .split_pane(active_pane_id, new_pane, direction, 0.5, split_id);
+        let split_success = self.active_tab_mut().tree.split_pane(
+            active_pane_id,
+            new_pane,
+            direction,
+            0.5,
+            split_id,
+        );
         if !split_success {
             return None;
         }
 
+        if !self.pty_reactor.is_dummy()
+            && let Err(e) =
+                self.pty_reactor
+                    .register(self.window_id, tab_id, new_pane_id, pty_master)
+        {
+            log::error!(
+                "Failed to register split pane {} with PTY reactor: {}",
+                new_pane_id,
+                e
+            );
+            let _ = self.active_tab_mut().remove_pane(new_pane_id);
+            return None;
+        }
+
+        let tab = self.active_tab_mut();
         tab.set_active_pane(new_pane_id);
         tab.clear_unfocused_selections();
         self.sync_active_pane_font_size();
@@ -1203,6 +1228,7 @@ impl WindowState {
 
     pub fn close_pane(&mut self) -> bool {
         if self.tabs.is_empty() {
+            self.should_close = true;
             return true;
         }
         let tab_id = self.active_tab().id;
@@ -1224,6 +1250,12 @@ impl WindowState {
         let removed = tab.remove_pane(pane_id);
         if removed.is_some() {
             let _ = self.pty_reactor.unregister(self.window_id, tab_id, pane_id);
+            self.dragging_separator = None;
+            self.last_separator_drag_sync = None;
+            if self.mouse_down_pane_id == Some(pane_id) {
+                self.mouse_down_pane_id = None;
+                self.is_mouse_down = false;
+            }
             tab.clear_unfocused_selections();
             self.sync_active_pane_font_size();
             self.sync_tab_panes_dimensions(tab_idx);
@@ -1367,9 +1399,18 @@ impl WindowState {
         terminal.set_cell_dimensions(self.cell_width(), self.cell_height());
         let initial_title = custom_title.clone().unwrap_or_else(|| "velox".to_string());
 
-        let _ = self
-            .pty_reactor
-            .register(self.window_id, tab_id, pane_id, pty_master.clone());
+        if !self.pty_reactor.is_dummy()
+            && let Err(e) =
+                self.pty_reactor
+                    .register(self.window_id, tab_id, pane_id, pty_master.clone())
+        {
+            log::error!(
+                "Failed to register tab {} pane {} with PTY reactor: {}",
+                tab_id,
+                pane_id,
+                e
+            );
+        }
 
         let pane = Pane::with_title(
             pane_id,
@@ -1412,6 +1453,11 @@ impl WindowState {
         }
 
         let removed_tab = self.tabs.remove(index);
+        self.dragging_tab = None;
+        self.dragging_separator = None;
+        self.last_separator_drag_sync = None;
+        self.mouse_down_pane_id = None;
+        self.is_mouse_down = false;
         for pane in removed_tab.tree.panes() {
             let _ = self
                 .pty_reactor
@@ -1419,6 +1465,7 @@ impl WindowState {
         }
 
         if self.tabs.is_empty() {
+            self.should_close = true;
             return true;
         }
 
@@ -2530,11 +2577,14 @@ impl App {
     }
 
     pub fn drain_custom_events_with_first(&mut self, first_event: Option<CustomEvent>) -> bool {
+        const MAX_DRAIN_PASSES: usize = 1024;
         self.stage_custom_events(first_event);
         let mut had_pty_data = false;
-        while self.has_pending_pty_data() {
+        let mut passes = 0usize;
+        while self.has_pending_pty_data() && passes < MAX_DRAIN_PASSES {
             had_pty_data |= self.process_pending_pty_queues(false);
             self.stage_custom_events(None);
+            passes += 1;
         }
         had_pty_data
     }
@@ -2867,10 +2917,12 @@ impl App {
                             return;
                         }
                     }
-                    should_remove_window = ws.close_pane_in_tab(tab_id, pane_id);
-                    if !should_remove_window {
+                    let _ = ws.close_pane_in_tab(tab_id, pane_id);
+                    crate::pty::master::reap_exited_children();
+                    if !ws.tabs.is_empty() {
                         ws.refresh_confirm_exit_dialog();
                     }
+                    should_remove_window = ws.should_close;
                 }
                 if should_remove_window {
                     self.purge_window_pty_queues(window_id);
@@ -3062,10 +3114,12 @@ impl App {
                                 ws.update_csd_theme_if_changed();
                                 ws.mark_interaction();
                             }
-                            let active_pane = ws.active_pane();
-                            if active_pane.terminal.focus_tracking {
-                                let seq = if focused { b"\x1b[I" } else { b"\x1b[O" };
-                                ws.write_to_active_pane(seq.to_vec());
+                            if !ws.tabs.is_empty() {
+                                let active_pane = ws.active_pane();
+                                if active_pane.terminal.focus_tracking {
+                                    let seq = if focused { b"\x1b[I" } else { b"\x1b[O" };
+                                    ws.write_to_active_pane(seq.to_vec());
+                                }
                             }
                             ws.content_dirty = true;
                             ws.tab_bar_dirty = true;
@@ -3114,6 +3168,10 @@ impl App {
                             ws.renderer.damage.mark_all();
                             ws.needs_redraw = true;
                         }
+                    }
+
+                    if ws.should_close {
+                        break;
                     }
                 }
 
@@ -3294,6 +3352,13 @@ impl App {
                 }
             }
 
+            // Sweep any asynchronously exiting child PIDs that finished after PtyMaster::drop
+            crate::pty::master::reap_exited_children();
+            if crate::pty::master::has_pending_reap_pids() {
+                let reap_wake = now + std::time::Duration::from_millis(100);
+                min_next_wake = Some(min_next_wake.map_or(reap_wake, |t| t.min(reap_wake)));
+            }
+
             // Include config watcher debouncing deadline in ppoll timeout calculation
             if let Some(ref watcher) = self.config_watcher {
                 if let Some(wake_time) = watcher.next_wake_time() {
@@ -3402,7 +3467,32 @@ impl App {
                     continue;
                 }
                 log::error!("Main event loop libc::ppoll error: {}", err);
+                std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
+            }
+
+            let error_mask = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+            for entry in &poll_fds {
+                if (entry.revents & error_mask) != 0 && (entry.revents & libc::POLLIN) == 0 {
+                    if config_watcher_fd >= 0 && entry.fd == config_watcher_fd {
+                        log::warn!(
+                            "Disabling config watcher after poll error/hangup (revents=0x{:x})",
+                            entry.revents
+                        );
+                        self.config_watcher = None;
+                    } else if entry.fd != raw_wake_fd {
+                        for ws in self.windows.values_mut() {
+                            if ws.window.as_raw_fd() == entry.fd {
+                                log::warn!(
+                                    "Window {} FD closed/errored (revents=0x{:x}); marking for close",
+                                    ws.window_id,
+                                    entry.revents
+                                );
+                                ws.should_close = true;
+                            }
+                        }
+                    }
+                }
             }
 
             if !poll_fds.is_empty() && raw_wake_fd >= 0 && (poll_fds[0].revents & libc::POLLIN) != 0
@@ -4133,5 +4223,84 @@ mod tests {
             app.process_pending_pty_queues(false);
         }
         assert!(!app.has_pending_pty_data());
+    }
+
+    #[test]
+    fn test_closing_last_pane_and_tab_marks_should_close_and_guards_events() {
+        use crate::window::event::{ElementState, Key, ModifiersState, MouseButton, NamedKey};
+
+        // 1. Ctrl+Shift+W on the last remaining pane/tab
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        ws.handle_keyboard_input(&Key::Character("w".to_string()), Some("w"), mods);
+        assert!(ws.tabs.is_empty());
+        assert!(ws.should_close);
+
+        // Subsequent events on a closing/empty window must not panic
+        ws.handle_keyboard_input(&Key::Named(NamedKey::Enter), None, ModifiersState::empty());
+        ws.handle_cursor_moved((50.0, 50.0), ModifiersState::empty());
+        ws.handle_mouse_wheel(1.0, ModifiersState::CONTROL);
+        ws.handle_mouse_input(
+            ElementState::Pressed,
+            MouseButton::Left,
+            ModifiersState::empty(),
+        );
+        ws.write_to_pane(0, b"hi".to_vec());
+
+        // 2. Middle-click on last tab when tab bar is always visible
+        let mut ws_tab =
+            WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws_tab.tab_bar.show_tab_bar = crate::config::config::TabBarVisibility::Always;
+        let bar_y = (ws_tab.window.csd_title_bar_height() as f64) + 10.0;
+        ws_tab.handle_cursor_moved((10.0, bar_y), ModifiersState::empty());
+        ws_tab.handle_mouse_input(
+            ElementState::Pressed,
+            MouseButton::Middle,
+            ModifiersState::empty(),
+        );
+        assert!(ws_tab.tabs.is_empty());
+        assert!(ws_tab.should_close);
+    }
+
+    #[test]
+    fn test_close_tab_and_pane_clear_stale_drag_state() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws.dragging_tab = Some(crate::app::app::DraggingTab {
+            current_index: 0,
+            start_x: 10.0,
+            offset_in_tab: 5.0,
+            has_dragged: true,
+        });
+        ws.dragging_separator = Some(crate::app::app::DraggingSeparator {
+            split_id: 1,
+            direction: crate::app::split::SplitDirection::Vertical,
+            bounds_x: 0.0,
+            bounds_y: 0.0,
+            bounds_w: 800.0,
+            bounds_h: 600.0,
+        });
+        ws.is_mouse_down = true;
+        ws.mouse_down_pane_id = Some(0);
+
+        // Add second tab so closing tab 0 leaves window open
+        ws.tabs.push(Tab::with_pane(
+            99,
+            crate::app::pane::Pane::new(
+                99,
+                Arc::new(PtyMaster::dummy()),
+                Terminal::new(80, 24),
+                14.0,
+                false,
+            ),
+            None,
+            "t2".to_string(),
+            false,
+            14.0,
+        ));
+        assert!(!ws.close_tab(0));
+        assert!(ws.dragging_tab.is_none());
+        assert!(ws.dragging_separator.is_none());
+        assert!(!ws.is_mouse_down);
+        assert!(ws.mouse_down_pane_id.is_none());
     }
 }

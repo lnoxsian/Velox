@@ -105,6 +105,7 @@ pub struct X11Window {
     max_keycode: u8,
     cached_refresh_rate: Option<u32>,
     last_x11_time: Arc<AtomicU32>,
+    disconnected: bool,
 }
 
 /// Find a 32-bit TrueColor visual supporting ARGB compositing with per-pixel alpha.
@@ -266,14 +267,6 @@ impl X11Window {
                 (root_visual, 24u8, None)
             };
 
-        // Detect desktop cursor theme & size and synchronize XCURSOR_* environment variables
-        // so that x11rb::cursor::Handle loads the correct host theme and size.
-        let (desktop_theme, desktop_size) = crate::window::desktop::detect_cursor_theme_and_size();
-        unsafe {
-            std::env::set_var("XCURSOR_THEME", &desktop_theme);
-            std::env::set_var("XCURSOR_SIZE", desktop_size.to_string());
-        }
-
         let db = x11rb::resource_manager::new_from_default(&conn).unwrap_or_default();
 
         // Pipeline all initial X11 roundtrip cookies together before awaiting replies.
@@ -321,7 +314,10 @@ impl X11Window {
         };
         let min_keycode = conn.setup().min_keycode;
         let max_keycode = conn.setup().max_keycode;
-        let keycode_count = max_keycode.saturating_sub(min_keycode) + 1;
+        let keycode_count = ((max_keycode as u16)
+            .saturating_sub(min_keycode as u16)
+            .saturating_add(1))
+        .min(255) as u8;
         let keymap_cookie = conn.get_keyboard_mapping(min_keycode, keycode_count).ok();
         let xkb_ext_cookie = {
             use x11rb::protocol::xkb::ConnectionExt as _;
@@ -366,8 +362,8 @@ impl X11Window {
             root,
             0,
             0,
-            win_width as u16,
-            win_height as u16,
+            win_width.min(u16::MAX as u32) as u16,
+            win_height.min(u16::MAX as u32) as u16,
             0,
             WindowClass::INPUT_OUTPUT,
             visual,
@@ -677,6 +673,7 @@ impl X11Window {
             max_keycode,
             cached_refresh_rate,
             last_x11_time,
+            disconnected: false,
         })
     }
 
@@ -691,14 +688,8 @@ impl X11Window {
                 .present(&self.conn, self.window_id, self.gc, self.visual);
 
             // Signal startup notification completion to WM/desktop environment (stops loading spinner)
-            if let Ok(startup_id) = std::env::var("DESKTOP_STARTUP_ID") {
+            if let Some(startup_id) = crate::window::desktop::take_startup_id() {
                 notify_startup_complete(&self.conn, self.root, &startup_id);
-                unsafe {
-                    std::env::remove_var("DESKTOP_STARTUP_ID");
-                }
-            }
-            unsafe {
-                std::env::remove_var("XDG_ACTIVATION_TOKEN");
             }
 
             let _ = self.conn.flush();
@@ -926,9 +917,13 @@ impl X11Window {
         if is_full_frame || stride_mismatch || dimension_mismatch {
             if let Err(e) = self.fb.prepare_next_slot(&self.conn, self.width, self.height) {
                 log::warn!("Failed to prepare X11 framebuffer slot: {e}");
+                self.ack_pending_sync();
+                return;
             }
         } else if let Err(e) = self.fb.resize(&self.conn, self.width, self.height) {
             log::warn!("Failed to ensure X11 framebuffer size: {e}");
+            self.ack_pending_sync();
+            return;
         }
 
         let needs_full_copy =
@@ -941,10 +936,13 @@ impl X11Window {
                 dest[..copy_len].copy_from_slice(&src_pixels[..copy_len]);
                 self.fb.set_active_slot_complete_frame(true);
             } else {
-                let start_px = (damaged_y as usize) * dest_stride;
-                let num_px = (damaged_h as usize) * dest_stride;
-                let end_px = (start_px + num_px).min(src_pixels.len());
-                if start_px < dest.len() && end_px <= dest.len() && end_px <= src_pixels.len() {
+                if let Some((start_px, end_px)) = compute_partial_copy_range(
+                    damaged_y,
+                    damaged_h,
+                    dest_stride,
+                    src_pixels.len(),
+                    dest.len(),
+                ) {
                     dest[start_px..end_px].copy_from_slice(&src_pixels[start_px..end_px]);
                 }
                 self.fb.mark_other_slot_stale();
@@ -1019,18 +1017,42 @@ impl X11Window {
         let _ = self.conn.flush();
     }
 
+    #[inline]
+    pub fn post_close_requested(&mut self) {
+        self.events.push_back(PlatformEvent::CloseRequested);
+    }
+
     pub fn has_pending_events(&mut self) -> bool {
         if !self.events.is_empty() {
             return true;
         }
-        if !self.pending_raw_events.lock().unwrap().is_empty() {
+        if !self
+            .pending_raw_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
             return true;
         }
-        if let Ok(Some(raw_event)) = self.conn.poll_for_event() {
-            self.pending_raw_events.lock().unwrap().push_back(raw_event);
-            return true;
+        if self.disconnected {
+            return false;
         }
-        false
+        match self.conn.poll_for_event() {
+            Ok(Some(raw_event)) => {
+                self.pending_raw_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_back(raw_event);
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                log::warn!("X11 connection error while checking events: {err}");
+                self.disconnected = true;
+                self.events.push_back(PlatformEvent::CloseRequested);
+                true
+            }
+        }
     }
 
     pub fn poll_event(&mut self) -> Option<PlatformEvent> {
@@ -1040,31 +1062,59 @@ impl X11Window {
 
         // Process any raw events deferred during synchronous clipboard operations
         loop {
-            let deferred = self.pending_raw_events.lock().unwrap().pop_front();
+            let deferred = self
+                .pending_raw_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front();
             match deferred {
                 Some(raw_event) => self.handle_raw_event(raw_event),
                 None => break,
             }
         }
 
-        while let Ok(Some(raw_event)) = self.conn.poll_for_event() {
-            if let x11rb::protocol::Event::KeyRelease(ref rel_ev) = raw_event {
-                // If detectable auto-repeat is unavailable, the X server generates an artificial
-                // KeyRelease event immediately preceding each auto-repeat KeyPress with identical timestamp.
-                if let Ok(Some(next_raw)) = self.conn.poll_for_event() {
-                    if let x11rb::protocol::Event::KeyPress(ref press_ev) = next_raw {
-                        if press_ev.detail == rel_ev.detail && press_ev.time == rel_ev.time {
-                            // Suppress artificial auto-repeat KeyRelease and dispatch only the KeyPress
-                            self.handle_raw_event(next_raw);
-                            continue;
+        if !self.disconnected {
+            loop {
+                match self.conn.poll_for_event() {
+                    Ok(Some(raw_event)) => {
+                        if let x11rb::protocol::Event::KeyRelease(ref rel_ev) = raw_event {
+                            // If detectable auto-repeat is unavailable, the X server generates an artificial
+                            // KeyRelease event immediately preceding each auto-repeat KeyPress with identical timestamp.
+                            match self.conn.poll_for_event() {
+                                Ok(Some(next_raw)) => {
+                                    if let x11rb::protocol::Event::KeyPress(ref press_ev) = next_raw
+                                        && press_ev.detail == rel_ev.detail
+                                        && press_ev.time == rel_ev.time
+                                    {
+                                        // Suppress artificial auto-repeat KeyRelease and dispatch only the KeyPress
+                                        self.handle_raw_event(next_raw);
+                                        continue;
+                                    }
+                                    self.handle_raw_event(raw_event);
+                                    self.handle_raw_event(next_raw);
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    self.handle_raw_event(raw_event);
+                                    log::warn!("X11 connection lost during event poll: {err}");
+                                    self.disconnected = true;
+                                    self.events.push_back(PlatformEvent::CloseRequested);
+                                    break;
+                                }
+                            }
                         }
+                        self.handle_raw_event(raw_event);
                     }
-                    self.handle_raw_event(raw_event);
-                    self.handle_raw_event(next_raw);
-                    continue;
+                    Ok(None) => break,
+                    Err(err) => {
+                        log::warn!("X11 connection lost during event poll: {err}");
+                        self.disconnected = true;
+                        self.events.push_back(PlatformEvent::CloseRequested);
+                        break;
+                    }
                 }
             }
-            self.handle_raw_event(raw_event);
         }
 
         self.events.pop_front()
@@ -1397,9 +1447,21 @@ impl X11Window {
                         ev.target
                     };
                     let text = if ev.selection == self.primary_atom {
-                        Arc::clone(&*self.clipboard_provider.stored_primary.read().unwrap())
+                        Arc::clone(
+                            &*self
+                                .clipboard_provider
+                                .stored_primary
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        )
                     } else {
-                        Arc::clone(&*self.clipboard_provider.stored_clipboard.read().unwrap())
+                        Arc::clone(
+                            &*self
+                                .clipboard_provider
+                                .stored_clipboard
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        )
                     };
                     let max_direct = self
                         .conn
@@ -1428,11 +1490,13 @@ impl X11Window {
                         self.incr_transfers.retain(|t| {
                             !(t.requestor == ev.requestor && t.property == target_prop)
                         });
-                        let _ = self.conn.change_window_attributes(
-                            ev.requestor,
-                            &ChangeWindowAttributesAux::new()
-                                .event_mask(EventMask::PROPERTY_CHANGE),
-                        );
+                        if ev.requestor != self.window_id {
+                            let _ = self.conn.change_window_attributes(
+                                ev.requestor,
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE),
+                            );
+                        }
                         let lower_bound = text.len().min(u32::MAX as usize) as u32;
                         if self
                             .conn
@@ -1731,7 +1795,10 @@ impl X11Window {
     fn load_keyboard_mapping(conn: &RustConnection) -> (u8, u8, usize, Option<Vec<u32>>) {
         let min_keycode = conn.setup().min_keycode;
         let max_keycode = conn.setup().max_keycode;
-        let count = max_keycode.saturating_sub(min_keycode) + 1;
+        let count = ((max_keycode as u16)
+            .saturating_sub(min_keycode as u16)
+            .saturating_add(1))
+        .min(255) as u8;
         if let Ok(cookie) = conn.get_keyboard_mapping(min_keycode, count)
             && let Ok(reply) = cookie.reply()
         {
@@ -2260,5 +2327,34 @@ mod tests {
             assert_eq!(win.dnd_state.source_window, 0);
             assert_eq!(win.dnd_state.selected_target, 0);
         }
+    }
+
+    #[test]
+    fn test_compute_partial_copy_range_guards_start_gt_end() {
+        // When src_len < start_px, end_px clamps below start_px; must return None instead of panicking
+        assert_eq!(compute_partial_copy_range(10, 5, 100, 500, 2000), None);
+        assert_eq!(compute_partial_copy_range(10, 0, 100, 2000, 2000), None);
+        assert_eq!(
+            compute_partial_copy_range(2, 3, 100, 1000, 1000),
+            Some((200, 500))
+        );
+    }
+}
+
+#[inline]
+fn compute_partial_copy_range(
+    damaged_y: u32,
+    damaged_h: u32,
+    dest_stride: usize,
+    src_len: usize,
+    dest_len: usize,
+) -> Option<(usize, usize)> {
+    let start_px = (damaged_y as usize).saturating_mul(dest_stride);
+    let num_px = (damaged_h as usize).saturating_mul(dest_stride);
+    let end_px = start_px.saturating_add(num_px).min(src_len);
+    if start_px < end_px && end_px <= dest_len && end_px <= src_len {
+        Some((start_px, end_px))
+    } else {
+        None
     }
 }

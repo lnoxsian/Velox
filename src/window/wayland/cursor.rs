@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use wayland_client::QueueHandle;
+use wayland_client::{Proxy, QueueHandle};
 use wayland_client::protocol::{wl_compositor, wl_pointer, wl_shm, wl_surface};
 
 use super::WaylandState;
@@ -100,8 +100,13 @@ impl WaylandCursorManager {
         if let Some(cursor) = self.cursors.get(&icon) {
             self.cursor_surface
                 .attach(Some(&cursor.buffer.buffer), 0, 0);
-            self.cursor_surface
-                .damage_buffer(0, 0, cursor.width as i32, cursor.height as i32);
+            if self.cursor_surface.version() >= 4 {
+                self.cursor_surface
+                    .damage_buffer(0, 0, cursor.width as i32, cursor.height as i32);
+            } else {
+                self.cursor_surface
+                    .damage(0, 0, cursor.width as i32, cursor.height as i32);
+            }
             self.cursor_surface.commit();
             pointer.set_cursor(
                 serial,
@@ -176,7 +181,9 @@ pub fn parse_xcursor(data: &[u8], target_size: u32) -> Option<CursorImageData> {
     let _version = u32::from_le_bytes(data[8..12].try_into().ok()?);
     let ntoc = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
 
-    if data.len() < header_bytes + ntoc * 12 {
+    let toc_bytes = ntoc.checked_mul(12)?;
+    let toc_end = header_bytes.checked_add(toc_bytes)?;
+    if header_bytes < 16 || data.len() < toc_end {
         return None;
     }
 
@@ -191,7 +198,7 @@ pub fn parse_xcursor(data: &[u8], target_size: u32) -> Option<CursorImageData> {
             u32::from_le_bytes(data[toc_offset + 8..toc_offset + 12].try_into().ok()?) as usize;
 
         if entry_type == XCUR_IMAGE_TYPE {
-            let diff = (subtype as i32 - target_size as i32).unsigned_abs();
+            let diff = subtype.abs_diff(target_size);
             match best_candidate {
                 None => best_candidate = Some((diff, position)),
                 Some((best_diff, _)) if diff < best_diff => {
@@ -203,7 +210,8 @@ pub fn parse_xcursor(data: &[u8], target_size: u32) -> Option<CursorImageData> {
     }
 
     let (_, pos) = best_candidate?;
-    if data.len() < pos + 36 {
+    let chunk_min_end = pos.checked_add(36)?;
+    if data.len() < chunk_min_end {
         return None;
     }
 
@@ -218,19 +226,29 @@ pub fn parse_xcursor(data: &[u8], target_size: u32) -> Option<CursorImageData> {
     let hotspot_x = u32::from_le_bytes(data[pos + 24..pos + 28].try_into().ok()?);
     let hotspot_y = u32::from_le_bytes(data[pos + 28..pos + 32].try_into().ok()?);
 
-    let pixel_count = (width as usize) * (height as usize);
-    let pixel_bytes_offset = pos + chunk_header;
-    let total_pixel_bytes = pixel_count * 4;
+    const MAX_CURSOR_DIMENSION: u32 = 4096;
+    const MAX_CURSOR_PIXELS: usize = 4096 * 4096;
 
-    if data.len() < pixel_bytes_offset + total_pixel_bytes {
+    if width == 0 || height == 0 || width > MAX_CURSOR_DIMENSION || height > MAX_CURSOR_DIMENSION {
+        return None;
+    }
+
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if pixel_count == 0 || pixel_count > MAX_CURSOR_PIXELS {
+        return None;
+    }
+
+    let pixel_bytes_offset = pos.checked_add(chunk_header)?;
+    let total_pixel_bytes = pixel_count.checked_mul(4)?;
+    let pixel_bytes_end = pixel_bytes_offset.checked_add(total_pixel_bytes)?;
+
+    if data.len() < pixel_bytes_end {
         return None;
     }
 
     let mut pixels = Vec::with_capacity(pixel_count);
-    for idx in 0..pixel_count {
-        let b = pixel_bytes_offset + idx * 4;
-        let px = u32::from_le_bytes(data[b..b + 4].try_into().ok()?);
-        pixels.push(px);
+    for chunk in data[pixel_bytes_offset..pixel_bytes_end].chunks_exact(4) {
+        pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
 
     Some(CursorImageData {
@@ -451,6 +469,80 @@ mod tests {
     fn test_parse_invalid_xcursor() {
         assert!(parse_xcursor(b"invalid data", 24).is_none());
         assert!(parse_xcursor(b"Xcur\0\0\0\0", 24).is_none());
+    }
+
+    fn build_xcursor(
+        subtype: u32,
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        pixels: &[u32],
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        // Header (16 bytes): magic, header_bytes=16, version=1, ntoc=1
+        data.extend_from_slice(b"Xcur");
+        data.extend_from_slice(&16u32.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        // TOC entry (12 bytes): type=0xfffd0002, subtype, position=28
+        data.extend_from_slice(&0xfffd0002u32.to_le_bytes());
+        data.extend_from_slice(&subtype.to_le_bytes());
+        data.extend_from_slice(&28u32.to_le_bytes());
+        // Image chunk header (36 bytes)
+        data.extend_from_slice(&36u32.to_le_bytes());
+        data.extend_from_slice(&0xfffd0002u32.to_le_bytes());
+        data.extend_from_slice(&subtype.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes()); // chunk version
+        data.extend_from_slice(&width.to_le_bytes());
+        data.extend_from_slice(&height.to_le_bytes());
+        data.extend_from_slice(&hotspot_x.to_le_bytes());
+        data.extend_from_slice(&hotspot_y.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes()); // delay
+        for &px in pixels {
+            data.extend_from_slice(&px.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn test_parse_valid_xcursor() {
+        let data = build_xcursor(
+            24,
+            2,
+            2,
+            1,
+            1,
+            &[0xFF000001, 0xFF000002, 0xFF000003, 0xFF000004],
+        );
+        let parsed = parse_xcursor(&data, 24).expect("valid 2x2 xcursor should parse");
+        assert_eq!(parsed.width, 2);
+        assert_eq!(parsed.height, 2);
+        assert_eq!(parsed.hotspot_x, 1);
+        assert_eq!(parsed.hotspot_y, 1);
+        assert_eq!(
+            parsed.pixels,
+            vec![0xFF000001, 0xFF000002, 0xFF000003, 0xFF000004]
+        );
+    }
+
+    #[test]
+    fn test_parse_xcursor_rejects_overflow_zero_and_oversized_dimensions() {
+        // Crafted 0x80000000 x 0x80000000 dimensions wrap unchecked pixel_count * 4 to 0
+        let crafted_overflow = build_xcursor(0x80000000, 0x80000000, 0x80000000, 0, 0, &[]);
+        assert!(parse_xcursor(&crafted_overflow, 24).is_none());
+
+        // Zero dimensions must be rejected
+        assert!(parse_xcursor(&build_xcursor(24, 0, 16, 0, 0, &[]), 24).is_none());
+        assert!(parse_xcursor(&build_xcursor(24, 16, 0, 0, 0, &[]), 24).is_none());
+        assert!(parse_xcursor(&build_xcursor(24, 0, 0, 0, 0, &[]), 24).is_none());
+
+        // Dimensions exceeding limit must be rejected
+        assert!(parse_xcursor(&build_xcursor(24, 4097, 1, 0, 0, &[0; 4097]), 24).is_none());
+        assert!(parse_xcursor(&build_xcursor(24, u32::MAX, 1, 0, 0, &[]), 24).is_none());
+
+        // Truncated pixel buffer must be rejected
+        assert!(parse_xcursor(&build_xcursor(24, 2, 2, 0, 0, &[0xFF000001]), 24).is_none());
     }
 
     #[test]

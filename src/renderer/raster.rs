@@ -68,7 +68,7 @@ fn blit_alpha_mask_slice<const OPAQUE: bool>(
     let max_x = (gw - sx)
         .min(fb_w.saturating_sub(px as usize))
         .min(clip_w as usize);
-    if max_x == 0 || max_y == 0 {
+    if max_x == 0 || max_y == 0 || mask.len() < gw.saturating_mul(max_y) {
         return;
     }
 
@@ -80,6 +80,9 @@ fn blit_alpha_mask_slice<const OPAQUE: bool>(
     for y in 0..max_y {
         let src_row = y * gw + sx;
         let dst_row = ((py as usize) + y) * stride + (px as usize);
+        if src_row + max_x > mask.len() || dst_row + max_x > pixels.len() {
+            break;
+        }
 
         let src_slice = &mask[src_row..src_row + max_x];
         let dst_slice = &mut pixels[dst_row..dst_row + max_x];
@@ -248,7 +251,7 @@ pub fn blit_color_glyph_clipped(
     let max_x = (gw)
         .min(fb_w.saturating_sub(px as usize))
         .min(clip_w as usize);
-    if max_x == 0 || max_y == 0 {
+    if max_x == 0 || max_y == 0 || color_pixels.len() < gw.saturating_mul(max_y) {
         return;
     }
 
@@ -257,6 +260,9 @@ pub fn blit_color_glyph_clipped(
     for y in 0..max_y {
         let src_row = y * gw;
         let dst_row = ((py as usize) + y) * stride + (px as usize);
+        if src_row + max_x > color_pixels.len() || dst_row + max_x > pixels.len() {
+            break;
+        }
 
         let src_slice = &color_pixels[src_row..src_row + max_x];
         let dst_slice = &mut pixels[dst_row..dst_row + max_x];
@@ -304,7 +310,7 @@ pub fn blit_color_glyph_clipped_opaque(
     let max_x = (gw)
         .min(fb_w.saturating_sub(px as usize))
         .min(clip_w as usize);
-    if max_x == 0 || max_y == 0 {
+    if max_x == 0 || max_y == 0 || color_pixels.len() < gw.saturating_mul(max_y) {
         return;
     }
 
@@ -313,6 +319,9 @@ pub fn blit_color_glyph_clipped_opaque(
     for y in 0..max_y {
         let src_row = y * gw;
         let dst_row = ((py as usize) + y) * stride + (px as usize);
+        if src_row + max_x > color_pixels.len() || dst_row + max_x > pixels.len() {
+            break;
+        }
 
         let src_slice = &color_pixels[src_row..src_row + max_x];
         let dst_slice = &mut pixels[dst_row..dst_row + max_x];

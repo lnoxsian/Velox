@@ -38,8 +38,7 @@ impl Grid {
     }
 
     pub fn resize(&mut self, cols: u32, rows: u32) {
-        let new_w = (cols as usize).max(1);
-        let new_h = (rows as usize).max(1);
+        let (new_w, new_h) = crate::screen::grid::clamp_grid_dimensions(cols as usize, rows as usize);
 
         if new_w == self.width && new_h == self.height {
             return;
@@ -508,6 +507,9 @@ impl Grid {
         let evicted = (start_idx + grid_start).saturating_sub(self.scrollback.len());
         self.active_prompt_start_abs_row = anchors[0].finish(start_idx, evicted);
         self.resize_anchor_abs_row = anchors[1].finish(start_idx, evicted);
+        if evicted > 0 {
+            self.hyperlinks.shift_up(evicted);
+        }
 
         self.tab_stops.resize(new_w);
 

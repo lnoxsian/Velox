@@ -729,40 +729,44 @@ pub fn parse_color_value(val: &str, defs: &HashMap<&str, &str>, depth: usize) ->
 
     // Hex colors: #RGB, #RGBA, #RRGGBB, #RRGGBBAA
     if let Some(hex) = trimmed.strip_prefix('#') {
-        return match hex.len() {
-            3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
-                Some(
-                    0xFF000000 | ((r as u32 * 17) << 16) | ((g as u32 * 17) << 8) | (b as u32 * 17),
-                )
+        let bytes = hex.as_bytes();
+        if !bytes.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let hex_digit = |b: u8| -> u32 {
+            match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => unreachable!(),
             }
-            4 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
-                let a = u8::from_str_radix(&hex[3..4], 16).ok()?;
-                Some(
-                    ((a as u32 * 17) << 24)
-                        | ((r as u32 * 17) << 16)
-                        | ((g as u32 * 17) << 8)
-                        | (b as u32 * 17),
-                )
-            }
-            6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some(0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
-            }
-            8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                Some(((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
-            }
+        };
+        let hex_pair = |hi: u8, lo: u8| -> u32 { (hex_digit(hi) << 4) | hex_digit(lo) };
+        return match bytes {
+            [r, g, b] => Some(
+                0xFF000000
+                    | ((hex_digit(*r) * 17) << 16)
+                    | ((hex_digit(*g) * 17) << 8)
+                    | (hex_digit(*b) * 17),
+            ),
+            [r, g, b, a] => Some(
+                ((hex_digit(*a) * 17) << 24)
+                    | ((hex_digit(*r) * 17) << 16)
+                    | ((hex_digit(*g) * 17) << 8)
+                    | (hex_digit(*b) * 17),
+            ),
+            [r1, r2, g1, g2, b1, b2] => Some(
+                0xFF000000
+                    | (hex_pair(*r1, *r2) << 16)
+                    | (hex_pair(*g1, *g2) << 8)
+                    | hex_pair(*b1, *b2),
+            ),
+            [r1, r2, g1, g2, b1, b2, a1, a2] => Some(
+                (hex_pair(*a1, *a2) << 24)
+                    | (hex_pair(*r1, *r2) << 16)
+                    | (hex_pair(*g1, *g2) << 8)
+                    | hex_pair(*b1, *b2),
+            ),
             _ => None,
         };
     }
@@ -1192,8 +1196,20 @@ mod tests {
         let defs = HashMap::new();
         // 6-digit hex
         assert_eq!(parse_color_value("#222226", &defs, 0), Some(0xFF222226));
+        // 8-digit hex
+        assert_eq!(parse_color_value("#12345680", &defs, 0), Some(0x80123456));
         // 3-digit hex
         assert_eq!(parse_color_value("#fff", &defs, 0), Some(0xFFFFFFFF));
+        // 4-digit hex
+        assert_eq!(parse_color_value("#1234", &defs, 0), Some(0x44112233));
+        // Malformed / non-ASCII hex strings must return None without panicking
+        assert_eq!(parse_color_value("#éa", &defs, 0), None);
+        assert_eq!(parse_color_value("#éab", &defs, 0), None);
+        assert_eq!(parse_color_value("#ééé", &defs, 0), None);
+        assert_eq!(parse_color_value("#éééé", &defs, 0), None);
+        assert_eq!(parse_color_value("#12🦀", &defs, 0), None);
+        assert_eq!(parse_color_value("#+12", &defs, 0), None);
+        assert_eq!(parse_color_value("#xyz", &defs, 0), None);
         // named color
         assert_eq!(parse_color_value("white", &defs, 0), Some(0xFFFFFFFF));
         assert_eq!(parse_color_value("transparent", &defs, 0), Some(0x00000000));

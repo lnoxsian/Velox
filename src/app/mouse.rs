@@ -174,9 +174,9 @@ fn format_mouse_report(
     if proto.pixel || proto.sgr {
         let suffix = if is_release { b'm' } else { b'M' };
         let (x_coord, y_coord) = if proto.pixel {
-            (pixel_x + 1, pixel_y + 1)
+            (pixel_x.saturating_add(1), pixel_y.saturating_add(1))
         } else {
-            (col_idx + 1, row_idx + 1)
+            (col_idx.saturating_add(1), row_idx.saturating_add(1))
         };
         buf[0] = 0x1b;
         buf[1] = b'[';
@@ -192,9 +192,13 @@ fn format_mouse_report(
         buf[offset] = suffix;
         offset + 1
     } else if proto.utf8 {
-        let cb = if is_release { 32 + 3 } else { 32 + btn_code };
-        let cx = 32 + col_idx + 1;
-        let cy = 32 + row_idx + 1;
+        let cb = if is_release {
+            35
+        } else {
+            32usize.saturating_add(btn_code)
+        };
+        let cx = 32usize.saturating_add(col_idx).saturating_add(1);
+        let cy = 32usize.saturating_add(row_idx).saturating_add(1);
         if let (Some(cb_char), Some(cx_char), Some(cy_char)) = (
             char::from_u32(cb as u32),
             char::from_u32(cx as u32),
@@ -374,6 +378,9 @@ impl WindowState {
     }
 
     pub fn handle_cursor_moved(&mut self, position: (f64, f64), modifiers: ModifiersState) {
+        if self.tabs.is_empty() || self.should_close {
+            return;
+        }
         self.mark_interaction();
         let position_changed = (position.0 - self.mouse_x).abs() > f64::EPSILON
             || (position.1 - self.mouse_y).abs() > f64::EPSILON;
@@ -404,6 +411,9 @@ impl WindowState {
                     self.last_separator_drag_sync = Some(now);
                     self.needs_redraw = true;
                     self.content_dirty = true;
+                } else {
+                    self.dragging_separator = None;
+                    self.last_separator_drag_sync = None;
                 }
                 return;
             } else {
@@ -414,7 +424,7 @@ impl WindowState {
 
         // ── 1.5 Tab Dragging ─────────────────────────────────────────────────
         if let Some(mut dragging) = self.dragging_tab {
-            if self.is_mouse_down {
+            if self.is_mouse_down && dragging.current_index < self.tabs.len() {
                 let tab_count = self.tabs.len();
                 if tab_count > 1 {
                     let drag_distance = ((self.mouse_x as f32) - dragging.start_x).abs();
@@ -835,11 +845,19 @@ impl WindowState {
     }
 
     pub fn handle_mouse_wheel(&mut self, delta_y: f32, modifiers: ModifiersState) -> bool {
+        if self.tabs.is_empty() || self.should_close {
+            return false;
+        }
         self.mark_interaction();
         self.unhide_mouse();
 
+        if !delta_y.is_finite() {
+            return false;
+        }
+
         // Direction reversal resets accumulator so user feels immediate responsiveness
-        if (self.scroll_accumulator > 0.0 && delta_y < 0.0)
+        if !self.scroll_accumulator.is_finite()
+            || (self.scroll_accumulator > 0.0 && delta_y < 0.0)
             || (self.scroll_accumulator < 0.0 && delta_y > 0.0)
         {
             self.scroll_accumulator = 0.0;
@@ -851,8 +869,11 @@ impl WindowState {
             return false;
         }
 
-        let notches = self.scroll_accumulator.trunc() as i32;
+        let notches = self.scroll_accumulator.trunc().clamp(-1000.0, 1000.0) as i32;
         self.scroll_accumulator -= notches as f64;
+        if self.scroll_accumulator.abs() >= 1000.0 {
+            self.scroll_accumulator = 0.0;
+        }
 
         if notches != 0 {
             // Ctrl + Mouse Wheel zoom in/out
@@ -992,6 +1013,9 @@ impl WindowState {
         button: MouseButton,
         modifiers: ModifiersState,
     ) {
+        if self.tabs.is_empty() || self.should_close {
+            return;
+        }
         self.mark_interaction();
         self.unhide_mouse();
 
@@ -1114,12 +1138,16 @@ impl WindowState {
                                 has_dragged: false,
                             });
                         } else if button == MouseButton::Middle {
-                            self.close_tab(idx);
+                            if self.close_tab(idx) {
+                                self.should_close = true;
+                            }
                         }
                     }
                     TabBarHitResult::CloseTab(idx) => {
                         if button == MouseButton::Left || button == MouseButton::Middle {
-                            self.close_tab(idx);
+                            if self.close_tab(idx) {
+                                self.should_close = true;
+                            }
                         }
                     }
                     TabBarHitResult::NewTab => {
@@ -1909,5 +1937,36 @@ mod tests {
                 assert_eq!(ws.active_pane().terminal.grid.scroll_offset, 0);
             }
         }
+    }
+
+    #[test]
+    fn test_mouse_wheel_rejects_nan_and_bounds_extreme_deltas() {
+        let mut ws = crate::app::app::WindowState::create_test_window_state(
+            std::sync::Arc::new(crate::pty::master::PtyMaster::dummy()),
+            80,
+            24,
+        );
+        ws.handle_mouse_wheel(f32::NAN, ModifiersState::empty());
+        assert_eq!(ws.scroll_accumulator, 0.0);
+
+        // Extreme negative / positive deltas must not overflow i32::MIN.abs() or hang
+        ws.handle_mouse_wheel(f32::MIN, ModifiersState::empty());
+        assert!(ws.scroll_accumulator.is_finite());
+        ws.handle_mouse_wheel(f32::MAX, ModifiersState::empty());
+        assert!(ws.scroll_accumulator.is_finite());
+    }
+
+    #[test]
+    fn test_format_mouse_report_saturates_extreme_coords() {
+        let mut buf = [0u8; 64];
+        let proto = MouseProtocol {
+            sgr: true,
+            utf8: false,
+            pixel: true,
+        };
+        let n = format_mouse_report(proto, 0, 0, 0, usize::MAX, usize::MAX, false, &mut buf);
+        let s = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(s.starts_with("\x1b[<0;"));
+        assert!(s.ends_with('M'));
     }
 }

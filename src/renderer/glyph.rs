@@ -659,6 +659,11 @@ impl GlyphCache {
             self.ascii_table = [None; 512];
             // Re-rasterize into cleared atlas
             let fresh_ref = self.rasterize_glyph(key)?;
+            if self.atlas.is_full() {
+                // Single glyph exceeded MAX_ATLAS_BYTES; clear so subsequent lookups do not thrash.
+                self.atlas.clear();
+                return None;
+            }
             if let Some(idx) = key.ascii_index() {
                 self.ascii_table[idx] = Some(fresh_ref);
             } else {
@@ -883,7 +888,11 @@ impl GlyphCache {
         if let Some(ref seq) = combining_seq {
             let comb_scale = PxScale::from(font_scale);
             let should_shear = is_synthetic_italic && !is_nerd_or_pua && !is_pw_sep && !is_box && !is_braille;
-            for comb_ch in seq.chars().skip(1) {
+            for comb_ch in seq
+                .chars()
+                .skip(1)
+                .take(crate::screen::grid::MAX_COMBINING_MARKS_PER_CELL)
+            {
                 let mut comb_font = &resolved_font.font;
                 let mut comb_glyph_id = comb_font.glyph_id(comb_ch);
                 if comb_glyph_id.0 == 0
@@ -918,7 +927,10 @@ impl GlyphCache {
         }
 
         let italic_bleed: u32 = if is_synthetic_italic && !is_nerd_or_pua && !key.wide && !is_pw_sep && !is_box && !is_braille {
-            (self.baseline_y * crate::font::resolved::SYNTHETIC_ITALIC_SHEAR).ceil() as u32 + 2
+            ((self.baseline_y * crate::font::resolved::SYNTHETIC_ITALIC_SHEAR)
+                .ceil()
+                .clamp(0.0, 4096.0) as u32)
+                .saturating_add(2)
         } else {
             0
         };
@@ -1034,7 +1046,23 @@ impl GlyphCache {
     fn blit_color_glyph(&mut self, w: u32, h: u32, target_width: u32, width_mult: u8) -> GlyphRef {
         let tw = target_width;
         let th = self.cell_height;
-        if w == 0 || h == 0 || tw == 0 || th == 0 {
+        let Some(needed_u32) = (tw as usize).checked_mul(th as usize) else {
+            return GlyphRef {
+                offset: 0,
+                width: 0,
+                height: 0,
+                is_color: true,
+                width_mult,
+            };
+        };
+        if w == 0
+            || h == 0
+            || tw == 0
+            || th == 0
+            || tw > u16::MAX as u32
+            || th > u16::MAX as u32
+            || needed_u32 > crate::renderer::atlas::MAX_ATLAS_BYTES / 4
+        {
             return GlyphRef {
                 offset: 0,
                 width: 0,
@@ -1043,7 +1071,6 @@ impl GlyphCache {
                 width_mult,
             };
         }
-        let needed_u32 = (tw * th) as usize;
         self.scratch.color_pixels.clear();
         self.scratch.color_pixels.resize(needed_u32, 0);
 
@@ -1154,7 +1181,30 @@ impl GlyphCache {
         eff_adv: f32,
         width_mult: u8,
     ) -> GlyphRef {
-        let needed_alpha = (target_width * self.cell_height) as usize;
+        let Some(needed_alpha) = (target_width as usize).checked_mul(self.cell_height as usize)
+        else {
+            return GlyphRef {
+                offset: 0,
+                width: 0,
+                height: 0,
+                is_color: false,
+                width_mult,
+            };
+        };
+        if target_width == 0
+            || self.cell_height == 0
+            || target_width > u16::MAX as u32
+            || self.cell_height > u16::MAX as u32
+            || needed_alpha > crate::renderer::atlas::MAX_ATLAS_BYTES
+        {
+            return GlyphRef {
+                offset: 0,
+                width: 0,
+                height: 0,
+                is_color: false,
+                width_mult,
+            };
+        }
         self.scratch.alpha_pixels.clear();
         self.scratch.alpha_pixels.resize(needed_alpha, 0);
 
@@ -1270,72 +1320,122 @@ impl GlyphCache {
                 if let Some(img) = face.glyph_raster_image(ttf_glyph_id, self.cell_height as u16)
                     && img.format == owned_ttf_parser::RasterImageFormat::PNG
                 {
-                    let mut decoder = png::Decoder::new(std::io::Cursor::new(img.data));
-                    decoder.set_transformations(png::Transformations::EXPAND);
-                    if let Ok(mut reader) = decoder.read_info() {
-                        let out_size = reader.output_buffer_size();
-                        if self.scratch.png_buf.len() < out_size {
-                            self.scratch.png_buf.resize(out_size, 0);
-                        }
-                        if let Ok(info) = reader.next_frame(&mut self.scratch.png_buf[..out_size]) {
-                            let (output_color, _) = reader.output_color_type();
-                            if output_color == png::ColorType::Rgba {
-                                return Some((info.width, info.height));
-                            } else if output_color == png::ColorType::Rgb {
-                                let num_pixels = (info.width * info.height) as usize;
-                                let rgba_size = num_pixels * 4;
-                                if self.scratch.png_buf.len() < rgba_size {
-                                    self.scratch.png_buf.resize(rgba_size, 0);
-                                }
-                                for i in (0..num_pixels).rev() {
-                                    let r = self.scratch.png_buf[i * 3];
-                                    let g = self.scratch.png_buf[i * 3 + 1];
-                                    let b = self.scratch.png_buf[i * 3 + 2];
-                                    let dst = i * 4;
-                                    self.scratch.png_buf[dst] = r;
-                                    self.scratch.png_buf[dst + 1] = g;
-                                    self.scratch.png_buf[dst + 2] = b;
-                                    self.scratch.png_buf[dst + 3] = 255;
-                                }
-                                return Some((info.width, info.height));
-                            } else if output_color == png::ColorType::GrayscaleAlpha {
-                                let num_pixels = (info.width * info.height) as usize;
-                                let rgba_size = num_pixels * 4;
-                                if self.scratch.png_buf.len() < rgba_size {
-                                    self.scratch.png_buf.resize(rgba_size, 0);
-                                }
-                                for i in (0..num_pixels).rev() {
-                                    let gray = self.scratch.png_buf[i * 2];
-                                    let a = self.scratch.png_buf[i * 2 + 1];
-                                    let dst = i * 4;
-                                    self.scratch.png_buf[dst] = gray;
-                                    self.scratch.png_buf[dst + 1] = gray;
-                                    self.scratch.png_buf[dst + 2] = gray;
-                                    self.scratch.png_buf[dst + 3] = a;
-                                }
-                                return Some((info.width, info.height));
-                            } else if output_color == png::ColorType::Grayscale {
-                                let num_pixels = (info.width * info.height) as usize;
-                                let rgba_size = num_pixels * 4;
-                                if self.scratch.png_buf.len() < rgba_size {
-                                    self.scratch.png_buf.resize(rgba_size, 0);
-                                }
-                                for i in (0..num_pixels).rev() {
-                                    let gray = self.scratch.png_buf[i];
-                                    let dst = i * 4;
-                                    self.scratch.png_buf[dst] = gray;
-                                    self.scratch.png_buf[dst + 1] = gray;
-                                    self.scratch.png_buf[dst + 2] = gray;
-                                    self.scratch.png_buf[dst + 3] = 255;
-                                }
-                                return Some((info.width, info.height));
-                            }
-                        }
-                    }
+                    return decode_color_png_into_buf(img.data, &mut self.scratch.png_buf);
                 }
             }
         }
         None
+    }
+}
+
+const MAX_EMOJI_PNG_DIM: u32 = 2048;
+const MAX_EMOJI_PNG_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decodes an embedded color emoji PNG into `buf` as tightly packed 8-bit RGBA.
+fn decode_color_png_into_buf(png_data: &[u8], buf: &mut Vec<u8>) -> Option<(u32, u32)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+
+    let (width, height) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    if width == 0 || height == 0 || width > MAX_EMOJI_PNG_DIM || height > MAX_EMOJI_PNG_DIM {
+        return None;
+    }
+
+    let num_pixels = (width as usize).checked_mul(height as usize)?;
+    let rgba_size = num_pixels.checked_mul(4)?;
+    if rgba_size > MAX_EMOJI_PNG_BYTES {
+        return None;
+    }
+
+    let out_size = reader.output_buffer_size();
+    if out_size == 0 || out_size > MAX_EMOJI_PNG_BYTES {
+        return None;
+    }
+
+    if buf.len() < out_size {
+        buf.resize(out_size, 0);
+    }
+
+    let info = reader.next_frame(&mut buf[..out_size]).ok()?;
+    let (output_color, output_depth) = reader.output_color_type();
+    if output_depth != png::BitDepth::Eight {
+        return None;
+    }
+
+    let frame_pixels = (info.width as usize).checked_mul(info.height as usize)?;
+    let frame_rgba_size = frame_pixels.checked_mul(4)?;
+    if frame_rgba_size > MAX_EMOJI_PNG_BYTES {
+        return None;
+    }
+
+    match output_color {
+        png::ColorType::Rgba => {
+            if info.buffer_size() < frame_rgba_size {
+                return None;
+            }
+            Some((info.width, info.height))
+        }
+        png::ColorType::Rgb => {
+            let src_size = frame_pixels.checked_mul(3)?;
+            if info.buffer_size() < src_size {
+                return None;
+            }
+            if buf.len() < frame_rgba_size {
+                buf.resize(frame_rgba_size, 0);
+            }
+            for i in (0..frame_pixels).rev() {
+                let r = buf[i * 3];
+                let g = buf[i * 3 + 1];
+                let b = buf[i * 3 + 2];
+                let dst = i * 4;
+                buf[dst] = r;
+                buf[dst + 1] = g;
+                buf[dst + 2] = b;
+                buf[dst + 3] = 255;
+            }
+            Some((info.width, info.height))
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let src_size = frame_pixels.checked_mul(2)?;
+            if info.buffer_size() < src_size {
+                return None;
+            }
+            if buf.len() < frame_rgba_size {
+                buf.resize(frame_rgba_size, 0);
+            }
+            for i in (0..frame_pixels).rev() {
+                let gray = buf[i * 2];
+                let a = buf[i * 2 + 1];
+                let dst = i * 4;
+                buf[dst] = gray;
+                buf[dst + 1] = gray;
+                buf[dst + 2] = gray;
+                buf[dst + 3] = a;
+            }
+            Some((info.width, info.height))
+        }
+        png::ColorType::Grayscale => {
+            if info.buffer_size() < frame_pixels {
+                return None;
+            }
+            if buf.len() < frame_rgba_size {
+                buf.resize(frame_rgba_size, 0);
+            }
+            for i in (0..frame_pixels).rev() {
+                let gray = buf[i];
+                let dst = i * 4;
+                buf[dst] = gray;
+                buf[dst + 1] = gray;
+                buf[dst + 2] = gray;
+                buf[dst + 3] = 255;
+            }
+            Some((info.width, info.height))
+        }
+        _ => None,
     }
 }
 
@@ -1449,5 +1549,56 @@ mod tests {
             top_row_zeros,
             "Top rows of dot glyph must be zero without ghost pixels from prior scratch"
         );
+    }
+
+    #[test]
+    fn test_decode_color_png_rejects_oversized_and_strips_16bit() {
+        let mut buf = Vec::new();
+
+        // Construct a synthetic 100000x100000 IHDR PNG header (no large allocation should happen)
+        let mut oversized_png = Vec::new();
+        oversized_png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // RGBA
+        ihdr.extend_from_slice(&[0, 0, 0]); // compression, filter, interlace
+        let crc = crc32_ieee(&ihdr);
+        oversized_png.extend_from_slice(&13u32.to_be_bytes());
+        oversized_png.extend_from_slice(&ihdr);
+        oversized_png.extend_from_slice(&crc.to_be_bytes());
+
+        assert_eq!(decode_color_png_into_buf(&oversized_png, &mut buf), None);
+        assert!(buf.is_empty());
+
+        // Encode a valid 2x1 16-bit RGB PNG and ensure STRIP_16 converts it cleanly to 8-bit RGBA
+        let mut rgb16_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut rgb16_png, 2, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            let mut writer = encoder.write_header().unwrap();
+            // 2 pixels * 3 channels * 2 bytes = 12 bytes (big-endian u16)
+            let data = [
+                0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44,
+            ];
+            writer.write_image_data(&data).unwrap();
+        }
+        assert_eq!(decode_color_png_into_buf(&rgb16_png, &mut buf), Some((2, 1)));
+        assert_eq!(&buf[..8], &[0x12, 0x56, 0x9a, 255, 0xde, 0x11, 0x33, 255]);
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
     }
 }

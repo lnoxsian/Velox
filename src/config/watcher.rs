@@ -34,10 +34,12 @@ impl ConfigWatcher {
             Some(path) => {
                 let parent = path
                     .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."))
                     .to_path_buf();
                 let name = path
                     .file_name()
+                    .filter(|n| !n.is_empty())
                     .unwrap_or_else(|| OsStr::new("config.toml"))
                     .to_os_string();
                 (parent, name)
@@ -196,8 +198,9 @@ impl ConfigWatcher {
         struct AlignedBuffer([u8; 4096]);
         let mut buf = AlignedBuffer([0u8; 4096]);
         let mut matched = false;
+        const MAX_INOTIFY_READS_PER_TICK: usize = 32;
 
-        loop {
+        for _ in 0..MAX_INOTIFY_READS_PER_TICK {
             let res = unsafe {
                 libc::read(
                     self.inotify_fd.as_raw_fd(),
@@ -485,5 +488,13 @@ mod tests {
             watcher.check_events(),
             "Watcher must trigger when canonical target of symlink is modified"
         );
+    }
+
+    #[test]
+    fn test_from_resolved_path_bare_relative_filename_watches_dot() {
+        let watcher = ConfigWatcher::from_resolved_path(Some(Path::new("config.toml")))
+            .expect("Bare relative config.toml must resolve parent to '.'");
+        assert_eq!(watcher.watch_dir, Path::new("."));
+        assert_eq!(watcher.config_filename, OsStr::new("config.toml"));
     }
 }

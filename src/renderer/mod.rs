@@ -1224,16 +1224,16 @@ impl CpuRenderer {
         let char_count = text.chars().count();
         if char_count <= max_chars {
             for (idx, ch) in text.chars().enumerate() {
-                let px = start_x + (idx as u32) * tab_cw;
+                let px = start_x.saturating_add((idx as u32).saturating_mul(tab_cw));
                 self.blit_tab_char(ch, px, y, fg);
             }
         } else if max_chars > 1 {
             let take_count = max_chars.saturating_sub(1);
             for (idx, ch) in text.chars().take(take_count).enumerate() {
-                let px = start_x + (idx as u32) * tab_cw;
+                let px = start_x.saturating_add((idx as u32).saturating_mul(tab_cw));
                 self.blit_tab_char(ch, px, y, fg);
             }
-            let px = start_x + (take_count as u32) * tab_cw;
+            let px = start_x.saturating_add((take_count as u32).saturating_mul(tab_cw));
             self.blit_tab_char('…', px, y, fg);
         } else if max_chars == 1
             && let Some(ch) = text.chars().next()
@@ -1289,7 +1289,13 @@ impl CpuRenderer {
         self.framebuffer.fill_span(0, 0, w, csd_height, bar_bg);
 
         // 2. Render rounded top corners when not maximized (GTK Adwaita 10px radius)
-        if !is_maximized && w >= 24 && csd_height >= 12 {
+        if !is_maximized
+            && w >= 24
+            && csd_height >= 12
+            && self.framebuffer.height >= 10
+            && self.framebuffer.width >= w
+            && self.framebuffer.stride >= w as usize
+        {
             let stride = self.framebuffer.stride;
 
             // Top-left corner (precomputed mask lookup)
@@ -1678,7 +1684,7 @@ impl CpuRenderer {
             let close_space = if tab_bar.show_close_button { 24.0 } else { 8.0 };
             let max_text_w = (actual_w as f32 - 16.0 - close_space).max(0.0);
             let max_chars = (max_text_w / (tab_cw as f32)).floor() as usize;
-            let text_start_x = tab_x + 8;
+            let text_start_x = tab_x.saturating_add(8);
 
             self.blit_truncated_text(
                 &tab.title,
@@ -1691,7 +1697,7 @@ impl CpuRenderer {
 
             // Close button
             if tab_bar.show_close_button {
-                let close_x = tab_x + actual_w.saturating_sub(20);
+                let close_x = tab_x.saturating_add(actual_w.saturating_sub(20));
                 let close_fg = if tab.is_close_hovered {
                     self.palette.ansi_colors[1]
                 } else {
@@ -1706,14 +1712,14 @@ impl CpuRenderer {
             let btn_x = (tab_count as f32 * tab_w + 4.0) as u32;
             let btn_w = 24u32;
             let btn_h = bar_h.saturating_sub(4);
-            let btn_y = csd_y_offset + 2u32;
+            let btn_y = csd_y_offset.saturating_add(2);
 
             if tab_bar.is_new_tab_hovered {
                 self.framebuffer
                     .fill_span(btn_x, btn_y, btn_w, btn_h, self.palette.tab_hover_bg);
             }
 
-            let plus_x = btn_x + (btn_w.saturating_sub(tab_cw)) / 2;
+            let plus_x = btn_x.saturating_add((btn_w.saturating_sub(tab_cw)) / 2);
             let plus_fg = if tab_bar.is_new_tab_hovered {
                 self.palette.default_fg
             } else {
@@ -1750,11 +1756,11 @@ impl CpuRenderer {
         // 3. Render message text and dismiss indicator
         let tab_cw = self.tab_glyph_cache.cell_width;
         let tab_ch = self.tab_glyph_cache.cell_height;
-        let char_baseline_y = y_offset + (height.saturating_sub(tab_ch)) / 2;
+        let char_baseline_y = y_offset.saturating_add((height.saturating_sub(tab_ch)) / 2);
 
         let hint_str = "[Esc]";
-        let hint_w = (hint_str.chars().count() as u32) * tab_cw;
-        let hint_x = w.saturating_sub(hint_w + 10);
+        let hint_w = (hint_str.chars().count() as u32).saturating_mul(tab_cw);
+        let hint_x = w.saturating_sub(hint_w.saturating_add(10));
         let hint_color = if banner.dismiss_hovered {
             self.palette.default_fg
         } else {
@@ -1762,12 +1768,12 @@ impl CpuRenderer {
         };
 
         for (i, ch) in hint_str.chars().enumerate() {
-            let px = hint_x + (i as u32) * tab_cw;
+            let px = hint_x.saturating_add((i as u32).saturating_mul(tab_cw));
             self.blit_tab_char(ch, px, char_baseline_y, hint_color);
         }
 
         let text_start_x = 10u32;
-        let max_text_w = (hint_x.saturating_sub(text_start_x + 8)) as f32;
+        let max_text_w = (hint_x.saturating_sub(text_start_x.saturating_add(8))) as f32;
         let max_chars = (max_text_w / (tab_cw.max(1) as f32)).floor() as usize;
 
         self.blit_truncated_text(
@@ -1869,13 +1875,13 @@ impl CpuRenderer {
         self.framebuffer
             .draw_rect_border(box_x, box_y, box_w, box_h, border_color);
 
-        let char_baseline_y = box_y + (box_h.saturating_sub(tab_ch)) / 2;
-        let mut cur_x = box_x + padding_h;
+        let char_baseline_y = box_y.saturating_add((box_h.saturating_sub(tab_ch)) / 2);
+        let mut cur_x = box_x.saturating_add(padding_h);
 
         // 3. Label "Find: "
         for ch in "Find: ".chars() {
             self.blit_tab_char(ch, cur_x, char_baseline_y, label_color);
-            cur_x += tab_cw;
+            cur_x = cur_x.saturating_add(tab_cw);
         }
 
         // 4. Status indicator on the right side (zero-allocation stack buffer)
@@ -1893,11 +1899,11 @@ impl CpuRenderer {
             std::str::from_utf8(&status_buf[..len]).unwrap_or("[Esc]")
         };
 
-        let status_w = (status_str.chars().count() as u32) * tab_cw;
-        let status_x = (box_x + box_w).saturating_sub(status_w + padding_h);
+        let status_w = (status_str.chars().count() as u32).saturating_mul(tab_cw);
+        let status_x = (box_x.saturating_add(box_w)).saturating_sub(status_w.saturating_add(padding_h));
 
         // 5. Query text
-        let query_avail_w = status_x.saturating_sub(cur_x + 4);
+        let query_avail_w = status_x.saturating_sub(cur_x.saturating_add(4));
         let max_query_chars = (query_avail_w / tab_cw) as usize;
 
         let total_chars = search.query.chars().count();
@@ -1918,7 +1924,7 @@ impl CpuRenderer {
             .take(max_query_chars)
             .enumerate()
         {
-            let px = cur_x + (idx as u32) * tab_cw;
+            let px = cur_x.saturating_add((idx as u32).saturating_mul(tab_cw));
             self.blit_tab_char(ch, px, char_baseline_y, text_color);
         }
 
@@ -1926,7 +1932,7 @@ impl CpuRenderer {
         if search.cursor_pos >= window_start {
             let rel_cursor = search.cursor_pos - window_start;
             if rel_cursor <= max_query_chars {
-                let cursor_px = cur_x + (rel_cursor as u32) * tab_cw;
+                let cursor_px = cur_x.saturating_add((rel_cursor as u32).saturating_mul(tab_cw));
                 if cursor_px < status_x {
                     self.framebuffer
                         .fill_span(cursor_px, char_baseline_y, 2, tab_ch, cursor_color);
@@ -1936,7 +1942,7 @@ impl CpuRenderer {
 
         // 7. Status counter
         for (i, ch) in status_str.chars().enumerate() {
-            let px = status_x + (i as u32) * tab_cw;
+            let px = status_x.saturating_add((i as u32).saturating_mul(tab_cw));
             self.blit_tab_char(ch, px, char_baseline_y, count_color);
         }
 
@@ -1985,8 +1991,8 @@ impl CpuRenderer {
 
         // 2. Prompt label + running process summary on the left
         let padding_h = 10u32;
-        let char_baseline_y = by + (bh.saturating_sub(tab_ch)) / 2;
-        let mut cur_x = bx + padding_h;
+        let char_baseline_y = by.saturating_add((bh.saturating_sub(tab_ch)) / 2);
+        let mut cur_x = bx.saturating_add(padding_h);
         let max_text_right = layout.yes_rect.0.saturating_sub(padding_h);
         let total_avail_chars = (max_text_right.saturating_sub(cur_x) / tab_cw) as usize;
 
@@ -1995,7 +2001,7 @@ impl CpuRenderer {
         if total_avail_chars > prefix_chars + 10 {
             for ch in prefix.chars() {
                 self.blit_tab_char(ch, cur_x, char_baseline_y, label_color);
-                cur_x += tab_cw;
+                cur_x = cur_x.saturating_add(tab_cw);
             }
 
             let mut msg_buf = [0u8; 160];
@@ -2018,7 +2024,7 @@ impl CpuRenderer {
         } else if total_avail_chars > prefix_chars {
             for ch in prefix.chars() {
                 self.blit_tab_char(ch, cur_x, char_baseline_y, label_color);
-                cur_x += tab_cw;
+                cur_x = cur_x.saturating_add(tab_cw);
             }
             let remaining_chars = total_avail_chars.saturating_sub(prefix_chars);
             self.blit_truncated_text(
@@ -2213,8 +2219,8 @@ impl CpuRenderer {
         let tile_y = pane.rect.y.round() as u32;
         let tile_w = pane.rect.width.round() as u32;
         let tile_h = pane.rect.height.round() as u32;
-        let max_x = (tile_x + tile_w).min(self.framebuffer.width);
-        let max_y = (tile_y + tile_h).min(self.framebuffer.height);
+        let max_x = tile_x.saturating_add(tile_w).min(self.framebuffer.width);
+        let max_y = tile_y.saturating_add(tile_h).min(self.framebuffer.height);
         let default_pane_bg = if pane.theme.default_bg == self.palette.raw_default_bg {
             self.palette.default_bg
         } else {
@@ -2261,8 +2267,10 @@ impl CpuRenderer {
 
         if can_scroll_optimize {
             let top_py = py_offset;
-            let bottom_py = (py_offset + (grid_h as u32) * cell_h).min(max_y);
-            if bottom_py > top_py + cell_h {
+            let bottom_py = py_offset
+                .saturating_add((grid_h as u32).saturating_mul(cell_h))
+                .min(max_y);
+            if bottom_py > top_py.saturating_add(cell_h) {
                 self.framebuffer
                     .scroll_region_up(top_py, bottom_py, cell_h, default_pane_bg);
                 pane_min_y = pane_min_y.min(top_py);
@@ -2439,11 +2447,11 @@ impl CpuRenderer {
             state.row_states[y].last_cursor = row_info.current_cursor;
             state.row_states[y].last_selection_range = row_info.current_selection;
 
-            let py = py_offset + (y as u32) * cell_h;
+            let py = py_offset.saturating_add((y as u32).saturating_mul(cell_h));
             if py >= max_y {
                 break;
             }
-            let row_end_y = (py + cell_h).min(max_y);
+            let row_end_y = py.saturating_add(cell_h).min(max_y);
             pane_min_y = pane_min_y.min(py);
             pane_max_y = pane_max_y.max(row_end_y);
 
@@ -2712,8 +2720,8 @@ impl CpuRenderer {
                         continue;
                     }
 
-                    let px = px_offset + (col as u32) * cell_w;
-                    if px + cell_w > max_x {
+                    let px = px_offset.saturating_add((col as u32).saturating_mul(cell_w));
+                    if px.saturating_add(cell_w) > max_x {
                         break;
                     }
 
@@ -2749,8 +2757,9 @@ impl CpuRenderer {
                             let mut span_count = 1usize;
                             while col + span_count < max_col {
                                 let next_col = col + span_count;
-                                let next_px = px_offset + (next_col as u32) * cell_w;
-                                if next_px + cell_w > max_x {
+                                let next_px = px_offset
+                                    .saturating_add((next_col as u32).saturating_mul(cell_w));
+                                if next_px.saturating_add(cell_w) > max_x {
                                     break;
                                 }
                                 let next_cell = &row_cells[next_col];
@@ -2793,7 +2802,7 @@ impl CpuRenderer {
                                 '\u{2581}'..='\u{2587}' => {
                                     let frac = (cell.character as u32 - 0x2580) as f32 / 8.0;
                                     let h = ((cell_h as f32 * frac).round() as u32).max(1);
-                                    let y = py + cell_h.saturating_sub(h);
+                                    let y = py.saturating_add(cell_h.saturating_sub(h));
                                     let h_clip = max_y.saturating_sub(y);
                                     fb.fill_span(px, y, span_w, h.min(h_clip), fg);
                                 }
@@ -2963,8 +2972,8 @@ impl CpuRenderer {
             if let Some((cursor_x, cursor_shape, _)) = row_info.current_cursor
                 && (!is_focused || cursor_shape != CursorShape::Block)
             {
-                let cursor_px = px_offset + (cursor_x as u32) * cell_w;
-                let cursor_py = py_offset + (y as u32) * cell_h;
+                let cursor_px = px_offset.saturating_add((cursor_x as u32).saturating_mul(cell_w));
+                let cursor_py = py_offset.saturating_add((y as u32).saturating_mul(cell_h));
 
                 let cursor_color = if cursor_x < grid_w {
                     resolved[cursor_x].fg
@@ -2972,7 +2981,9 @@ impl CpuRenderer {
                     palette.default_fg
                 };
 
-                if cursor_px + cell_w <= max_x && cursor_py + cell_h <= max_y {
+                if cursor_px.saturating_add(cell_w) <= max_x
+                    && cursor_py.saturating_add(cell_h) <= max_y
+                {
                     draw_cursor(
                         fb,
                         cursor_px,
@@ -2997,7 +3008,7 @@ impl CpuRenderer {
         state.last_selection_bounds = selection_bounds;
 
         if pane_full_redraw {
-            Some((tile_y, (tile_y + tile_h).min(fb.height)))
+            Some((tile_y, tile_y.saturating_add(tile_h).min(fb.height)))
         } else if pane_min_y < pane_max_y {
             Some((pane_min_y, pane_max_y))
         } else {
@@ -3365,5 +3376,25 @@ mod tests {
                 idx, expected, is_dirty
             );
         }
+    }
+
+    #[test]
+    fn test_render_csd_title_bar_small_framebuffer_height_no_panic() {
+        let theme = Theme::default();
+        let mut renderer = CpuRenderer::new("monospace", 14.0, 1.0, &theme, 120, 6, true, 1.0);
+        let palette = crate::window::csd::CsdPalette::dark();
+        let layout = crate::window::csd::CsdButtonLayout::parse(":minimize,maximize,close");
+
+        // Unmaximized height < 10 with w >= 24 and csd_height >= 12 must not panic
+        renderer.render_csd_title_bar(
+            "Velox",
+            36,
+            true,
+            false,
+            None,
+            None,
+            &layout,
+            &palette,
+        );
     }
 }

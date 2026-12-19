@@ -9,6 +9,9 @@ impl WindowState {
         text: Option<&str>,
         modifiers: ModifiersState,
     ) -> bool {
+        if self.tabs.is_empty() || self.should_close {
+            return false;
+        }
         self.mark_interaction();
 
         log::debug!(
@@ -295,7 +298,9 @@ impl WindowState {
                                 return false;
                             }
                             b'w' => {
-                                self.close_pane();
+                                if self.close_pane() {
+                                    self.should_close = true;
+                                }
                                 log::debug!("Velox shortcut: close pane");
                                 return false;
                             }

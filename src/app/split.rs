@@ -23,6 +23,7 @@ pub const MAX_FONT_SIZE_SCALE: f32 = 5.0;
 
 pub const MIN_FONT_SIZE: f32 = 1.0;
 pub const MAX_FONT_SIZE: f32 = 2048.0;
+pub const MAX_SPLIT_PANES: usize = 64;
 
 /// Dynamically calculates maximum font size allowing at least target_rows (default 1) in available_height.
 #[inline]
@@ -235,6 +236,15 @@ pub struct SplitLayoutContext {
     pub min_rows: usize,
 }
 
+#[inline]
+fn sanitize_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(0.05, 0.95)
+    } else {
+        0.5
+    }
+}
+
 impl SplitNode {
     /// Zero-allocation calculation of layout height for a target pane in the split tree.
     pub fn find_pane_height(
@@ -261,7 +271,7 @@ impl SplitNode {
                 second,
                 ..
             } => {
-                let ratio = ratio.clamp(0.05, 0.95);
+                let ratio = sanitize_split_ratio(*ratio);
                 match direction {
                     SplitDirection::Vertical => first
                         .find_pane_height(target_id, h, sep_size, min_rows, base_ch_f, padding_y)
@@ -455,7 +465,7 @@ impl SplitNode {
                 ..
             } => {
                 if *id == target_split_id {
-                    *ratio = new_ratio.clamp(0.05, 0.95);
+                    *ratio = sanitize_split_ratio(new_ratio);
                     true
                 } else if first.set_split_ratio(target_split_id, new_ratio) {
                     true
@@ -494,7 +504,11 @@ impl SplitNode {
                         return true;
                     }
                     if *direction == match_direction {
-                        *ratio = (*ratio + delta).clamp(0.05, 0.95);
+                        if delta.is_finite() {
+                            *ratio = sanitize_split_ratio(*ratio + delta);
+                        } else {
+                            *ratio = sanitize_split_ratio(*ratio);
+                        }
                         return true;
                     }
                 }
@@ -569,7 +583,7 @@ impl SplitNode {
                 first,
                 second,
             } => {
-                let ratio = ratio.clamp(0.05, 0.95);
+                let ratio = sanitize_split_ratio(*ratio);
                 match direction {
                     SplitDirection::Vertical => {
                         let avail_w = (w - ctx.sep_size).max(0.0);
@@ -739,56 +753,36 @@ impl SplitTree {
         ratio: f32,
         split_id: SplitId,
     ) -> bool {
-        fn do_split(
-            node: &mut SplitNode,
-            target_id: PaneId,
-            new_pane: Option<Pane>,
-            direction: SplitDirection,
-            ratio: f32,
-            split_id: SplitId,
-        ) -> (bool, Option<Pane>) {
-            let mut pane_holder = new_pane;
+        if self.pane_count() >= MAX_SPLIT_PANES {
+            return false;
+        }
+        let mut new_pane = Some(new_pane);
+        let mut stack: Vec<&mut SplitNode> = vec![&mut self.root];
+        while let Some(node) = stack.pop() {
             match node {
                 SplitNode::Pane(p) => {
                     if p.id == target_id {
-                        if let Some(new_p) = pane_holder.take() {
+                        if let Some(new_p) = new_pane.take() {
                             let old_p = std::mem::replace(p, Pane::dummy());
                             *node = SplitNode::Split {
                                 id: split_id,
                                 direction,
-                                ratio: ratio.clamp(0.05, 0.95),
+                                ratio: sanitize_split_ratio(ratio),
                                 first: Box::new(SplitNode::Pane(old_p)),
                                 second: Box::new(SplitNode::Pane(new_p)),
                             };
-                            (true, None)
-                        } else {
-                            (false, None)
+                            return true;
                         }
-                    } else {
-                        (false, pane_holder)
+                        return false;
                     }
                 }
                 SplitNode::Split { first, second, .. } => {
-                    let (ok_first, rem) =
-                        do_split(first, target_id, pane_holder, direction, ratio, split_id);
-                    if ok_first {
-                        (true, None)
-                    } else {
-                        do_split(second, target_id, rem, direction, ratio, split_id)
-                    }
+                    stack.push(second);
+                    stack.push(first);
                 }
             }
         }
-
-        let (success, _) = do_split(
-            &mut self.root,
-            target_id,
-            Some(new_pane),
-            direction,
-            ratio,
-            split_id,
-        );
-        success
+        false
     }
 
     pub fn remove_pane(&mut self, target_id: PaneId) -> Option<Pane> {
@@ -939,4 +933,63 @@ pub fn find_neighbor_pane(
     }
 
     best_candidate.map(|(id, _)| id)
+}
+
+impl Drop for SplitTree {
+    fn drop(&mut self) {
+        let root = std::mem::replace(&mut self.root, SplitNode::Pane(Pane::dummy()));
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let SplitNode::Split { first, second, .. } = node {
+                stack.push(*first);
+                stack.push(*second);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_tree_enforces_max_panes_and_drops_iteratively() {
+        let mut tree = SplitTree::new(Pane::dummy());
+        let mut last_id = 0u64;
+        for i in 1..=(MAX_SPLIT_PANES as u64 + 10) {
+            let mut pane = Pane::dummy();
+            pane.id = i;
+            let ok = tree.split_pane(
+                last_id,
+                pane,
+                SplitDirection::Vertical,
+                0.5,
+                i,
+            );
+            if i < MAX_SPLIT_PANES as u64 {
+                assert!(ok);
+                last_id = i;
+            } else {
+                assert!(!ok, "split beyond MAX_SPLIT_PANES must be rejected");
+            }
+        }
+        assert_eq!(tree.pane_count(), MAX_SPLIT_PANES);
+    }
+
+    #[test]
+    fn test_split_ratio_nan_and_inf_are_sanitized() {
+        let mut p1 = Pane::dummy();
+        p1.id = 1;
+        let mut p2 = Pane::dummy();
+        p2.id = 2;
+        let mut tree = SplitTree::new(p1);
+        assert!(tree.split_pane(1, p2, SplitDirection::Vertical, f32::NAN, 10));
+        assert!(tree.set_split_ratio(10, f32::NAN));
+        assert!(tree.adjust_ancestor_split_ratio(1, f32::INFINITY));
+
+        let (pane_rects, _sep_rects) =
+            tree.calculate_layout(0.0, 0.0, 800.0, 600.0, 2.0, 0.0, 0.0, 8, 16, 14.0, 5, 2);
+        assert_eq!(pane_rects.len(), 2);
+        assert!(pane_rects.iter().all(|r| r.width.is_finite() && r.width > 0.0));
+    }
 }

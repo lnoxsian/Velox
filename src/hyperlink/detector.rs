@@ -36,12 +36,12 @@ fn scan_raw_matches(text: &str) -> smallvec::SmallVec<[(usize, usize); 4]> {
         return smallvec::SmallVec::new();
     }
 
-    let mut raw_matches: smallvec::SmallVec<[(usize, usize); 4]> = smallvec::SmallVec::new();
     let schemes = [
         "https://", "http://", "file://", "mailto:", "ftp://", "git://", "ssh://", "www.",
     ];
 
-    for scheme in &schemes {
+    let mut candidates: smallvec::SmallVec<[(usize, usize, usize); 8]> = smallvec::SmallVec::new();
+    for (scheme_idx, scheme) in schemes.iter().enumerate() {
         let mut start_search = 0;
         while start_search < bytes.len() {
             while start_search < bytes.len() && !text.is_char_boundary(start_search) {
@@ -104,20 +104,28 @@ fn scan_raw_matches(text: &str) -> smallvec::SmallVec<[(usize, usize); 4]> {
             }
 
             if end_idx > abs_start + scheme.len() {
-                // Ensure this range does not overlap with an already discovered URL
-                let overlaps = raw_matches
-                    .iter()
-                    .any(|&(s, e)| !(end_idx <= s || abs_start >= e));
-                if !overlaps {
-                    raw_matches.push((abs_start, end_idx));
-                }
+                candidates.push((abs_start, end_idx, scheme_idx));
             }
 
             start_search = end_idx;
         }
     }
 
-    raw_matches.sort_by_key(|&(start, _)| start);
+    candidates.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.1.cmp(&a.1))
+    });
+
+    let mut raw_matches: smallvec::SmallVec<[(usize, usize); 4]> =
+        smallvec::SmallVec::with_capacity(candidates.len().min(4));
+    let mut last_end = 0usize;
+    for (start, end, _) in candidates {
+        if start >= last_end {
+            raw_matches.push((start, end));
+            last_end = end;
+        }
+    }
     raw_matches
 }
 
@@ -324,5 +332,12 @@ mod tests {
             let _ = is_url_at(text, col);
         }
         for_each_url(text, |_, _| {});
+    }
+
+    #[test]
+    fn test_many_urls_on_single_line_completes_quickly() {
+        let line = "https://a ".repeat(4000);
+        let urls = detect(&line);
+        assert_eq!(urls.len(), 4000);
     }
 }

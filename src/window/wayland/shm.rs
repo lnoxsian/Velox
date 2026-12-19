@@ -44,6 +44,10 @@ pub struct BufferSlot<Id> {
     pub pending_destroy: bool,
 }
 
+/// Maximum number of obsolete buffers kept in `retired_buffers` while awaiting
+/// compositor release events during rapid resize bursts.
+pub const MAX_RETIRED_BUFFERS: usize = 32;
+
 /// Generic, mockable state machine tracking buffer ownership, released-buffer reuse,
 /// and safe resize/destruction lifecycles.
 #[derive(Debug, Clone)]
@@ -83,6 +87,14 @@ impl<Id: Clone + Eq + std::hash::Hash> BufferLifecycleState<Id> {
                     slot.pending_destroy = true;
                     self.retired_buffers.push(slot);
                 }
+            }
+            while self.retired_buffers.len() > MAX_RETIRED_BUFFERS {
+                let evicted = self.retired_buffers.remove(0);
+                log::warn!(
+                    "Evicting retired Wayland buffer after exceeding MAX_RETIRED_BUFFERS ({})",
+                    MAX_RETIRED_BUFFERS
+                );
+                immediate_destroys.push(evicted.id);
             }
             self.width = width;
             self.height = height;
@@ -427,11 +439,10 @@ impl ShmPoolBacking {
         }
         guard.fd = fd;
 
-        let trunc_res = unsafe { libc::ftruncate(fd, alloc_bytes as libc::off_t) };
-        if trunc_res < 0 {
+        if let Err(err) = allocate_shm_fd(fd, alloc_bytes) {
             return Err(WaylandBufferError::Ftruncate {
                 size: alloc_bytes,
-                source: std::io::Error::last_os_error(),
+                source: err,
             });
         }
 
@@ -484,11 +495,10 @@ impl ShmPoolBacking {
         let i32_alloc = i32::try_from(alloc_bytes)
             .map_err(|_| WaylandBufferError::ProtocolLimitExceeded("pool size exceeds i32::MAX"))?;
 
-        let trunc_res = unsafe { libc::ftruncate(self.fd, alloc_bytes as libc::off_t) };
-        if trunc_res < 0 {
+        if let Err(err) = allocate_shm_fd(self.fd, alloc_bytes) {
             return Err(WaylandBufferError::Ftruncate {
                 size: alloc_bytes,
-                source: std::io::Error::last_os_error(),
+                source: err,
             });
         }
 
@@ -543,6 +553,29 @@ impl Drop for ShmPoolBacking {
             self.fd = -1;
         }
     }
+}
+
+fn allocate_shm_fd(fd: RawFd, alloc_bytes: usize) -> Result<(), std::io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        let rc = loop {
+            let r = unsafe { libc::posix_fallocate(fd, 0, alloc_bytes as libc::off_t) };
+            if r != libc::EINTR {
+                break r;
+            }
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        if rc != libc::EOPNOTSUPP && rc != libc::EINVAL {
+            return Err(std::io::Error::from_raw_os_error(rc));
+        }
+    }
+    let trunc_res = unsafe { libc::ftruncate(fd, alloc_bytes as libc::off_t) };
+    if trunc_res < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub struct WaylandShmBuffer {
@@ -755,5 +788,35 @@ impl WaylandBufferPool {
 
     pub fn lifecycle(&self) -> &BufferLifecycleState<ObjectId> {
         &self.lifecycle
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_retired_buffers_bounded_on_rapid_resize_without_release() {
+        let mut pool = BufferLifecycleState::new(3);
+        let mut next_id = 1u32;
+
+        for i in 0..64u32 {
+            let w = 100 + i;
+            let h = 100 + i;
+            let (action, destroys) = pool.acquire(w, h);
+            assert!(matches!(action, AcquireAction::AllocateNew));
+            let id = next_id;
+            next_id += 1;
+            pool.register_new(id, w, h);
+            pool.submit(&id);
+            assert!(pool.retired_count() <= MAX_RETIRED_BUFFERS);
+            if i as usize > MAX_RETIRED_BUFFERS {
+                assert!(
+                    destroys.len() <= 1,
+                    "excess retired buffers should be evicted one per resize"
+                );
+            }
+        }
+        assert_eq!(pool.retired_count(), MAX_RETIRED_BUFFERS);
     }
 }

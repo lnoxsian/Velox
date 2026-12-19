@@ -619,7 +619,17 @@ impl Terminal {
         self.cell_height_px = ch.max(1);
     }
 
+    pub const MAX_OUTGOING_BYTES: usize = 16 * 1024 * 1024;
+
     pub fn send_to_shell(&mut self, data: &[u8]) {
+        if self.outgoing.len().saturating_add(data.len()) > Self::MAX_OUTGOING_BYTES {
+            log::warn!(
+                "Dropping terminal outgoing payload ({} bytes) exceeding MAX_OUTGOING_BYTES ({})",
+                data.len(),
+                Self::MAX_OUTGOING_BYTES
+            );
+            return;
+        }
         self.outgoing.extend_from_slice(data);
     }
 
@@ -1003,8 +1013,8 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, cols: u32, rows: u32) {
-        let new_w = (cols as usize).max(1);
-        let new_h = (rows as usize).max(1);
+        let (new_w, new_h) =
+            crate::screen::grid::clamp_grid_dimensions(cols as usize, rows as usize);
 
         let normal_changed = self.grid.width != new_w || self.grid.height != new_h;
         let alternate_changed = self.alt_grid.width != new_w || self.alt_grid.height != new_h;

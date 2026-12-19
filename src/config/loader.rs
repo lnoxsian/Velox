@@ -1,7 +1,69 @@
 use crate::config::config::Config;
 use crate::config::defaults::default_config;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `contents` to `path` using a unique sibling temporary file,
+/// `sync_all`, and `fs::rename`, cleaning up the temp file on failure.
+pub fn atomic_write_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+
+    let (mut file, tmp_path) = {
+        let mut chosen = None;
+        for attempt in 0..16 {
+            let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    chosen = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        chosen.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Failed to allocate unique temporary file",
+            )
+        })?
+    };
+
+    let write_res = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticSeverity {
@@ -251,10 +313,53 @@ pub fn load_with_diagnostics() -> (Config, Vec<ConfigDiagnostic>, Option<PathBuf
         return (default_config(), Vec::new(), Some(path));
     }
 
-    match fs::read_to_string(&path) {
+    read_config_path_with_diagnostics(&path)
+}
+
+pub const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_config_path_with_diagnostics(path: &Path) -> (Config, Vec<ConfigDiagnostic>, Option<PathBuf>) {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                let diags = vec![ConfigDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    message: format!("Config path {} is not a regular file", path.display()),
+                    line: None,
+                    col: None,
+                }];
+                return (default_config(), diags, Some(path.to_path_buf()));
+            }
+            if meta.len() > MAX_CONFIG_FILE_BYTES {
+                let diags = vec![ConfigDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    message: format!(
+                        "Config file {} exceeds maximum size ({} > {} bytes)",
+                        path.display(),
+                        meta.len(),
+                        MAX_CONFIG_FILE_BYTES
+                    ),
+                    line: None,
+                    col: None,
+                }];
+                return (default_config(), diags, Some(path.to_path_buf()));
+            }
+        }
+        Err(e) => {
+            let diags = vec![ConfigDiagnostic {
+                severity: DiagnosticSeverity::Error,
+                message: format!("Failed to stat config file {}: {}", path.display(), e),
+                line: None,
+                col: None,
+            }];
+            return (default_config(), diags, Some(path.to_path_buf()));
+        }
+    }
+
+    match fs::read_to_string(path) {
         Ok(contents) => {
             let (cfg, diags) = load_from_str(&contents);
-            (cfg, diags, Some(path))
+            (cfg, diags, Some(path.to_path_buf()))
         }
         Err(e) => {
             let diags = vec![ConfigDiagnostic {
@@ -263,7 +368,7 @@ pub fn load_with_diagnostics() -> (Config, Vec<ConfigDiagnostic>, Option<PathBuf
                 line: None,
                 col: None,
             }];
-            (default_config(), diags, Some(path))
+            (default_config(), diags, Some(path.to_path_buf()))
         }
     }
 }
@@ -296,6 +401,37 @@ pub fn save(config: &Config) -> Result<(), ConfigError> {
     }
 
     let contents = toml::to_string_pretty(config).map_err(|e| ConfigError::Toml(e.to_string()))?;
-    fs::write(&path, contents).map_err(ConfigError::Io)?;
+    atomic_write_file(&path, contents.as_bytes()).map_err(ConfigError::Io)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_config_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.toml");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(MAX_CONFIG_FILE_BYTES + 1).unwrap();
+        let (_cfg, diags, _) = read_config_path_with_diagnostics(&big);
+        assert!(diags
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error && d.message.contains("exceeds maximum size")));
+    }
+
+    #[test]
+    fn test_atomic_write_file_replaces_without_leftover_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        atomic_write_file(&target, b"first = 1\n").unwrap();
+        atomic_write_file(&target, b"second = 2\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second = 2\n");
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
 }

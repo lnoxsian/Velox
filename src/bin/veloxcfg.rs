@@ -3,11 +3,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write, stdout};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use velox::config::config::{
     Config, ConfigColors, InvalidColorSpec, TabBarVisibility, normalize_color_spec,
 };
 use velox::config::defaults::default_config;
-use velox::config::loader::{config_path, load_from_str};
+use velox::config::loader::{atomic_write_file, config_path, load_from_str};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ThemePreset {
@@ -146,6 +147,86 @@ fn get_terminal_dimensions() -> (usize, usize) {
     }
 }
 
+static STDIN_EOF: AtomicBool = AtomicBool::new(false);
+static TERMINAL_RESIZED: AtomicBool = AtomicBool::new(false);
+static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static INITIAL_TERMIOS_READY: AtomicBool = AtomicBool::new(false);
+static mut INITIAL_TERMIOS: libc::termios = unsafe { std::mem::zeroed() };
+
+extern "C" fn handle_sigwinch(_sig: libc::c_int) {
+    TERMINAL_RESIZED.store(true, Ordering::Release);
+}
+
+extern "C" fn restore_terminal_on_signal(sig: libc::c_int) {
+    if RAW_MODE_ACTIVE.load(Ordering::Acquire) {
+        let seq = b"\x1b[?25h\n";
+        unsafe {
+            let _ = libc::write(
+                libc::STDOUT_FILENO,
+                seq.as_ptr() as *const libc::c_void,
+                seq.len(),
+            );
+            if INITIAL_TERMIOS_READY.load(Ordering::Acquire) {
+                libc::tcsetattr(
+                    libc::STDIN_FILENO,
+                    libc::TCSANOW,
+                    std::ptr::addr_of!(INITIAL_TERMIOS),
+                );
+            }
+        }
+    }
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+fn install_terminal_cleanup_hooks() {
+    unsafe {
+        let mut orig: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut orig) == 0 {
+            std::ptr::write(std::ptr::addr_of_mut!(INITIAL_TERMIOS), orig);
+            INITIAL_TERMIOS_READY.store(true, Ordering::Release);
+        }
+
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = restore_terminal_on_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESETHAND;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+
+        // Use SA_RESTART = 0 so blocked read_key() wakes promptly with EINTR on resize
+        let mut winch_sa: libc::sigaction = std::mem::zeroed();
+        winch_sa.sa_sigaction = handle_sigwinch as *const () as usize;
+        libc::sigemptyset(&mut winch_sa.sa_mask);
+        winch_sa.sa_flags = 0;
+        libc::sigaction(libc::SIGWINCH, &winch_sa, std::ptr::null_mut());
+    }
+
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if RAW_MODE_ACTIVE.swap(false, Ordering::AcqRel) {
+            let seq = b"\x1b[?25h\n";
+            unsafe {
+                let _ = libc::write(
+                    libc::STDOUT_FILENO,
+                    seq.as_ptr() as *const libc::c_void,
+                    seq.len(),
+                );
+                if INITIAL_TERMIOS_READY.load(Ordering::Acquire) {
+                    libc::tcsetattr(
+                        libc::STDIN_FILENO,
+                        libc::TCSANOW,
+                        std::ptr::addr_of!(INITIAL_TERMIOS),
+                    );
+                }
+            }
+        }
+        prev_hook(info);
+    }));
+}
+
 struct RawModeGuard {
     orig: nix::sys::termios::Termios,
 }
@@ -158,6 +239,7 @@ impl RawModeGuard {
         raw.local_flags
             .remove(LocalFlags::ICANON | LocalFlags::ECHO);
         tcsetattr(&stdin, SetArg::TCSANOW, &raw).ok()?;
+        RAW_MODE_ACTIVE.store(true, Ordering::Release);
         print!("\x1b[?25l"); // Hide cursor during arrow navigation
         let _ = stdout().flush();
         Some(Self { orig })
@@ -166,6 +248,7 @@ impl RawModeGuard {
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
+        RAW_MODE_ACTIVE.store(false, Ordering::Release);
         print!("\x1b[?25h"); // Restore cursor
         let _ = stdout().flush();
         let stdin = std::io::stdin();
@@ -179,30 +262,56 @@ enum Key {
     Enter,
     Escape,
     Char(char),
+    Resize,
+    Eof,
     Other,
 }
 
 fn read_key() -> Key {
     let mut buf = [0u8; 8];
     let mut stdin = std::io::stdin();
-    if let Ok(n) = stdin.read(&mut buf) {
-        if n == 1 {
-            match buf[0] {
-                b'\r' | b'\n' => Key::Enter,
-                0x1b => Key::Escape,
-                b => Key::Char(b as char),
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) => {
+                STDIN_EOF.store(true, Ordering::Relaxed);
+                return Key::Eof;
             }
-        } else if n >= 3 && buf[0] == 0x1b && buf[1] == b'[' {
-            match buf[2] {
-                b'A' => Key::Up,
-                b'B' => Key::Down,
-                _ => Key::Other,
+            Ok(1) => {
+                return match buf[0] {
+                    b'\r' | b'\n' => Key::Enter,
+                    0x1b => Key::Escape,
+                    b => Key::Char(b as char),
+                };
             }
-        } else {
-            Key::Other
+            Ok(n) if n >= 3 && buf[0] == 0x1b && buf[1] == b'[' => {
+                return match buf[2] {
+                    b'A' => Key::Up,
+                    b'B' => Key::Down,
+                    _ => Key::Other,
+                };
+            }
+            Ok(_) => return Key::Other,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                if TERMINAL_RESIZED.swap(false, Ordering::AcqRel) {
+                    return Key::Resize;
+                }
+                continue;
+            }
+            Err(_) => {
+                STDIN_EOF.store(true, Ordering::Relaxed);
+                return Key::Eof;
+            }
         }
+    }
+}
+
+fn truncate_menu_item(item: &str, max_chars: usize) -> String {
+    if item.chars().count() > max_chars {
+        let keep = max_chars.saturating_sub(3);
+        let prefix: String = item.chars().take(keep).collect();
+        format!("{prefix}...")
     } else {
-        Key::Other
+        item.to_string()
     }
 }
 
@@ -211,8 +320,6 @@ fn select_menu(prompt: &str, items: &[String], default_idx: usize) -> usize {
     if items.is_empty() {
         return 0;
     }
-    let (term_cols, term_rows) = get_terminal_dimensions();
-    let max_visible = term_rows.saturating_sub(8).clamp(4, 14).min(items.len());
     let mut selected = default_idx.min(items.len().saturating_sub(1));
 
     print!(
@@ -221,6 +328,9 @@ fn select_menu(prompt: &str, items: &[String], default_idx: usize) -> usize {
     );
 
     let render_items = |sel: usize| -> usize {
+        TERMINAL_RESIZED.store(false, Ordering::Relaxed);
+        let (term_cols, term_rows) = get_terminal_dimensions();
+        let max_visible = term_rows.saturating_sub(8).clamp(4, 14).min(items.len());
         let mut lines = 0;
         let start = if items.len() <= max_visible {
             0
@@ -242,11 +352,7 @@ fn select_menu(prompt: &str, items: &[String], default_idx: usize) -> usize {
         }
 
         for (i, item) in items.iter().enumerate().take(end).skip(start) {
-            let trimmed_item = if item.len() > max_item_w {
-                format!("{}...", &item[..max_item_w.saturating_sub(3)])
-            } else {
-                item.clone()
-            };
+            let trimmed_item = truncate_menu_item(item, max_item_w);
 
             if i == sel {
                 print!("\x1b[2K\r  \x1b[1;36m> [~] {}\x1b[0m\n", trimmed_item);
@@ -300,9 +406,13 @@ fn select_menu(prompt: &str, items: &[String], default_idx: usize) -> usize {
                 }
             }
             Key::Enter => break,
-            Key::Escape | Key::Char('q') | Key::Char('Q') => {
+            Key::Escape | Key::Eof | Key::Char('q') | Key::Char('Q') => {
                 selected = items.len().saturating_sub(1);
                 break;
+            }
+            Key::Resize => {
+                print!("\x1b[{}A\r\x1b[J", lines_drawn);
+                lines_drawn = render_items(selected);
             }
             _ => {}
         }
@@ -330,7 +440,12 @@ fn prompt_text(prompt: &str, default: Option<&str>) -> String {
     let _ = stdout().flush();
 
     let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => {
+            STDIN_EOF.store(true, Ordering::Relaxed);
+        }
+        Ok(_) => {}
+    }
     let trimmed = line.trim();
     let result = if trimmed.is_empty() {
         default.unwrap_or("").to_string()
@@ -347,6 +462,9 @@ fn prompt_bool(prompt: &str, default: bool) -> bool {
     let def_str = if default { "Y/n" } else { "y/N" };
     loop {
         let input = prompt_text(&format!("{prompt} ({def_str})"), None);
+        if STDIN_EOF.load(Ordering::Relaxed) {
+            return default;
+        }
         let trimmed = input.trim().to_ascii_lowercase();
         if trimmed.is_empty() {
             return default;
@@ -363,6 +481,9 @@ fn prompt_bool(prompt: &str, default: bool) -> bool {
 
 fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let clean = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     if clean.len() == 6 {
         let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
         let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
@@ -389,6 +510,9 @@ fn render_swatch(hex: &str) -> String {
 fn prompt_hex(prompt: &str, current: Option<&str>, allow_blank: bool) -> Option<String> {
     loop {
         let input = prompt_text(prompt, current);
+        if STDIN_EOF.load(Ordering::Relaxed) {
+            return current.map(|s| s.to_string());
+        }
         let trimmed = input.trim();
         if allow_blank && (trimmed.is_empty() || trimmed == "default" || trimmed == "none") {
             return None;
@@ -415,6 +539,9 @@ fn prompt_color_spec(
 ) -> Option<String> {
     loop {
         let input = prompt_text(prompt, current);
+        if STDIN_EOF.load(Ordering::Relaxed) {
+            return current.map(|s| s.to_string());
+        }
         match normalize_color_spec(&input, allow_tab_accent) {
             Ok(val) => return val,
             Err(InvalidColorSpec) => {
@@ -487,7 +614,7 @@ fn prompt_stepper_usize(
             format!(
                 "[+] Step up    ({} -> {})",
                 current,
-                (current + step).min(max)
+                current.saturating_add(step).min(max)
             ),
             "[Input] Enter exact integer directly".to_string(),
             "[Done]  Accept current value".to_string(),
@@ -495,7 +622,7 @@ fn prompt_stepper_usize(
         let sel = select_menu(&format!("{label} [Current: {}]", current), &options, 3);
         match sel {
             0 => current = current.saturating_sub(step).max(min),
-            1 => current = (current + step).min(max),
+            1 => current = current.saturating_add(step).min(max),
             2 => {
                 let s = prompt_text(
                     &format!("Enter integer between {min} and {max}"),
@@ -559,7 +686,7 @@ fn save_and_exit(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let toml_str = toml::to_string_pretty(config)?;
-    fs::write(&target_path, toml_str)?;
+    atomic_write_file(&target_path, toml_str.as_bytes())?;
 
     println!(
         "\x1b[1;32m[OK] Configuration saved successfully to {}\x1b[0m\n",
@@ -624,6 +751,7 @@ fn is_wayland_session() -> bool {
 // ============================================================================
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    install_terminal_cleanup_hooks();
     println!("\x1b[1;36m===================================================\x1b[0m");
     println!("\x1b[1;36m       Velox Terminal Configuration Utility (veloxcfg) \x1b[0m");
     println!("\x1b[1;36m===================================================\x1b[0m");
@@ -650,6 +778,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         let choice = select_menu("Main Menu -- Select a category:", &menu_options, 0);
+        if STDIN_EOF.load(Ordering::Relaxed) {
+            break;
+        }
 
         match choice {
             0 => menu_colors(&mut config)?,
@@ -1648,5 +1779,20 @@ mod tests {
         assert_eq!(normalize_color_spec("#cba6f7", false), Ok(Some("#cba6f7".to_string())));
         assert_eq!(normalize_color_spec("", false), Ok(None));
         assert_eq!(normalize_color_spec("invalid_value", true), Err(InvalidColorSpec));
+    }
+
+    #[test]
+    fn test_parse_hex_rgb_and_truncate_menu_item_multibyte_utf8() {
+        assert_eq!(parse_hex_rgb("#éa"), None);
+        assert_eq!(parse_hex_rgb("#aéaaa"), None);
+        assert_eq!(parse_hex_rgb("+12"), None);
+
+        let long_utf8 = "JetBrainsMono Nerd Font 🦀🔥 café résumé — Extra";
+        let truncated = truncate_menu_item(long_utf8, 20);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.chars().count() <= 20);
+
+        // Verify saturating_add math at usize::MAX does not overflow
+        assert_eq!(usize::MAX.saturating_add(1000).min(100_000), 100_000);
     }
 }

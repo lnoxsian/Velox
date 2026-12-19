@@ -47,6 +47,16 @@ fn resolve_wayland_app_id() -> &'static str {
     })
 }
 
+pub struct PendingDndRead {
+    pub offer: wl_data_offer::WlDataOffer,
+    pub read_fd: std::os::fd::OwnedFd,
+    pub mime: String,
+    pub x: f64,
+    pub y: f64,
+    pub deadline: Instant,
+    pub data: Vec<u8>,
+}
+
 pub struct WaylandState {
     pub running: bool,
     pub compositor: Option<wl_compositor::WlCompositor>,
@@ -93,6 +103,7 @@ pub struct WaylandState {
     pub data_device: Option<wl_data_device::WlDataDevice>,
     pub current_selection_offer: Option<wl_data_offer::WlDataOffer>,
     pub current_dnd_offer: Option<wl_data_offer::WlDataOffer>,
+    pub pending_dnd_read: Option<PendingDndRead>,
     pub dnd_mime_types: Vec<String>,
     pub dnd_selected_mime: Option<String>,
     pub dnd_enter_serial: u32,
@@ -121,9 +132,10 @@ pub struct WaylandState {
     pub owns_clipboard: Arc<AtomicBool>,
     pub primary_pending_requests: Arc<AtomicBool>,
     pub owns_primary: Arc<AtomicBool>,
-    pub awaiting_self_selection: Option<Instant>,
-    pub awaiting_self_primary: Option<Instant>,
+    pub awaiting_self_selection_acks: u32,
+    pub awaiting_self_primary_acks: u32,
     pub last_input_serial: u32,
+    pub disconnected: bool,
 }
 
 pub const CSD_TITLE_BAR_HEIGHT: u32 = 38;
@@ -179,6 +191,7 @@ impl WaylandState {
             data_device: None,
             current_selection_offer: None,
             current_dnd_offer: None,
+            pending_dnd_read: None,
             dnd_mime_types: Vec::new(),
             dnd_selected_mime: None,
             dnd_enter_serial: 0,
@@ -203,9 +216,10 @@ impl WaylandState {
             owns_clipboard: Arc::new(AtomicBool::new(false)),
             primary_pending_requests: Arc::new(AtomicBool::new(false)),
             owns_primary: Arc::new(AtomicBool::new(false)),
-            awaiting_self_selection: None,
-            awaiting_self_primary: None,
+            awaiting_self_selection_acks: 0,
+            awaiting_self_primary_acks: 0,
             last_input_serial: 0,
+            disconnected: false,
         }
     }
 }
@@ -282,15 +296,6 @@ impl WaylandWindow {
             }
         }
 
-        unsafe {
-            if std::env::var("DESKTOP_STARTUP_ID").is_ok() {
-                std::env::remove_var("DESKTOP_STARTUP_ID");
-            }
-            if std::env::var("XDG_ACTIVATION_TOKEN").is_ok() {
-                std::env::remove_var("XDG_ACTIVATION_TOKEN");
-            }
-        }
-
         if state.data_device.is_none() {
             if let (Some(seat), Some(mgr)) = (&state.seat, &state.data_device_manager) {
                 state.data_device = Some(mgr.get_data_device(seat, &qh, ()));
@@ -338,6 +343,9 @@ impl Drop for WaylandWindow {
         if let Some(dnd) = self.state.current_dnd_offer.take() {
             dnd.destroy();
         }
+        if let Some(pending) = self.state.pending_dnd_read.take() {
+            pending.offer.destroy();
+        }
         if let Some(pending) = self.state.pending_offer.take() {
             pending.destroy();
         }
@@ -357,13 +365,19 @@ impl Drop for WaylandWindow {
             primary_device.destroy();
         }
         if let Some(data_device) = self.state.data_device.take() {
-            data_device.release();
+            if wayland_client::Proxy::version(&data_device) >= 2 {
+                data_device.release();
+            }
         }
         if let Some(pointer) = self.state.pointer.take() {
-            pointer.release();
+            if wayland_client::Proxy::version(&pointer) >= 3 {
+                pointer.release();
+            }
         }
         if let Some(keyboard) = self.state.keyboard.take() {
-            keyboard.release();
+            if wayland_client::Proxy::version(&keyboard) >= 3 {
+                keyboard.release();
+            }
         }
         if let Some(dec) = self.state.toplevel_decoration.take() {
             dec.destroy();
@@ -521,6 +535,14 @@ impl WaylandWindow {
             None => rect,
         };
 
+        let damaged_y = effective_damage.y.min(height);
+        let damaged_h = effective_damage
+            .height
+            .min(height.saturating_sub(damaged_y));
+        if damaged_h == 0 {
+            return;
+        }
+
         let Some(shm) = &self.state.shm else {
             return;
         };
@@ -538,14 +560,6 @@ impl WaylandWindow {
             return;
         };
 
-        let damaged_y = effective_damage.y.min(height);
-        let damaged_h = effective_damage
-            .height
-            .min(height.saturating_sub(damaged_y));
-        if damaged_h == 0 {
-            return;
-        }
-
         use wayland_client::Proxy;
         let buffer_id = buf.buffer.id();
         let wl_buf_clone = buf.buffer.clone();
@@ -562,7 +576,11 @@ impl WaylandWindow {
                 self.state.frame_callback_pending = true;
                 self.state.frame_callback_sent_at = Some(Instant::now());
                 surface.attach(Some(&wl_buf_clone), 0, 0);
-                surface.damage_buffer(0, damaged_y as i32, width as i32, damaged_h as i32);
+                if surface.version() >= 4 {
+                    surface.damage_buffer(0, damaged_y as i32, width as i32, damaged_h as i32);
+                } else {
+                    surface.damage(0, damaged_y as i32, width as i32, damaged_h as i32);
+                }
                 surface.commit();
             }
         } else {
@@ -583,7 +601,11 @@ impl WaylandWindow {
                 self.state.frame_callback_pending = true;
                 self.state.frame_callback_sent_at = Some(Instant::now());
                 surface.attach(Some(&wl_buf_clone), 0, 0);
-                surface.damage_buffer(0, 0, width as i32, height as i32);
+                if surface.version() >= 4 {
+                    surface.damage_buffer(0, 0, width as i32, height as i32);
+                } else {
+                    surface.damage(0, 0, width as i32, height as i32);
+                }
                 surface.commit();
             }
         }
@@ -610,15 +632,24 @@ impl WaylandWindow {
 
     #[inline]
     pub fn next_wake_time(&self) -> Option<Instant> {
-        self.state.active_repeat.as_ref().map(|r| r.next_deadline)
+        let repeat_wake = self.state.active_repeat.as_ref().map(|r| r.next_deadline);
+        let dnd_wake = self
+            .state
+            .pending_dnd_read
+            .as_ref()
+            .map(|_| Instant::now() + Duration::from_millis(10));
+        match (repeat_wake, dnd_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub fn set_key_repeat(&mut self, delay_ms: Option<u64>, rate_cps: Option<u32>) {
         if let Some(delay) = delay_ms {
-            self.state.repeat_delay_override = Some(delay.max(1) as i32);
+            self.state.repeat_delay_override = Some(delay.clamp(1, 60_000) as i32);
         }
         if let Some(rate) = rate_cps {
-            self.state.repeat_rate_override = Some(rate.max(1) as i32);
+            self.state.repeat_rate_override = Some(rate.clamp(1, 1000) as i32);
         }
         if let Some(cfg) = &mut self.state.repeat_config {
             if let Some(delay) = self.state.repeat_delay_override {
@@ -672,10 +703,11 @@ impl WaylandWindow {
                 }
                 device.set_selection(Some(&source), self.state.last_input_serial);
                 self.state.current_data_source = Some(source);
-                self.state.awaiting_self_selection = Some(Instant::now());
+                self.state.awaiting_self_selection_acks =
+                    self.state.awaiting_self_selection_acks.saturating_add(1);
                 self.state.owns_clipboard.store(true, Ordering::Release);
             } else {
-                self.state.awaiting_self_selection = None;
+                self.state.awaiting_self_selection_acks = 0;
                 self.state.owns_clipboard.store(false, Ordering::Release);
             }
         }
@@ -704,10 +736,11 @@ impl WaylandWindow {
                 }
                 device.set_selection(Some(&source), self.state.last_input_serial);
                 self.state.current_primary_source = Some(source);
-                self.state.awaiting_self_primary = Some(Instant::now());
+                self.state.awaiting_self_primary_acks =
+                    self.state.awaiting_self_primary_acks.saturating_add(1);
                 self.state.owns_primary.store(true, Ordering::Release);
             } else {
-                self.state.awaiting_self_primary = None;
+                self.state.awaiting_self_primary_acks = 0;
                 self.state.owns_primary.store(false, Ordering::Release);
             }
         }
@@ -721,6 +754,9 @@ impl WaylandWindow {
     }
 
     pub fn poll_event(&mut self) -> Option<PlatformEvent> {
+        if self.state.disconnected {
+            return self.state.events.pop_front();
+        }
         self.flush_pending_clipboard();
 
         let _ = self.conn.flush();
@@ -731,14 +767,22 @@ impl WaylandWindow {
                         if io_err.kind() == std::io::ErrorKind::WouldBlock => {}
                     _ => {
                         log::warn!("Wayland socket error: {}", e);
+                        self.state.disconnected = true;
                         self.state.events.push_back(PlatformEvent::CloseRequested);
                     }
                 }
             }
         }
-        if let Err(e) = self.event_queue.dispatch_pending(&mut self.state) {
+        if !self.state.disconnected
+            && let Err(e) = self.event_queue.dispatch_pending(&mut self.state)
+        {
             log::warn!("Wayland dispatch error: {}", e);
+            self.state.disconnected = true;
             self.state.events.push_back(PlatformEvent::CloseRequested);
+        }
+
+        if self.state.poll_pending_dnd_read() {
+            let _ = self.conn.flush();
         }
 
         if let Some(event) = self.state.events.pop_front() {
@@ -851,6 +895,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 if state.seat_global_name == Some(name) {
                     state.seat_global_name = None;
                     state.active_repeat = None;
+                    state.pointer_inside = false;
+                    state.scroll_accumulator_y = 0.0;
                     state.last_input_serial = 0;
                     state.pointer_enter_serial = 0;
                     state.pointer_button_serial = 0;
@@ -1081,7 +1127,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
                     state.pointer = Some(seat.get_pointer(qh, ()));
                 }
             } else if let Some(pointer) = state.pointer.take() {
-                pointer.release();
+                if wayland_client::Proxy::version(&pointer) >= 3 {
+                    pointer.release();
+                }
             }
 
             if caps.contains(wl_seat::Capability::Keyboard) {
@@ -1091,7 +1139,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
             } else if let Some(keyboard) = state.keyboard.take() {
                 state.active_repeat = None;
                 state.last_input_serial = 0;
-                keyboard.release();
+                if wayland_client::Proxy::version(&keyboard) >= 3 {
+                    keyboard.release();
+                }
             }
         }
     }
@@ -1201,27 +1251,32 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
             }
             wl_pointer::Event::Axis { axis, value, .. } => {
                 if let wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll) = axis {
-                    if (state.scroll_accumulator_y > 0.0 && value < 0.0)
+                    if !value.is_finite() {
+                        return;
+                    }
+                    if !state.scroll_accumulator_y.is_finite()
+                        || (state.scroll_accumulator_y > 0.0 && value < 0.0)
                         || (state.scroll_accumulator_y < 0.0 && value > 0.0)
                     {
                         state.scroll_accumulator_y = 0.0;
                     }
                     state.scroll_accumulator_y += value;
-                    let threshold = 10.0;
-                    while state.scroll_accumulator_y.abs() >= threshold {
-                        let delta = if state.scroll_accumulator_y > 0.0 {
-                            -1.0
-                        } else {
-                            1.0
-                        };
-                        if state.scroll_accumulator_y > 0.0 {
-                            state.scroll_accumulator_y -= threshold;
-                        } else {
-                            state.scroll_accumulator_y += threshold;
+                    const THRESHOLD: f64 = 10.0;
+                    const MAX_AXIS_STEPS: i32 = 100;
+                    let raw_steps = (state.scroll_accumulator_y / THRESHOLD).trunc();
+                    let steps =
+                        raw_steps.clamp(-(MAX_AXIS_STEPS as f64), MAX_AXIS_STEPS as f64) as i32;
+                    if steps != 0 {
+                        state.scroll_accumulator_y -= (steps as f64) * THRESHOLD;
+                        if state.scroll_accumulator_y.abs() >= THRESHOLD * (MAX_AXIS_STEPS as f64) {
+                            state.scroll_accumulator_y = 0.0;
                         }
-                        state
-                            .events
-                            .push_back(PlatformEvent::MouseWheel { delta_y: delta });
+                        let delta = if steps > 0 { -1.0 } else { 1.0 };
+                        for _ in 0..steps.abs() {
+                            state
+                                .events
+                                .push_back(PlatformEvent::MouseWheel { delta_y: delta });
+                        }
                     }
                 }
             }
@@ -1299,10 +1354,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
 
                         if repeats {
                             if let Some(cfg) = state.repeat_config {
-                                let delay = Duration::from_millis(cfg.delay.max(1) as u64);
-                                let interval = Duration::from_micros(
-                                    (1_000_000.0 / (cfg.rate.max(1) as f64)) as u64,
-                                );
+                                let delay =
+                                    Duration::from_millis(cfg.delay.clamp(1, 60_000) as u64);
+                                let interval = repeat_interval_from_rate(cfg.rate);
                                 let now = Instant::now();
                                 state.active_repeat = Some(ActiveKeyRepeat {
                                     scancode: key,
@@ -1354,8 +1408,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 if rate > 0 && delay > 0 {
-                    let effective_rate = state.repeat_rate_override.unwrap_or(rate);
-                    let effective_delay = state.repeat_delay_override.unwrap_or(delay);
+                    let effective_rate = state
+                        .repeat_rate_override
+                        .unwrap_or(rate)
+                        .clamp(1, 1000);
+                    let effective_delay = state
+                        .repeat_delay_override
+                        .unwrap_or(delay)
+                        .clamp(1, 60_000);
                     state.repeat_config = Some(KeyRepeatConfig {
                         rate: effective_rate,
                         delay: effective_delay,
@@ -1364,8 +1424,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                     || state.repeat_delay_override.is_some()
                 {
                     state.repeat_config = Some(KeyRepeatConfig {
-                        rate: state.repeat_rate_override.unwrap_or(25),
-                        delay: state.repeat_delay_override.unwrap_or(400),
+                        rate: state.repeat_rate_override.unwrap_or(25).clamp(1, 1000),
+                        delay: state.repeat_delay_override.unwrap_or(400).clamp(1, 60_000),
                     });
                 } else {
                     state.repeat_config = None;
@@ -1453,7 +1513,7 @@ impl WaylandState {
 
     fn reset_clipboard_offers(&mut self) {
         self.reset_dnd_offer();
-        self.awaiting_self_selection = None;
+        self.awaiting_self_selection_acks = 0;
         if let Some(offer) = self.current_selection_offer.take() {
             offer.destroy();
         }
@@ -1474,7 +1534,7 @@ impl WaylandState {
     }
 
     fn reset_primary_offers(&mut self) {
-        self.awaiting_self_primary = None;
+        self.awaiting_self_primary_acks = 0;
         if let Some(offer) = self.current_primary_offer.take() {
             offer.destroy();
         }
@@ -1554,17 +1614,19 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
                     if let Ok(mut lock) = state.active_offer.write() {
                         *lock = Some(sel_id.clone());
                     }
-                    let is_self_ack = state
-                        .awaiting_self_selection
-                        .take()
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    let is_self_ack = if state.awaiting_self_selection_acks > 0 {
+                        state.awaiting_self_selection_acks -= 1;
+                        true
+                    } else {
+                        false
+                    };
                     if is_self_ack {
                         state.owns_clipboard.store(true, Ordering::Release);
                     } else {
                         state.clear_cached_clipboard();
                     }
                 } else {
-                    state.awaiting_self_selection = None;
+                    state.awaiting_self_selection_acks = 0;
                     if let Ok(mut lock) = state.active_offer.write() {
                         *lock = None;
                     }
@@ -1615,50 +1677,27 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
                                 offer.receive(mime.clone(), write_fd.as_fd());
                                 drop(write_fd);
                                 let _ = conn.flush();
-                                match clipboard::read_clipboard_for_mime(
-                                    read_fd,
-                                    &mime,
-                                    crate::clipboard::clipboard::MAX_CLIPBOARD_BYTES,
-                                    Duration::from_millis(1000),
-                                ) {
-                                    Ok(payload) if !payload.is_empty() => {
-                                        if mime.eq_ignore_ascii_case("text/uri-list") {
-                                            let paths =
-                                                crate::clipboard::clipboard::parse_uri_list(
-                                                    &payload,
-                                                );
-                                            if !paths.is_empty() {
-                                                state.events.push_back(
-                                                    PlatformEvent::FilesDropped {
-                                                        paths,
-                                                        x: drop_x,
-                                                        y: drop_y,
-                                                    },
-                                                );
-                                            }
-                                        } else {
-                                            state.events.push_back(PlatformEvent::TextDropped {
-                                                text: payload,
-                                                x: drop_x,
-                                                y: drop_y,
-                                            });
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        log::warn!("Wayland DnD drop read failed: {}", err);
-                                    }
+                                if let Some(prev) = state.pending_dnd_read.take() {
+                                    prev.offer.destroy();
                                 }
+                                state.pending_dnd_read = Some(PendingDndRead {
+                                    offer,
+                                    read_fd,
+                                    mime,
+                                    x: drop_x,
+                                    y: drop_y,
+                                    deadline: Instant::now() + Duration::from_millis(1000),
+                                    data: Vec::new(),
+                                });
                             }
                             Err(err) => {
                                 log::warn!("Wayland DnD pipe creation failed: {}", err);
+                                offer.destroy();
                             }
                         }
+                    } else {
+                        offer.destroy();
                     }
-                    if offer.version() >= 3 {
-                        offer.finish();
-                    }
-                    offer.destroy();
                 }
             }
             _ => {}
@@ -1686,7 +1725,7 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<String>> for WaylandState {
             wl_data_source::Event::Cancelled => {
                 if state.current_data_source.as_ref() == Some(source) {
                     state.current_data_source = None;
-                    state.awaiting_self_selection = None;
+                    state.awaiting_self_selection_acks = 0;
                     state.clear_cached_clipboard();
                 }
                 source.destroy();
@@ -1775,17 +1814,19 @@ impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> 
                     if let Ok(mut lock) = state.active_primary_offer.write() {
                         *lock = Some(sel_id.clone());
                     }
-                    let is_self_ack = state
-                        .awaiting_self_primary
-                        .take()
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    let is_self_ack = if state.awaiting_self_primary_acks > 0 {
+                        state.awaiting_self_primary_acks -= 1;
+                        true
+                    } else {
+                        false
+                    };
                     if is_self_ack {
                         state.owns_primary.store(true, Ordering::Release);
                     } else {
                         state.clear_cached_primary();
                     }
                 } else {
-                    state.awaiting_self_primary = None;
+                    state.awaiting_self_primary_acks = 0;
                     if let Ok(mut lock) = state.active_primary_offer.write() {
                         *lock = None;
                     }
@@ -1827,7 +1868,7 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, Arc<
             zwp_primary_selection_source_v1::Event::Cancelled => {
                 if state.current_primary_source.as_ref() == Some(source) {
                     state.current_primary_source = None;
-                    state.awaiting_self_primary = None;
+                    state.awaiting_self_primary_acks = 0;
                     state.clear_cached_primary();
                 }
                 source.destroy();
@@ -1855,5 +1896,134 @@ impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()> fo
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn repeat_interval_from_rate(rate_cps: i32) -> Duration {
+    let clamped = rate_cps.clamp(1, 1000) as u64;
+    Duration::from_micros((1_000_000 / clamped).max(1000))
+}
+
+impl WaylandState {
+    /// Non-blockingly drains any active DnD offer pipe without stalling `Dispatch`.
+    /// Returns `true` if `offer.finish()` / `offer.destroy()` was sent and connection should flush.
+    fn poll_pending_dnd_read(&mut self) -> bool {
+        let Some(mut pending) = self.pending_dnd_read.take() else {
+            return false;
+        };
+
+        use std::os::fd::AsRawFd;
+        let max_bytes = crate::clipboard::clipboard::MAX_CLIPBOARD_BYTES;
+        let mut buf = [0u8; 8192];
+        let mut finished = false;
+        let mut succeeded = false;
+
+        loop {
+            let remaining = max_bytes.saturating_add(1).saturating_sub(pending.data.len());
+            if remaining == 0 {
+                log::warn!("Wayland DnD drop payload exceeded MAX_CLIPBOARD_BYTES");
+                finished = true;
+                break;
+            }
+            let to_read = buf.len().min(remaining);
+            let n = unsafe {
+                libc::read(
+                    pending.read_fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    to_read,
+                )
+            };
+            if n > 0 {
+                let n = n as usize;
+                if pending.data.len().saturating_add(n) > max_bytes {
+                    log::warn!("Wayland DnD drop payload exceeded MAX_CLIPBOARD_BYTES");
+                    finished = true;
+                    break;
+                }
+                pending.data.extend_from_slice(&buf[..n]);
+            } else if n == 0 {
+                finished = true;
+                succeeded = true;
+                break;
+            } else {
+                let err = std::io::Error::last_os_error();
+                match err.kind() {
+                    std::io::ErrorKind::Interrupted => continue,
+                    std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= pending.deadline {
+                            log::warn!("Wayland DnD drop read timed out");
+                            finished = true;
+                        }
+                        break;
+                    }
+                    _ => {
+                        log::warn!("Wayland DnD drop read error: {}", err);
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !finished {
+            self.pending_dnd_read = Some(pending);
+            return false;
+        }
+
+        let mut accept_finish = false;
+        if succeeded && !pending.data.is_empty() {
+            match clipboard::decode_offer_bytes(&pending.mime, pending.data) {
+                Ok(payload) if !payload.is_empty() => {
+                    accept_finish = true;
+                    if pending.mime.eq_ignore_ascii_case("text/uri-list") {
+                        let paths = crate::clipboard::clipboard::parse_uri_list(&payload);
+                        if !paths.is_empty() {
+                            self.events.push_back(PlatformEvent::FilesDropped {
+                                paths,
+                                x: pending.x,
+                                y: pending.y,
+                            });
+                        }
+                    } else {
+                        self.events.push_back(PlatformEvent::TextDropped {
+                            text: payload,
+                            x: pending.x,
+                            y: pending.y,
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::warn!("Wayland DnD drop decode failed: {}", err);
+                }
+            }
+        }
+
+        if accept_finish && wayland_client::Proxy::version(&pending.offer) >= 3 {
+            pending.offer.finish();
+        }
+        pending.offer.destroy();
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_repeat_interval_from_rate_never_zero() {
+        assert_eq!(
+            repeat_interval_from_rate(i32::MAX),
+            Duration::from_micros(1000)
+        );
+        assert_eq!(
+            repeat_interval_from_rate(2_000_000),
+            Duration::from_micros(1000)
+        );
+        assert_eq!(repeat_interval_from_rate(0), Duration::from_secs(1));
+        assert_eq!(repeat_interval_from_rate(-5), Duration::from_secs(1));
+        assert_eq!(repeat_interval_from_rate(25), Duration::from_millis(40));
     }
 }

@@ -205,12 +205,16 @@ impl AnsiParser {
         match self.state {
             ParserState::Ground => {
                 if byte == 0x1b {
+                    self.utf8_buf.clear();
                     self.state = ParserState::Escape;
                     self.is_private = false;
                     self.prefix = None;
                 } else if matches!(byte, 0x08 | 0x09 | 0x0a | 0x0d | 0x0e | 0x0f) {
+                    self.utf8_buf.clear();
                     Self::execute(byte, terminal);
-                } else if byte >= 0x20 {
+                } else if byte < 0x20 {
+                    self.utf8_buf.clear();
+                } else {
                     self.handle_char_byte(byte, terminal);
                 }
             }
@@ -516,7 +520,9 @@ impl AnsiParser {
                     c = Self::translate_dec_line_drawing(c);
                 }
 
-                terminal.last_char = Some(c);
+                if unicode_width::UnicodeWidthChar::width(c) != Some(0) {
+                    terminal.last_char = Some(c);
+                }
                 terminal.on_printable_output();
                 let fg = terminal.current_fg;
                 let bg = terminal.current_bg;
@@ -820,5 +826,42 @@ impl AnsiParser {
 impl Default for AnsiParser {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::screen::grid::{MAX_COMBINING_MARKS_PER_CELL, get_combining_registry};
+    use crate::terminal::terminal::Terminal;
+
+    #[test]
+    fn test_csi_rep_does_not_repeat_combining_mark_bomb() {
+        let mut term = Terminal::new(80, 24);
+        let before_len = get_combining_registry().lock().unwrap().len();
+        term.feed("a\u{0301}\x1b[65535b".as_bytes());
+        let after_len = get_combining_registry().lock().unwrap().len();
+
+        // At most a small number of entries (at most 1 new sequence for "a\u{0301}")
+        assert!(after_len.saturating_sub(before_len) <= 1);
+        let grid = term.active_grid();
+        let cell_ch = grid.cells[0].character;
+        if ('\u{100000}'..='\u{10ffff}').contains(&cell_ch) {
+            let reg_idx = (cell_ch as u32 - 0x100000) as usize;
+            let reg = get_combining_registry().lock().unwrap();
+            let seq = reg.get_sequence(reg_idx).unwrap();
+            assert!(seq.chars().count() <= 1 + MAX_COMBINING_MARKS_PER_CELL);
+        }
+    }
+
+    #[test]
+    fn test_utf8_buf_cleared_on_esc_and_c0_controls() {
+        let mut term = Terminal::new(80, 24);
+        // Incomplete 2-byte UTF-8 lead byte (0xC3) interrupted by ESC [0m, then valid 'é' (0xC3 0xA9)
+        term.feed(b"\xc3\x1b[0m\xc3\xa9");
+        assert_eq!(term.active_grid().cells[0].character, 'é');
+
+        // Incomplete UTF-8 lead byte interrupted by CR (\r), then valid 'é'
+        term.feed(b"\xc3\r\xc3\xa9");
+        assert_eq!(term.active_grid().cells[0].character, 'é');
     }
 }

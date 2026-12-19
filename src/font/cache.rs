@@ -1,6 +1,7 @@
 use crate::font::resolved::{ResolvedFont, ResolvedFontSet};
 use crate::font::storage::{FontStorage, create_font_arc};
 use ab_glyph::FontArc;
+use bincode::Options;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +10,46 @@ use std::time::UNIX_EPOCH;
 pub const FONT_CACHE_VERSION: u32 = 1;
 pub const FALLBACK_CACHE_VERSION: u32 = 1;
 pub const MAX_CACHED_FALLBACK_ENTRIES: usize = 8;
+pub const MAX_CACHE_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn cache_bincode_options() -> impl Options {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_CACHE_FILE_BYTES as u64)
+}
+
+fn read_bounded_cache_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CACHE_FILE_BYTES as u64 {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+fn user_cache_base_dir() -> PathBuf {
+    std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .or_else(|| {
+            std::env::var("XDG_RUNTIME_DIR")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| {
+            let uid = unsafe { libc::getuid() };
+            PathBuf::from(format!("/tmp/velox-{uid}"))
+        })
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CachedFallbackEntry {
@@ -27,16 +68,7 @@ pub struct FallbackCache;
 impl FallbackCache {
     /// Returns the absolute path to the binary fallback font cache file: `$XDG_CACHE_HOME/velox/fallback_cache.bin`.
     pub fn cache_path() -> PathBuf {
-        let base = std::env::var("XDG_CACHE_HOME")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".cache"))
-            })
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        base.join("velox/fallback_cache.bin")
+        user_cache_base_dir().join("velox/fallback_cache.bin")
     }
 
     pub fn load() -> Vec<CachedFallbackEntry> {
@@ -44,10 +76,10 @@ impl FallbackCache {
     }
 
     pub fn load_from_path(path: &Path) -> Vec<CachedFallbackEntry> {
-        let Ok(bytes) = fs::read(path) else {
+        let Some(bytes) = read_bounded_cache_file(path) else {
             return Vec::new();
         };
-        let Ok(cached) = bincode::deserialize::<CachedFallbackList>(&bytes) else {
+        let Ok(cached) = cache_bincode_options().deserialize::<CachedFallbackList>(&bytes) else {
             return Vec::new();
         };
         if cached.cache_version != FALLBACK_CACHE_VERSION {
@@ -90,13 +122,7 @@ impl FallbackCache {
             entries,
         };
         if let Ok(encoded) = bincode::serialize(&list) {
-            if let Some(parent) = cache_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp_path = cache_path.with_extension(format!("tmp.{}", std::process::id()));
-            if fs::write(&tmp_path, encoded).is_ok() {
-                let _ = fs::rename(&tmp_path, cache_path);
-            }
+            let _ = crate::config::loader::atomic_write_file(cache_path, &encoded);
         }
     }
 }
@@ -242,24 +268,15 @@ pub struct FontCache;
 impl FontCache {
     /// Returns the absolute path to the binary font cache file: `$XDG_CACHE_HOME/velox/font_cache.bin`.
     pub fn cache_path() -> PathBuf {
-        let base = std::env::var("XDG_CACHE_HOME")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".cache"))
-            })
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
-        base.join("velox/font_cache.bin")
+        user_cache_base_dir().join("velox/font_cache.bin")
     }
 
     /// Fast-path loader: attempts to load the cached `ResolvedFontSet` for `font_family`.
     /// Execution time is under 1ms because it uses memory-mapped font bytes directly.
     pub fn load(font_family: &str) -> Option<ResolvedFontSet> {
         let path = Self::cache_path();
-        let bytes = fs::read(&path).ok()?;
-        let cached: CachedFontSet = bincode::deserialize(&bytes).ok()?;
+        let bytes = read_bounded_cache_file(&path)?;
+        let cached: CachedFontSet = cache_bincode_options().deserialize(&bytes).ok()?;
 
         if cached.cache_version != FONT_CACHE_VERSION {
             return None;
@@ -307,13 +324,7 @@ impl FontCache {
 
         if let Ok(encoded) = bincode::serialize(&cached) {
             let path = Self::cache_path();
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-            if fs::write(&tmp_path, encoded).is_ok() {
-                let _ = fs::rename(&tmp_path, &path);
-            }
+            let _ = crate::config::loader::atomic_write_file(&path, &encoded);
         }
     }
 }
@@ -344,12 +355,41 @@ mod tests {
         };
 
         let encoded = bincode::serialize(&cached_set).unwrap();
-        let decoded: CachedFontSet = bincode::deserialize(&encoded).unwrap();
+        let decoded: CachedFontSet = cache_bincode_options().deserialize(&encoded).unwrap();
         assert_eq!(cached_set, decoded);
+
+        // Corrupt bincode length prefix attempting huge Vec allocation must fail safely
+        let mut corrupt = vec![0u8; 16];
+        corrupt[0..4].copy_from_slice(&FALLBACK_CACHE_VERSION.to_le_bytes());
+        corrupt[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+        let tmp = temp_dir.path().join("corrupt_fallback.bin");
+        fs::write(&tmp, &corrupt).unwrap();
+        assert!(FallbackCache::load_from_path(&tmp).is_empty());
 
         // Modify file content to change mtime and size, verifying cache validation failure
         std::thread::sleep(std::time::Duration::from_millis(50));
         fs::write(&dummy_font_path, b"modified larger font file content!").unwrap();
         assert!(!decoded.regular.is_valid());
+    }
+
+    #[test]
+    fn test_fallback_cache_concurrent_record_entry_at_does_not_race() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache_path = temp_dir.path().join("fallback_cache.bin");
+        let font_path = temp_dir.path().join("fallback.ttf");
+        fs::write(&font_path, b"dummy fallback font contents").unwrap();
+
+        std::thread::scope(|s| {
+            for idx in 0..4u32 {
+                let cp = &cache_path;
+                let fp = &font_path;
+                s.spawn(move || {
+                    FallbackCache::record_entry_at(cp, fp, idx, false);
+                });
+            }
+        });
+
+        let loaded = FallbackCache::load_from_path(&cache_path);
+        assert!(!loaded.is_empty());
     }
 }

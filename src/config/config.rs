@@ -187,16 +187,24 @@ where
         }
 
         fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-            if v > 0 { Ok(Some(v as f32)) } else { Ok(None) }
+            if v > 0 && v <= 512 {
+                Ok(Some(v as f32))
+            } else {
+                Ok(None)
+            }
         }
 
         fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-            if v > 0 { Ok(Some(v as f32)) } else { Ok(None) }
+            if v > 0 && v <= 512 {
+                Ok(Some(v as f32))
+            } else {
+                Ok(None)
+            }
         }
 
         fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-            if v > 0.0 {
-                Ok(Some(v as f32))
+            if v.is_finite() && v > 0.0 {
+                Ok(Some((v as f32).clamp(1.0, 512.0)))
             } else {
                 Ok(None)
             }
@@ -207,7 +215,11 @@ where
             if trimmed.eq_ignore_ascii_case("default") {
                 Ok(None)
             } else if let Ok(sz) = trimmed.parse::<f32>() {
-                if sz > 0.0 { Ok(Some(sz)) } else { Ok(None) }
+                if sz.is_finite() && sz > 0.0 {
+                    Ok(Some(sz.clamp(1.0, 512.0)))
+                } else {
+                    Ok(None)
+                }
             } else {
                 Ok(None)
             }
@@ -486,19 +498,25 @@ impl Config {
     }
 
     pub fn opacity(&self) -> f32 {
-        self.window
-            .opacity
-            .or(self.opacity_legacy)
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0)
+        let raw = self.window.opacity.or(self.opacity_legacy).unwrap_or(1.0);
+        if raw.is_nan() {
+            1.0
+        } else {
+            raw.clamp(0.0, 1.0)
+        }
     }
 
     pub fn window_dim(&self) -> f32 {
-        self.window
+        let raw = self
+            .window
             .window_dim
             .or(self.window_dim_legacy)
-            .unwrap_or(0.15)
-            .clamp(0.0, 1.0)
+            .unwrap_or(0.15);
+        if raw.is_nan() {
+            0.15
+        } else {
+            raw.clamp(0.0, 1.0)
+        }
     }
 
     pub fn font_family(&self) -> &str {
@@ -510,13 +528,25 @@ impl Config {
     }
 
     pub fn font_size(&self) -> f32 {
-        self.font_size_legacy.unwrap_or(self.font.font_size)
+        let raw = self.font_size_legacy.unwrap_or(self.font.font_size);
+        if !raw.is_finite() || raw <= 0.0 {
+            14.0
+        } else {
+            raw.clamp(1.0, 512.0)
+        }
     }
 
     pub fn font_scale_multiplier(&self) -> Option<f32> {
         self.font
             .font_scale_multiplier
             .or(self.font_scale_multiplier_legacy)
+            .map(|v| {
+                if !v.is_finite() || v <= 0.0 {
+                    1.5
+                } else {
+                    v.clamp(0.1, 10.0)
+                }
+            })
     }
 
     pub fn bold_is_bright(&self) -> Option<bool> {
@@ -535,6 +565,7 @@ impl Config {
         self.window
             .scrollback_limit
             .or(self.scrollback_limit_legacy)
+            .map(|v| v.min(10_000_000))
     }
 
     pub fn infinite_scrollback(&self) -> Option<bool> {
@@ -547,18 +578,28 @@ impl Config {
         self.window
             .scroll_multiplier
             .or(self.scroll_multiplier_legacy)
+            .map(|v| {
+                if !v.is_finite() || v <= 0.0 {
+                    1.0
+                } else {
+                    v.clamp(0.01, 100.0)
+                }
+            })
     }
 
     pub fn fps_limit(&self) -> Option<u32> {
-        self.window.fps_limit.or(self.fps_limit_legacy)
+        self.window
+            .fps_limit
+            .or(self.fps_limit_legacy)
+            .map(|v| v.clamp(1, 1000))
     }
 
     pub fn repeat_delay(&self) -> Option<u64> {
-        self.window.repeat_delay
+        self.window.repeat_delay.map(|v| v.clamp(1, 60_000))
     }
 
     pub fn repeat_rate(&self) -> Option<u32> {
-        self.window.repeat_rate
+        self.window.repeat_rate.map(|v| v.clamp(1, 1000))
     }
 
     pub fn working_directory(&self) -> Option<String> {
@@ -569,11 +610,17 @@ impl Config {
     }
 
     pub fn padding_x(&self) -> Option<f32> {
-        self.window.padding_x.or(self.padding_x_legacy)
+        self.window
+            .padding_x
+            .or(self.padding_x_legacy)
+            .map(|v| if v.is_finite() { v.clamp(0.0, 512.0) } else { 0.0 })
     }
 
     pub fn padding_y(&self) -> Option<f32> {
-        self.window.padding_y.or(self.padding_y_legacy)
+        self.window
+            .padding_y
+            .or(self.padding_y_legacy)
+            .map(|v| if v.is_finite() { v.clamp(0.0, 512.0) } else { 0.0 })
     }
 
     pub fn cursor_shape(&self) -> Option<&str> {
@@ -637,7 +684,9 @@ impl Config {
     }
 
     pub fn tab_bar_height(&self) -> Option<f32> {
-        self.tabs.tab_bar_height
+        self.tabs
+            .tab_bar_height
+            .map(|v| if v.is_finite() { v.clamp(12.0, 256.0) } else { 28.0 })
     }
 
     pub fn show_close_button(&self) -> bool {
@@ -656,10 +705,10 @@ impl Config {
     }
 
     pub fn tab_font_size(&self) -> f32 {
-        self.tabs
-            .font_size
-            .or(self.tab_font_size_legacy)
-            .unwrap_or_else(|| self.font_size())
+        match self.tabs.font_size.or(self.tab_font_size_legacy) {
+            Some(v) if v.is_finite() && v > 0.0 => v.clamp(1.0, 512.0),
+            _ => self.font_size(),
+        }
     }
 
     pub fn colorscheme(&self) -> Option<&str> {
@@ -687,7 +736,12 @@ impl Config {
     }
 
     pub fn pane_separator_size(&self) -> f32 {
-        self.panes.separator_size.clamp(1.0, 20.0)
+        let raw = self.panes.separator_size;
+        if raw.is_nan() {
+            2.0
+        } else {
+            raw.clamp(1.0, 20.0)
+        }
     }
 
     pub fn pane_minimum_columns(&self) -> usize {
@@ -720,18 +774,22 @@ impl Config {
         use crate::config::loader::{ConfigDiagnostic, DiagnosticSeverity};
         let mut diags = Vec::new();
 
-        // 1. Font settings
-        let fs = self.font_size();
-        if fs <= 0.0 || fs.is_nan() {
+        // 1. Font settings (inspect raw values before getter sanitization)
+        let raw_fs = self.font_size_legacy.unwrap_or(self.font.font_size);
+        if !raw_fs.is_finite() || raw_fs <= 0.0 || raw_fs > 512.0 {
             diags.push(ConfigDiagnostic {
                 severity: DiagnosticSeverity::Warning,
-                message: format!("Invalid font_size ({fs}); defaulting to 14.0"),
+                message: format!("Invalid font_size ({raw_fs}); defaulting to 14.0"),
                 line: None,
                 col: None,
             });
         }
-        if let Some(fsm) = self.font_scale_multiplier() {
-            if fsm <= 0.0 || fsm.is_nan() {
+        if let Some(fsm) = self
+            .font
+            .font_scale_multiplier
+            .or(self.font_scale_multiplier_legacy)
+        {
+            if !fsm.is_finite() || fsm <= 0.0 || fsm > 10.0 {
                 diags.push(ConfigDiagnostic {
                     severity: DiagnosticSeverity::Warning,
                     message: format!("Invalid font_scale_multiplier ({fsm}); defaulting to 1.5"),
@@ -741,7 +799,7 @@ impl Config {
             }
         }
         if let Some(lh) = self.line_height() {
-            if lh <= 0.1 || lh > 5.0 || lh.is_nan() || lh.is_infinite() {
+            if lh <= 0.1 || lh > 5.0 || !lh.is_finite() {
                 diags.push(ConfigDiagnostic {
                     severity: DiagnosticSeverity::Warning,
                     message: format!("Invalid line_height ({lh}); defaulting to 1.0"),
@@ -751,7 +809,7 @@ impl Config {
             }
         }
         if let Some(nfs) = self.nerd_font_scale() {
-            if nfs <= 0.1 || nfs > 3.0 || nfs.is_nan() || nfs.is_infinite() {
+            if nfs <= 0.1 || nfs > 3.0 || !nfs.is_finite() {
                 diags.push(ConfigDiagnostic {
                     severity: DiagnosticSeverity::Warning,
                     message: format!("Invalid nerd_font_scale ({nfs}); defaulting to 1.0"),
@@ -765,11 +823,11 @@ impl Config {
         let raw_op = self.window.opacity.or(self.opacity_legacy);
         if let Some(op) = raw_op {
             if !(0.0..=1.0).contains(&op) || op.is_nan() {
+                let sanitized = if op.is_nan() { 1.0 } else { op.clamp(0.0, 1.0) };
                 diags.push(ConfigDiagnostic {
                     severity: DiagnosticSeverity::Warning,
                     message: format!(
-                        "Opacity {op} is out of range 0.0..=1.0; clamped to {}",
-                        op.clamp(0.0, 1.0)
+                        "Opacity {op} is out of range 0.0..=1.0; clamped to {sanitized}"
                     ),
                     line: None,
                     col: None,
@@ -779,19 +837,23 @@ impl Config {
         let raw_dim = self.window.window_dim.or(self.window_dim_legacy);
         if let Some(wd) = raw_dim {
             if !(0.0..=1.0).contains(&wd) || wd.is_nan() {
+                let sanitized = if wd.is_nan() { 0.15 } else { wd.clamp(0.0, 1.0) };
                 diags.push(ConfigDiagnostic {
                     severity: DiagnosticSeverity::Warning,
                     message: format!(
-                        "Window dim {wd} is out of range 0.0..=1.0; clamped to {}",
-                        wd.clamp(0.0, 1.0)
+                        "Window dim {wd} is out of range 0.0..=1.0; clamped to {sanitized}"
                     ),
                     line: None,
                     col: None,
                 });
             }
         }
-        if let Some(sm) = self.scroll_multiplier() {
-            if sm <= 0.0 || sm.is_nan() {
+        if let Some(sm) = self
+            .window
+            .scroll_multiplier
+            .or(self.scroll_multiplier_legacy)
+        {
+            if !sm.is_finite() || sm <= 0.0 || sm > 100.0 {
                 diags.push(ConfigDiagnostic {
                     severity: DiagnosticSeverity::Warning,
                     message: format!("Invalid scroll_multiplier ({sm}); defaulting to 1.0"),
@@ -799,6 +861,17 @@ impl Config {
                     col: None,
                 });
             }
+        }
+        if self.panes.separator_size.is_nan() || !(1.0..=20.0).contains(&self.panes.separator_size) {
+            diags.push(ConfigDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: format!(
+                    "Invalid panes.separator_size ({}); clamping to 1.0..=20.0",
+                    self.panes.separator_size
+                ),
+                line: None,
+                col: None,
+            });
         }
 
         // 3. Cursor
@@ -1029,6 +1102,9 @@ pub fn normalize_color_spec(
 
 pub fn parse_hex_color(hex: &str) -> Option<Color> {
     let hex = hex.strip_prefix('#').unwrap_or(hex).trim();
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     if hex.len() == 3 {
         let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
         let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
@@ -1481,5 +1557,53 @@ mod tests {
         "##;
         let cfg_bad: Config = toml::from_str(toml_invalid).unwrap();
         assert_eq!(cfg_bad.validate().len(), 3);
+    }
+
+    #[test]
+    fn test_parse_hex_color_rejects_multibyte_utf8_and_sign_without_panic() {
+        // Multi-byte UTF-8 payloads matching byte lengths 3, 6, 8 must return None, never panic
+        assert_eq!(parse_hex_color("#éa"), None); // 3 bytes
+        assert_eq!(parse_hex_color("#aé"), None); // 3 bytes
+        assert_eq!(parse_hex_color("#aéaaa"), None); // 6 bytes
+        assert_eq!(parse_hex_color("#aéaéab"), None); // 8 bytes
+        assert_eq!(parse_hex_color("+12"), None);
+        assert_eq!(parse_hex_color("-12345"), None);
+        assert_eq!(
+            parse_hex_color("#1e2f3a"),
+            Some(Color {
+                r: 0x1e,
+                g: 0x2f,
+                b: 0x3a
+            })
+        );
+    }
+
+    #[test]
+    fn test_nan_and_extreme_values_sanitized_by_getters() {
+        let toml_nan = r#"
+            [font]
+            font_size = nan
+            font_scale_multiplier = inf
+
+            [window]
+            opacity = nan
+            window_dim = nan
+            scroll_multiplier = inf
+            repeat_delay = 999999999
+            repeat_rate = 999999999
+
+            [panes]
+            separator_size = nan
+        "#;
+        let cfg: Config = toml::from_str(toml_nan).unwrap();
+        assert_eq!(cfg.opacity(), 1.0);
+        assert_eq!(cfg.window_dim(), 0.15);
+        assert_eq!(cfg.pane_separator_size(), 2.0);
+        assert_eq!(cfg.font_size(), 14.0);
+        assert_eq!(cfg.font_scale_multiplier(), Some(1.5));
+        assert_eq!(cfg.scroll_multiplier(), Some(1.0));
+        assert_eq!(cfg.repeat_delay(), Some(60_000));
+        assert_eq!(cfg.repeat_rate(), Some(1000));
+        assert!(!cfg.validate().is_empty());
     }
 }

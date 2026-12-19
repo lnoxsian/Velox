@@ -31,6 +31,9 @@ impl HyperlinkStore {
 
     /// Set a hyperlink on a single cell at `(abs_row, col)`.
     pub fn insert(&mut self, abs_row: usize, col: usize, link: Arc<Hyperlink>) {
+        let Some(next_col) = col.checked_add(1) else {
+            return;
+        };
         let spans = self.rows.entry(abs_row).or_default();
 
         // Fast path: extend the latest span if contiguous and identical
@@ -39,63 +42,79 @@ impl HyperlinkStore {
             && last.link.url == link.url
             && last.link.id == link.id
         {
-            last.end_col = col + 1;
+            last.end_col = next_col;
             return;
         }
 
-        // If span already covers this column, replace or split
-        for span in spans.iter_mut() {
-            if col >= span.start_col && col < span.end_col {
-                if span.link.url == link.url && span.link.id == link.id {
-                    return;
-                }
-                if col + 1 == span.end_col {
-                    span.end_col = col;
-                }
-            }
+        // If an existing span already covers this column with the same link, nothing to change
+        if spans.iter().any(|s| {
+            col >= s.start_col
+                && col < s.end_col
+                && s.link.url == link.url
+                && s.link.id == link.id
+        }) {
+            return;
+        }
+
+        Self::remove_cell_from_spans(spans, col);
+
+        if let Some(last) = spans.last_mut()
+            && last.end_col == col
+            && last.link.url == link.url
+            && last.link.id == link.id
+        {
+            last.end_col = next_col;
+            return;
         }
 
         spans.push(HyperlinkSpan {
             start_col: col,
-            end_col: col + 1,
+            end_col: next_col,
             link,
         });
+    }
+
+    fn remove_cell_from_spans(spans: &mut Vec<HyperlinkSpan>, col: usize) {
+        let Some(next_col) = col.checked_add(1) else {
+            return;
+        };
+        let mut i = 0;
+        while i < spans.len() {
+            if col >= spans[i].start_col && col < spans[i].end_col {
+                let old_end = spans[i].end_col;
+                let old_start = spans[i].start_col;
+                let old_link = spans[i].link.clone();
+
+                if col == old_start {
+                    spans[i].start_col = next_col;
+                    if spans[i].start_col >= spans[i].end_col {
+                        spans.remove(i);
+                        continue;
+                    }
+                } else if next_col == old_end {
+                    spans[i].end_col = col;
+                } else {
+                    // Split span into two halves around the removed column
+                    spans[i].end_col = col;
+                    spans.insert(
+                        i + 1,
+                        HyperlinkSpan {
+                            start_col: next_col,
+                            end_col: old_end,
+                            link: old_link,
+                        },
+                    );
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
     }
 
     /// Remove any explicit hyperlink at `(abs_row, col)` if a cell is overwritten without a link.
     pub fn remove_cell(&mut self, abs_row: usize, col: usize) {
         if let Some(spans) = self.rows.get_mut(&abs_row) {
-            let mut i = 0;
-            while i < spans.len() {
-                if col >= spans[i].start_col && col < spans[i].end_col {
-                    let old_end = spans[i].end_col;
-                    let old_start = spans[i].start_col;
-                    let old_link = spans[i].link.clone();
-
-                    if col == old_start {
-                        spans[i].start_col = col + 1;
-                        if spans[i].start_col >= spans[i].end_col {
-                            spans.remove(i);
-                            continue;
-                        }
-                    } else if col + 1 == old_end {
-                        spans[i].end_col = col;
-                    } else {
-                        // Split span into two halves around the removed column
-                        spans[i].end_col = col;
-                        spans.insert(
-                            i + 1,
-                            HyperlinkSpan {
-                                start_col: col + 1,
-                                end_col: old_end,
-                                link: old_link,
-                            },
-                        );
-                        i += 1;
-                    }
-                }
-                i += 1;
-            }
+            Self::remove_cell_from_spans(spans, col);
             if spans.is_empty() {
                 self.rows.remove(&abs_row);
             }
@@ -117,6 +136,19 @@ impl HyperlinkStore {
     pub fn prune_before(&mut self, min_abs_row: usize) {
         if min_abs_row > 0 {
             self.rows.retain(|&abs_row, _| abs_row >= min_abs_row);
+        }
+    }
+
+    /// Prunes rows `< evicted` and shifts surviving row keys down by `evicted` on scrollback eviction.
+    pub fn shift_up(&mut self, evicted: usize) {
+        if evicted == 0 || self.rows.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.rows);
+        for (row, spans) in old {
+            if row >= evicted {
+                self.rows.insert(row - evicted, spans);
+            }
         }
     }
 
@@ -217,5 +249,43 @@ mod tests {
         // Pruning older rows
         store.prune_before(11);
         assert_eq!(store.get(10, 2), None);
+    }
+
+    #[test]
+    fn test_hyperlink_overwrite_and_shift_up_no_dead_spans() {
+        let mut store = HyperlinkStore::new();
+        let link_a = Arc::new(Hyperlink {
+            id: "a".to_string(),
+            url: "https://a.example".to_string(),
+        });
+        let link_b = Arc::new(Hyperlink {
+            id: "b".to_string(),
+            url: "https://b.example".to_string(),
+        });
+
+        // Create a 3-cell span [0..3) and repeatedly overwrite col 0 and col 1
+        store.insert(0, 0, link_a.clone());
+        store.insert(0, 1, link_a.clone());
+        store.insert(0, 2, link_a.clone());
+
+        for i in 0..50 {
+            let link_i = Arc::new(Hyperlink {
+                id: format!("{i}"),
+                url: format!("https://x{i}.example"),
+            });
+            store.insert(0, 0, link_i);
+        }
+        store.insert(0, 1, link_b.clone());
+
+        assert_eq!(store.get(0, 0).unwrap().id, "49");
+        assert_eq!(store.get(0, 1).as_deref(), Some(&*link_b));
+        assert_eq!(store.get(0, 2).as_deref(), Some(&*link_a));
+        assert_eq!(store.rows.get(&0).unwrap().len(), 3);
+
+        // Shift up by 1 evicts row 0 and shifts row 5 -> row 4
+        store.insert(5, 0, link_b.clone());
+        store.shift_up(1);
+        assert_eq!(store.get(0, 0), None);
+        assert_eq!(store.get(4, 0).as_deref(), Some(&*link_b));
     }
 }

@@ -106,6 +106,14 @@ pub fn copy(text: String) {
     if text.is_empty() {
         return;
     }
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        log::warn!(
+            "Ignoring clipboard copy exceeding MAX_CLIPBOARD_BYTES ({} > {})",
+            text.len(),
+            MAX_CLIPBOARD_BYTES
+        );
+        return;
+    }
 
     let shared = Arc::new(text);
 
@@ -194,6 +202,14 @@ pub fn primary_selection() -> String {
 const BASE64_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(data: &[u8]) -> String {
+    if data.len() > MAX_CLIPBOARD_BYTES {
+        log::warn!(
+            "Refusing to base64-encode payload exceeding MAX_CLIPBOARD_BYTES ({} > {})",
+            data.len(),
+            MAX_CLIPBOARD_BYTES
+        );
+        return String::new();
+    }
     let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < data.len() {
@@ -232,6 +248,11 @@ pub fn base64_encode(data: &[u8]) -> String {
 }
 
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    // Allow base64 whitespace while bounding decoded output to MAX_CLIPBOARD_BYTES
+    let max_b64_bytes = MAX_CLIPBOARD_BYTES.div_ceil(3).saturating_mul(4);
+    if input.len() > max_b64_bytes.saturating_mul(2) {
+        return None;
+    }
     let mut table = [255u8; 256];
     for (idx, &ch) in BASE64_CHARS.iter().enumerate() {
         table[ch as usize] = idx as u8;
@@ -624,5 +645,20 @@ mod tests {
             "/tmp/two words.txt".to_string(),
         ]);
         assert_eq!(joined, "/tmp/one.txt '/tmp/two words.txt'");
+    }
+
+    #[test]
+    fn test_copy_and_base64_enforce_max_clipboard_bytes() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        unregister_provider();
+        clear_internal_clipboard();
+        clear_internal_primary();
+
+        let oversized = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        copy(oversized);
+        assert_eq!(paste(), "");
+
+        let oversized_bytes = vec![b'a'; MAX_CLIPBOARD_BYTES + 1];
+        assert_eq!(base64_encode(&oversized_bytes), "");
     }
 }

@@ -1094,7 +1094,11 @@ impl ScrollbackStorage {
         let Some(inf) = self.in_flight_chunks.pop_front() else {
             return;
         };
-        debug_assert_eq!(inf.seq_id, seq_id);
+        if inf.seq_id != seq_id {
+            // Requeue and skip out-of-order completion cleanly without panicking.
+            self.in_flight_chunks.push_front(inf);
+            return;
+        }
         let inf_lines = inf.chunk.len() as u64;
         self.in_flight_lines = self.in_flight_lines.saturating_sub(inf_lines);
 
@@ -1144,8 +1148,10 @@ impl ScrollbackStorage {
                     self.in_flight_lines = self.in_flight_lines.saturating_add(inf_lines);
                     self.cap_pending_and_in_flight_for_fallback();
                 } else {
-                    // Preserve newest rows if we still have room, otherwise evict oldest failed chunk.
-                    let _ = inf;
+                    // Retain failed chunk in memory up to fallback budget rather than silently dropping it.
+                    self.in_flight_chunks.push_front(inf);
+                    self.in_flight_lines = self.in_flight_lines.saturating_add(inf_lines);
+                    self.cap_pending_and_in_flight_for_fallback();
                 }
             }
         }
@@ -1257,6 +1263,10 @@ impl ScrollbackStorage {
                     .unwrap_or_else(|| "Disk persistence is disabled".to_string()),
             ))
         } else {
+            if let Some(popped) = self.in_flight_chunks.pop_back() {
+                self.in_flight_lines = self.in_flight_lines.saturating_sub(popped.chunk.len() as u64);
+                self.pending_chunk = Arc::try_unwrap(popped.chunk).unwrap_or_else(|a| (*a).clone());
+            }
             let err = ScrollbackError::CorruptedMetadata(
                 "Scrollback background worker disconnected".to_string(),
             );
@@ -2057,6 +2067,130 @@ impl Scrollback {
         }
     }
 
+    /// Iterates scrollback rows from `end_idx` down to `start_idx` in chunk batches,
+    /// decompressing each disk chunk at most once. Returning `false` from `f` stops early.
+    pub fn for_each_row_with_wrapped_rev(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+        mut f: impl FnMut(usize, &[Cell], bool) -> bool,
+    ) {
+        if start_idx > end_idx {
+            return;
+        }
+        let total_len = self.len();
+        if start_idx >= total_len {
+            return;
+        }
+        let clamped_end = end_idx.min(total_len.saturating_sub(1));
+
+        if let Some(storage) = &self.storage {
+            let total_disk = storage.total_disk_lines as usize;
+            let in_flight_len = storage.in_flight_lines as usize;
+            let pending_len = storage.pending_chunk.len();
+            let pending_base = total_disk.saturating_add(in_flight_len);
+            let pending_end = pending_base.saturating_add(pending_len);
+            let hot_base = pending_end;
+
+            if clamped_end >= hot_base && !self.hot_rows.is_empty() {
+                let start_hot = start_idx.saturating_sub(hot_base);
+                let end_hot = (clamped_end - hot_base).min(self.hot_rows.len() - 1);
+                for h in (start_hot..=end_hot).rev() {
+                    if !f(hot_base + h, &self.hot_rows[h].cells, self.hot_rows[h].wrapped) {
+                        return;
+                    }
+                }
+            }
+
+            if pending_len > 0 && clamped_end >= pending_base && start_idx < pending_end {
+                let p_start = start_idx.saturating_sub(pending_base);
+                let p_end = (clamped_end - pending_base).min(pending_len - 1);
+                for r in (p_start..=p_end).rev() {
+                    if let Some((cells, wrapped)) = storage.pending_chunk.get_row_view(r)
+                        && !f(pending_base + r, cells, wrapped)
+                    {
+                        return;
+                    }
+                }
+            }
+
+            if in_flight_len > 0 && clamped_end >= total_disk && start_idx < pending_base {
+                let mut bases = Vec::with_capacity(storage.in_flight_chunks.len());
+                let mut base = total_disk;
+                for inf in &storage.in_flight_chunks {
+                    bases.push(base);
+                    base = base.saturating_add(inf.chunk.len());
+                }
+                for (inf, inf_base) in storage.in_flight_chunks.iter().zip(bases).rev() {
+                    let len = inf.chunk.len();
+                    if len == 0 {
+                        continue;
+                    }
+                    let inf_end = inf_base.saturating_add(len);
+                    if clamped_end >= inf_base && start_idx < inf_end {
+                        let r_start = start_idx.saturating_sub(inf_base);
+                        let r_end = (clamped_end - inf_base).min(len - 1);
+                        for r in (r_start..=r_end).rev() {
+                            if let Some((cells, wrapped)) = inf.chunk.get_row_view(r)
+                                && !f(inf_base + r, cells, wrapped)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if total_disk > 0 && start_idx < total_disk {
+                let disk_end = clamped_end.min(total_disk - 1);
+                if let Some(mut chunk_idx) = storage.find_disk_chunk_index(disk_end) {
+                    loop {
+                        let Some(meta) = storage.chunks.get(chunk_idx).copied() else {
+                            break;
+                        };
+                        let chunk_start = meta.first_line as usize;
+                        let chunk_lines = meta.line_count as usize;
+                        if chunk_lines > 0 {
+                            let chunk_end = chunk_start.saturating_add(chunk_lines - 1);
+                            if disk_end >= chunk_start && start_idx <= chunk_end {
+                                let r_start = start_idx.saturating_sub(chunk_start);
+                                let r_end = disk_end.min(chunk_end) - chunk_start;
+                                let mut keep_going = true;
+                                let loaded = storage.with_disk_chunk(chunk_idx, |chunk| {
+                                    for r in (r_start..=r_end).rev() {
+                                        if let Some((cells, wrapped)) = chunk.get_row_view(r)
+                                            && !f(chunk_start + r, cells, wrapped)
+                                        {
+                                            keep_going = false;
+                                            break;
+                                        }
+                                    }
+                                });
+                                if loaded.is_none() || !keep_going {
+                                    break;
+                                }
+                            }
+                        }
+                        if chunk_idx == 0 || chunk_start <= start_idx {
+                            break;
+                        }
+                        chunk_idx -= 1;
+                    }
+                }
+            }
+            return;
+        }
+
+        if !self.hot_rows.is_empty() {
+            let end_hot = clamped_end.min(self.hot_rows.len() - 1);
+            for h in (start_idx..=end_hot).rev() {
+                if !f(h, &self.hot_rows[h].cells, self.hot_rows[h].wrapped) {
+                    return;
+                }
+            }
+        }
+    }
+
     pub fn get_row(&self, index: usize) -> Option<Row> {
         self.with_row_slice(index, |cells, wrapped| Row {
             cells: cells.to_vec(),
@@ -2301,6 +2435,7 @@ impl Scrollback {
             let keep_in_chunk = target.saturating_sub(boundary.first_line) as usize;
             if keep_in_chunk > 0 {
                 let mut copied = Vec::with_capacity(keep_in_chunk);
+                let mut missing = false;
                 for r in 0..keep_in_chunk {
                     if let Some(row) =
                         storage.with_disk_row_slice(cut_chunk_idx, r, |cells, wrapped| Row {
@@ -2309,7 +2444,18 @@ impl Scrollback {
                         })
                     {
                         copied.push(row);
+                    } else {
+                        missing = true;
+                        break;
                     }
+                }
+                if missing {
+                    warn!(
+                        "Scrollback truncate aborted partial disk copy at chunk {} (disk error/corruption)",
+                        cut_chunk_idx
+                    );
+                    storage.state = PersistenceState::Disabled;
+                    return;
                 }
                 for row in copied {
                     storage.pending_chunk.push_row(&row.cells, row.wrapped);

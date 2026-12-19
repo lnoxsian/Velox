@@ -199,11 +199,15 @@ pub fn handle_csi(
                     terminal.send_to_shell(&buf[..written]);
                 }
                 22 => {
-                    // Push title to stack
+                    // Push title to stack (bounded depth to prevent OOM)
+                    const MAX_TITLE_STACK_DEPTH: usize = 64;
                     let title = terminal
                         .osc_title
                         .clone()
                         .unwrap_or_else(|| terminal.app_title.clone().unwrap_or_default());
+                    if terminal.title_stack.len() >= MAX_TITLE_STACK_DEPTH {
+                        terminal.title_stack.remove(0);
+                    }
                     terminal.title_stack.push(title);
                 }
                 23 => {
@@ -1011,5 +1015,16 @@ mod tests {
         handle_csi(b'D', &[1], None, None, &mut term);
         assert_eq!(term.grid.cursor.x, 9);
         assert_eq!(term.grid.cursor.y, 0);
+    }
+
+    #[test]
+    fn test_csi_title_stack_is_bounded() {
+        let mut term = Terminal::new(80, 24);
+        for i in 0..200 {
+            term.osc_title = Some(format!("title-{i}"));
+            handle_csi(b't', &[22], None, None, &mut term);
+        }
+        assert_eq!(term.title_stack.len(), 64);
+        assert_eq!(term.title_stack.last().map(String::as_str), Some("title-199"));
     }
 }

@@ -1,5 +1,70 @@
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::{Mutex, OnceLock};
+
+const MAX_PENDING_REAP_PIDS: usize = 256;
+
+static PENDING_REAP_PIDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+
+fn pending_reap_pids() -> &'static Mutex<Vec<u32>> {
+    PENDING_REAP_PIDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn try_reap_pid(pid: u32) -> bool {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    if raw_pid <= 0 {
+        return true;
+    }
+    let mut status = 0;
+    loop {
+        let res = unsafe { libc::waitpid(raw_pid, &mut status, libc::WNOHANG) };
+        if res == 0 {
+            return false;
+        }
+        if res < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            // ECHILD means already reaped or not our child; either way stop tracking.
+            return true;
+        }
+        return true;
+    }
+}
+
+/// Non-blockingly reaps any previously exited PTY child processes.
+pub fn reap_exited_children() {
+    if let Ok(mut pending) = pending_reap_pids().lock()
+        && !pending.is_empty()
+    {
+        pending.retain(|&pid| !try_reap_pid(pid));
+    }
+}
+
+/// Returns true if any dropped PTY child processes are still awaiting non-blocking reap.
+pub fn has_pending_reap_pids() -> bool {
+    pending_reap_pids()
+        .lock()
+        .map(|p| !p.is_empty())
+        .unwrap_or(false)
+}
+
+/// Attempts an immediate non-blocking waitpid on `pid`, deferring it if still exiting.
+pub fn reap_child_or_defer(pid: u32) {
+    reap_exited_children();
+    if !try_reap_pid(pid)
+        && let Ok(mut pending) = pending_reap_pids().lock()
+        && !pending.contains(&pid)
+    {
+        if pending.len() >= MAX_PENDING_REAP_PIDS {
+            pending.remove(0);
+        }
+        pending.push(pid);
+    }
+}
 
 #[derive(Debug)]
 pub struct PtyMaster {
@@ -357,6 +422,9 @@ impl Drop for PtyMaster {
                 }
             }
             self.fd = -1;
+            if let Some(pid) = self.child_pid {
+                reap_child_or_defer(pid);
+            }
         }
     }
 }
@@ -367,7 +435,11 @@ fn is_interactive_shell_name(comm: &str, shell_path: &str) -> bool {
         .file_name()
         .and_then(|s| s.to_str())
     {
-        let shell_short = &shell_bin[..shell_bin.len().min(15)];
+        let mut end = shell_bin.len().min(15);
+        while end > 0 && !shell_bin.is_char_boundary(end) {
+            end -= 1;
+        }
+        let shell_short = &shell_bin[..end];
         if clean.eq_ignore_ascii_case(shell_bin) || clean.eq_ignore_ascii_case(shell_short) {
             return true;
         }
@@ -410,6 +482,8 @@ mod tests {
         assert!(!is_interactive_shell_name("vim", "/bin/bash"));
         assert!(!is_interactive_shell_name("sleep", "/bin/zsh"));
         assert!(!is_interactive_shell_name("cargo", "/bin/fish"));
+        // Multi-byte UTF-8 straddling byte 15 must not panic
+        assert!(!is_interactive_shell_name("python", "/usr/bin/my_shell_name_é_test"));
     }
 
     #[test]
@@ -435,5 +509,38 @@ mod tests {
         let _ = child.wait();
 
         assert_eq!(pty.running_program_name("/bin/bash"), None);
+    }
+
+    #[test]
+    fn test_pty_master_drop_reaps_exited_child_no_zombie() {
+        let mut child = std::process::Command::new("/bin/true")
+            .spawn()
+            .expect("failed to spawn /bin/true");
+        let pid = child.id();
+        // Wait briefly via /proc until child becomes zombie ('Z') before PtyMaster drops
+        let stat_path = format!("/proc/{}/stat", pid);
+        for _ in 0..50 {
+            if let Ok(stat) = std::fs::read_to_string(&stat_path)
+                && stat.contains(") Z ")
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let devnull = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let pty = PtyMaster::new(std::os::fd::IntoRawFd::into_raw_fd(devnull), Some(pid));
+        drop(pty);
+
+        // Child must have been reaped by waitpid in PtyMaster::drop (child.try_wait() or kill fails with ECHILD)
+        let mut status = 0;
+        let res = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        assert_eq!(res, -1, "reaped child must no longer exist as a zombie");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        // Ensure Rust's Child wrapper does not leak/panic on drop
+        let _ = child.try_wait();
     }
 }

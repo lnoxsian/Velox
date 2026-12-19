@@ -86,8 +86,18 @@ impl GlyphAtlas {
         width_mult: u8,
         data: &[u8],
     ) -> GlyphRef {
+        let expected = (width as usize).saturating_mul(height as usize);
+        if data.len() < expected || self.alpha_pixels.len() > u32::MAX as usize {
+            return GlyphRef {
+                offset: 0,
+                width: 0,
+                height: 0,
+                is_color: false,
+                width_mult,
+            };
+        }
         let offset = self.alpha_pixels.len() as u32;
-        self.alpha_pixels.extend_from_slice(data);
+        self.alpha_pixels.extend_from_slice(&data[..expected]);
         GlyphRef {
             offset,
             width,
@@ -105,8 +115,18 @@ impl GlyphAtlas {
         width_mult: u8,
         data: &[u32],
     ) -> GlyphRef {
+        let expected = (width as usize).saturating_mul(height as usize);
+        if data.len() < expected || self.color_pixels.len() > u32::MAX as usize {
+            return GlyphRef {
+                offset: 0,
+                width: 0,
+                height: 0,
+                is_color: true,
+                width_mult,
+            };
+        }
         let offset = self.color_pixels.len() as u32;
-        self.color_pixels.extend_from_slice(data);
+        self.color_pixels.extend_from_slice(&data[..expected]);
         GlyphRef {
             offset,
             width,
@@ -119,15 +139,23 @@ impl GlyphAtlas {
     #[inline(always)]
     pub fn get_alpha(&self, glyph: &GlyphRef) -> &[u8] {
         let start = glyph.offset as usize;
-        let len = (glyph.width as usize) * (glyph.height as usize);
-        &self.alpha_pixels[start..start + len]
+        let len = (glyph.width as usize).saturating_mul(glyph.height as usize);
+        if start.saturating_add(len) <= self.alpha_pixels.len() {
+            &self.alpha_pixels[start..start + len]
+        } else {
+            &[]
+        }
     }
 
     #[inline(always)]
     pub fn get_color(&self, glyph: &GlyphRef) -> &[u32] {
         let start = glyph.offset as usize;
-        let len = (glyph.width as usize) * (glyph.height as usize);
-        &self.color_pixels[start..start + len]
+        let len = (glyph.width as usize).saturating_mul(glyph.height as usize);
+        if start.saturating_add(len) <= self.color_pixels.len() {
+            &self.color_pixels[start..start + len]
+        } else {
+            &[]
+        }
     }
 }
 
@@ -150,14 +178,11 @@ mod tests {
     #[test]
     fn test_glyph_atlas_clear_and_release() {
         let mut atlas = GlyphAtlas::new();
-        // Allocate past threshold
-        let large_mask = vec![0xAA; MAX_RETAINED_ALPHA_CAPACITY + 1024];
-        let _ = atlas.insert_alpha(
-            1,
-            (MAX_RETAINED_ALPHA_CAPACITY + 1024) as u16,
-            1,
-            &large_mask,
-        );
+        // Allocate past threshold using dimensions that fit in u16 without wrapping
+        let width: u16 = 64;
+        let height: u16 = ((MAX_RETAINED_ALPHA_CAPACITY + 1024) / width as usize) as u16;
+        let large_mask = vec![0xAA; (width as usize) * (height as usize)];
+        let _ = atlas.insert_alpha(width, height, 1, &large_mask);
         assert!(atlas.alpha_pixels.capacity() > MAX_RETAINED_ALPHA_CAPACITY);
 
         atlas.clear_and_release();

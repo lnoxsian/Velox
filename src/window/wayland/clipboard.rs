@@ -211,7 +211,7 @@ pub fn preferred_dnd_mime(offered: &[String]) -> Option<String> {
     preferred_offer_mimes(offered).into_iter().next()
 }
 
-fn decode_offer_bytes(mime: &str, data: Vec<u8>) -> Result<String, ClipboardReadError> {
+pub(crate) fn decode_offer_bytes(mime: &str, data: Vec<u8>) -> Result<String, ClipboardReadError> {
     if data.is_empty() {
         return Err(ClipboardReadError::Empty);
     }
@@ -303,16 +303,55 @@ pub fn write_selection_pipe_nonblocking(fd: OwnedFd, text: Arc<String>) {
     }
 
     if need_async && offset < bytes.len() {
-        if prev_flags >= 0 {
-            let raw = file.as_raw_fd();
-            unsafe {
-                libc::fcntl(raw, libc::F_SETFL, prev_flags & !libc::O_NONBLOCK);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const MAX_CLIPBOARD_WRITER_THREADS: usize = 8;
+        static ACTIVE_CLIPBOARD_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+        struct WriterGuard;
+        impl Drop for WriterGuard {
+            fn drop(&mut self) {
+                ACTIVE_CLIPBOARD_WRITERS.fetch_sub(1, Ordering::Release);
             }
         }
+
+        let current = ACTIVE_CLIPBOARD_WRITERS.fetch_add(1, Ordering::AcqRel);
+        if current >= MAX_CLIPBOARD_WRITER_THREADS {
+            ACTIVE_CLIPBOARD_WRITERS.fetch_sub(1, Ordering::Release);
+            log::warn!("Dropping async Wayland clipboard write: writer thread limit reached");
+            return;
+        }
+
         let _ = std::thread::Builder::new()
             .name("velox-wl-clip".to_string())
             .spawn(move || {
-                let _ = file.write_all(&text.as_bytes()[offset..]);
+                let _guard = WriterGuard;
+                let data = &text.as_bytes()[offset..];
+                let mut written = 0usize;
+                let mut pollfd = libc::pollfd {
+                    fd: file.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                while written < data.len() {
+                    let pret = unsafe { libc::poll(&mut pollfd, 1, 5000) };
+                    if pret < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if pret == 0 || (pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        break;
+                    }
+                    match file.write(&data[written..]) {
+                        Ok(0) => break,
+                        Ok(n) => written += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(_) => break,
+                    }
+                }
             });
     }
 }

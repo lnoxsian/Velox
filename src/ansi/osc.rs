@@ -1,9 +1,40 @@
 use crate::screen::cell::Color;
 use crate::terminal::terminal::Terminal;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 static NOTIFY_RATE_LIMIT: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+static ACTIVE_NOTIFY_WAITERS: AtomicUsize = AtomicUsize::new(0);
+const MAX_NOTIFY_WAITERS: usize = 8;
+const NOTIFY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct NotifyWaiterGuard;
+impl Drop for NotifyWaiterGuard {
+    fn drop(&mut self) {
+        ACTIVE_NOTIFY_WAITERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            Err(_) => return,
+        }
+    }
+}
 
 pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
     if params.is_empty() {
@@ -192,9 +223,23 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
                 } else {
                     crate::clipboard::clipboard::paste()
                 };
+                if text.len() > crate::clipboard::clipboard::MAX_CLIPBOARD_BYTES {
+                    return;
+                }
+                let estimated_b64_len = text.len().div_ceil(3).saturating_mul(4);
+                let estimated_resp_len = 6usize
+                    .saturating_add(target_str.len())
+                    .saturating_add(estimated_b64_len);
+                if terminal.outgoing.len().saturating_add(estimated_resp_len)
+                    > crate::terminal::terminal::Terminal::MAX_OUTGOING_BYTES
+                {
+                    return;
+                }
                 let b64 = crate::clipboard::clipboard::base64_encode(text.as_bytes());
-                let resp = format!("\x1b]52;{};{}\x07", target_str, b64);
-                terminal.send_to_shell(resp.as_bytes());
+                if !b64.is_empty() || text.is_empty() {
+                    let resp = format!("\x1b]52;{};{}\x07", target_str, b64);
+                    terminal.send_to_shell(resp.as_bytes());
+                }
             } else {
                 // Write decoded data to system clipboard
                 if let Some(decoded) = crate::clipboard::clipboard::base64_decode(data_str)
@@ -321,10 +366,17 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
                         .take(256)
                         .collect();
 
-                    if !title.is_empty() || !body.is_empty() {
-                        let _ = std::thread::Builder::new()
+                    if (!title.is_empty() || !body.is_empty())
+                        && ACTIVE_NOTIFY_WAITERS
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                                (c < MAX_NOTIFY_WAITERS).then_some(c + 1)
+                            })
+                            .is_ok()
+                    {
+                        if std::thread::Builder::new()
                             .name("velox-notify".to_string())
                             .spawn(move || {
+                                let _guard = NotifyWaiterGuard;
                                 if let Ok(mut child) = std::process::Command::new("notify-send")
                                     .arg(&title)
                                     .arg(&body)
@@ -333,9 +385,13 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
                                     .stderr(std::process::Stdio::null())
                                     .spawn()
                                 {
-                                    let _ = child.wait();
+                                    wait_child_with_timeout(&mut child, NOTIFY_SEND_TIMEOUT);
                                 }
-                            });
+                            })
+                            .is_err()
+                        {
+                            ACTIVE_NOTIFY_WAITERS.fetch_sub(1, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -439,6 +495,9 @@ fn parse_color_spec(s: &str) -> Option<Color> {
             return None;
         }
         let parse_channel = |c_str: &str| -> Option<u8> {
+            if !c_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             if c_str.len() >= 4 {
                 u8::from_str_radix(&c_str[0..2], 16).ok()
             } else if c_str.len() == 2 {
@@ -455,5 +514,57 @@ fn parse_color_spec(s: &str) -> Option<Color> {
         Some(Color { r, g, b })
     } else {
         crate::config::config::parse_hex_color(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_color_spec_rejects_multibyte_utf8_without_panic() {
+        assert_eq!(parse_color_spec("#éa"), None);
+        assert_eq!(parse_color_spec("#aéaaa"), None);
+        assert_eq!(parse_color_spec("rgb:aéa/00/00"), None);
+        assert_eq!(parse_color_spec("rgb:00/éa00/00"), None);
+        assert_eq!(parse_color_spec("rgb:+1/+2/+3"), None);
+        assert_eq!(
+            parse_color_spec("rgb:1234/5678/9abc"),
+            Some(Color {
+                r: 0x12,
+                g: 0x56,
+                b: 0x9a
+            })
+        );
+    }
+
+    #[test]
+    fn test_osc_malformed_utf8_color_sequences_do_not_panic_terminal() {
+        let mut term = Terminal::new(80, 24);
+        term.feed(b"\x1b]10;#\xc3\xa9a\x07\x1b]11;#a\xc3\xa9aaa\x07\x1b]12;rgb:a\xc3\xa9a/00/00\x07");
+    }
+
+    #[test]
+    fn test_osc52_query_flood_respects_outgoing_cap() {
+        let mut term = Terminal::new(80, 24);
+        for _ in 0..32 {
+            term.send_to_shell(&vec![b'Z'; 1024 * 1024]);
+        }
+        assert!(term.outgoing.len() <= crate::terminal::terminal::Terminal::MAX_OUTGOING_BYTES);
+    }
+
+    #[test]
+    fn test_wait_child_with_timeout_kills_hanging_child() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        wait_child_with_timeout(&mut child, Duration::from_millis(60));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(child.try_wait().unwrap().is_some());
     }
 }

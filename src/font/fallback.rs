@@ -1,13 +1,13 @@
 use crate::font::storage::{FontStorage, create_font_arc};
 use ab_glyph::{Font, FontArc};
 use fontdb::Database;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 pub const MAX_FALLBACK_FONTS: usize = 4;
 pub const MAX_FALLBACK_BYTES: usize = 16 * 1024 * 1024; // 16 MB resident fallback budget
-pub const MAX_MISSING_CHARS: usize = 512;
+pub const MAX_MISSING_CHARS: usize = 4096;
 
 static SYSTEM_FONT_DB: OnceLock<Arc<Database>> = OnceLock::new();
 
@@ -76,8 +76,10 @@ impl FallbackFont {
 pub struct FallbackManager {
     db: Option<Arc<Database>>,
     loaded_paths: HashSet<PathBuf>,
+    non_color_faces: HashSet<(PathBuf, u32)>,
     pub fallbacks: Vec<FallbackFont>,
     missing_chars: HashSet<char>,
+    missing_chars_order: VecDeque<char>,
     usage_counter: u64,
     pub resident_bytes: usize,
     pub max_fallback_fonts: usize,
@@ -122,8 +124,10 @@ impl FallbackManager {
         Self {
             db: None,
             loaded_paths: HashSet::new(),
+            non_color_faces: HashSet::new(),
             fallbacks: Vec::new(),
             missing_chars: HashSet::new(),
+            missing_chars_order: VecDeque::new(),
             usage_counter: 0,
             resident_bytes: 0,
             max_fallback_fonts: MAX_FALLBACK_FONTS,
@@ -137,8 +141,10 @@ impl FallbackManager {
         Self {
             db: Some(Arc::new(db)),
             loaded_paths: HashSet::new(),
+            non_color_faces: HashSet::new(),
             fallbacks: Vec::new(),
             missing_chars: HashSet::new(),
+            missing_chars_order: VecDeque::new(),
             usage_counter: 0,
             resident_bytes: 0,
             max_fallback_fonts: MAX_FALLBACK_FONTS,
@@ -152,8 +158,10 @@ impl FallbackManager {
         Self {
             db: Some(db),
             loaded_paths: HashSet::new(),
+            non_color_faces: HashSet::new(),
             fallbacks: Vec::new(),
             missing_chars: HashSet::new(),
+            missing_chars_order: VecDeque::new(),
             usage_counter: 0,
             resident_bytes: 0,
             max_fallback_fonts: MAX_FALLBACK_FONTS,
@@ -474,17 +482,26 @@ impl FallbackManager {
             for face in db.faces() {
                 if let fontdb::Source::File(path) = &face.source
                     && !self.loaded_paths.contains(path)
+                    && !self.non_color_faces.contains(&(path.clone(), face.index))
                     && let Ok(storage) = FontStorage::from_file(path).map(Arc::new)
-                    && let Ok(font) = create_font_arc(Arc::clone(&storage), face.index)
-                    && font.glyph_id(c).0 != 0
-                    && let Ok(face_parsed) =
-                        owned_ttf_parser::Face::parse(storage.as_bytes(), face.index)
-                    && face_parsed
-                        .glyph_raster_image(owned_ttf_parser::GlyphId(font.glyph_id(c).0), 32)
-                        .is_some_and(|img| img.format == owned_ttf_parser::RasterImageFormat::PNG)
                 {
-                    let idx = self.insert_fallback(path.clone(), face.index, font, storage);
-                    return Some(idx);
+                    if !font_has_color_bitmap_tables(storage.as_bytes()) {
+                        self.non_color_faces.insert((path.clone(), face.index));
+                        continue;
+                    }
+                    if let Ok(font) = create_font_arc(Arc::clone(&storage), face.index)
+                        && font.glyph_id(c).0 != 0
+                        && let Ok(face_parsed) =
+                            owned_ttf_parser::Face::parse(storage.as_bytes(), face.index)
+                        && face_parsed
+                            .glyph_raster_image(owned_ttf_parser::GlyphId(font.glyph_id(c).0), 32)
+                            .is_some_and(|img| {
+                                img.format == owned_ttf_parser::RasterImageFormat::PNG
+                            })
+                    {
+                        let idx = self.insert_fallback(path.clone(), face.index, font, storage);
+                        return Some(idx);
+                    }
                 }
             }
         }
@@ -535,11 +552,15 @@ impl FallbackManager {
             }
         }
 
-        // Mark as missing to optimize future lookups (bounded capacity)
-        if self.missing_chars.len() >= MAX_MISSING_CHARS {
-            self.missing_chars.clear();
+        // Mark as missing using FIFO eviction so alternating >MAX_MISSING_CHARS never wipes working set
+        if self.missing_chars.insert(c) {
+            self.missing_chars_order.push_back(c);
+            while self.missing_chars_order.len() > MAX_MISSING_CHARS {
+                if let Some(oldest) = self.missing_chars_order.pop_front() {
+                    self.missing_chars.remove(&oldest);
+                }
+            }
         }
-        self.missing_chars.insert(c);
         None
     }
 }
@@ -603,5 +624,24 @@ mod tests {
             let id = fallback.font.glyph_id('\u{1f980}');
             assert_ne!(id.0, 0);
         }
+    }
+
+    #[test]
+    fn test_missing_chars_eviction_preserves_recent_entries() {
+        let mut manager = FallbackManager::new();
+        for i in 0..(MAX_MISSING_CHARS + 50) {
+            let c = char::from_u32(0x10_0000 + (i as u32)).unwrap();
+            if manager.missing_chars.insert(c) {
+                manager.missing_chars_order.push_back(c);
+                while manager.missing_chars_order.len() > MAX_MISSING_CHARS {
+                    if let Some(oldest) = manager.missing_chars_order.pop_front() {
+                        manager.missing_chars.remove(&oldest);
+                    }
+                }
+            }
+        }
+        assert_eq!(manager.missing_chars.len(), MAX_MISSING_CHARS);
+        let newest = char::from_u32(0x10_0000 + (MAX_MISSING_CHARS as u32 + 49)).unwrap();
+        assert!(manager.missing_chars.contains(&newest));
     }
 }

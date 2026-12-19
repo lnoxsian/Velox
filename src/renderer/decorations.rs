@@ -12,7 +12,7 @@ pub fn draw_underline(
     color: u32,
 ) {
     let thickness = 1.max(cell_h / 24);
-    let y = py + cell_h.saturating_sub(thickness + 1);
+    let y = py.saturating_add(cell_h.saturating_sub(thickness + 1));
     fb.fill_span(px, y, cell_w, thickness, color);
 }
 
@@ -28,7 +28,7 @@ pub fn draw_double_underline(
 ) {
     let thickness = 1.max(cell_h / 32);
     let gap = 1.max(cell_h / 24);
-    let y2 = py + cell_h.saturating_sub(thickness + 1);
+    let y2 = py.saturating_add(cell_h.saturating_sub(thickness + 1));
     let y1 = y2.saturating_sub(gap + thickness);
     fb.fill_span(px, y1, cell_w, thickness, color);
     fb.fill_span(px, y2, cell_w, thickness, color);
@@ -38,7 +38,7 @@ pub fn draw_double_underline(
 #[inline(always)]
 pub fn draw_strike(fb: &mut Framebuffer, px: u32, py: u32, cell_w: u32, cell_h: u32, color: u32) {
     let thickness = (cell_h / 12).max(1);
-    let y = py + cell_h / 2;
+    let y = py.saturating_add(cell_h / 2);
     fb.fill_span(px, y, cell_w, thickness, color);
 }
 
@@ -52,20 +52,24 @@ pub fn draw_curly_underline(
     cell_h: u32,
     color: u32,
 ) {
+    if cell_w == 0 || cell_h == 0 || fb.height == 0 {
+        return;
+    }
     let period = (cell_w as f32 * 0.75).clamp(6.0, 10.0);
     let amp = (cell_h as f32 * 0.05).clamp(1.0, 1.8);
-    let thickness = 2.max(cell_h / 14);
+    let thickness = 2.max(cell_h / 14).min(cell_h).min(fb.height);
     let base_y = (py as f32 + cell_h as f32 - amp - thickness as f32).max(0.0);
+    let min_y = py as i32;
+    let max_y = (py.saturating_add(cell_h).saturating_sub(thickness) as i32).max(min_y);
 
     for x in 0..cell_w {
-        let global_x = (px + x) as f32;
+        let px_x = px.saturating_add(x);
+        let global_x = px_x as f32;
         let angle = (global_x / period) * std::f32::consts::TAU;
         let y_offset = (angle.sin() * amp).round();
-        let y = ((base_y + y_offset).round() as i32)
-            .clamp(py as i32, (py + cell_h).saturating_sub(thickness) as i32)
-            as u32;
+        let y = ((base_y + y_offset).round() as i32).clamp(min_y, max_y) as u32;
         let y = y.min(fb.height.saturating_sub(thickness));
-        fb.fill_span(px + x, y, 1, thickness, color);
+        fb.fill_span(px_x, y, 1, thickness, color);
     }
 }
 
@@ -100,7 +104,7 @@ pub fn draw_cursor(
         }
         CursorShape::Underline => {
             let underline_h = (cell_h / 6).max(2);
-            let y = py + cell_h.saturating_sub(underline_h);
+            let y = py.saturating_add(cell_h.saturating_sub(underline_h));
             fb.fill_span(px, y, cell_w, underline_h, color);
         }
     }
@@ -112,11 +116,11 @@ fn draw_hollow_block(fb: &mut Framebuffer, px: u32, py: u32, cell_w: u32, cell_h
     // Top border
     fb.fill_span(px, py, cell_w, t, color);
     // Bottom border
-    fb.fill_span(px, py + cell_h.saturating_sub(t), cell_w, t, color);
+    fb.fill_span(px, py.saturating_add(cell_h.saturating_sub(t)), cell_w, t, color);
     // Left border
     fb.fill_span(px, py, t, cell_h, color);
     // Right border
-    fb.fill_span(px + cell_w.saturating_sub(t), py, t, cell_h, color);
+    fb.fill_span(px.saturating_add(cell_w.saturating_sub(t)), py, t, cell_h, color);
 }
 
 #[cfg(test)]
@@ -259,5 +263,17 @@ mod tests {
         for (x, &count) in drawn_pixels_per_col.iter().enumerate() {
             assert_eq!(count, 2, "Column {} should have 2px thickness", x);
         }
+    }
+
+    #[test]
+    fn test_curly_underline_tiny_cell_height_no_panic() {
+        let mut fb = Framebuffer::new(10, 1);
+        draw_curly_underline(&mut fb, 0, 0, 8, 0, 0xFF00FF00);
+        draw_curly_underline(&mut fb, 0, 0, 8, 1, 0xFF00FF00);
+        draw_curly_underline(&mut fb, 0, 5, 8, 1, 0xFF00FF00);
+        draw_underline(&mut fb, u32::MAX - 2, u32::MAX - 2, 10, 20, 0xFF00FF00);
+        draw_double_underline(&mut fb, u32::MAX - 2, u32::MAX - 2, 10, 20, 0xFF00FF00);
+        draw_strike(&mut fb, u32::MAX - 2, u32::MAX - 2, 10, 20, 0xFF00FF00);
+        draw_curly_underline(&mut fb, u32::MAX - 2, u32::MAX - 2, 10, 20, 0xFF00FF00);
     }
 }

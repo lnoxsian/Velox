@@ -411,9 +411,7 @@ impl PlatformWindow {
     pub fn post_close_requested(&mut self) {
         match self {
             Self::X11(w) => {
-                // Post CloseRequested event to X11 event queue
-                // (X11 event processing handles this)
-                let _ = w;
+                w.post_close_requested();
             }
             Self::Wayland(w) => {
                 w.post_close_requested();

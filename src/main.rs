@@ -15,6 +15,8 @@ fn main() {
             std::env::set_var("VELOX_BACKEND", b);
         }
     }
+    // Capture/clear startup env vars and seed XCURSOR_* once while single-threaded.
+    velox::window::desktop::init_startup_env();
 
     if cli_opts.banner {
         CliOptions::print_banner();

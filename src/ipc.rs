@@ -1,9 +1,9 @@
 use crate::app::app::{CustomEvent, EventLoopProxy};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -285,19 +285,45 @@ pub fn start_ipc_server_at(
     }
 
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        let mut builder = DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent).map_err(|e| {
+            format!("Failed to create IPC socket parent directory {:?}: {}", parent, e)
+        })?;
+    }
+
+    struct BoundSocketGuard<'a> {
+        path: &'a Path,
+        inode: Option<(u64, u64)>,
+        armed: bool,
+    }
+    impl Drop for BoundSocketGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed
+                && let Ok(meta) = fs::symlink_metadata(self.path)
+                && self.inode == Some((meta.dev(), meta.ino()))
+            {
+                let _ = fs::remove_file(self.path);
+            }
+        }
     }
 
     let listener = UnixListener::bind(&path)
         .map_err(|e| format!("Failed to bind IPC socket {:?}: {}", path, e))?;
 
-    // Set socket permissions to read/write for owner only (0o600)
-    let permissions = fs::Permissions::from_mode(0o600);
-    let _ = fs::set_permissions(&path, permissions);
-
     let bound_inode = fs::symlink_metadata(&path)
         .ok()
         .map(|meta| (meta.dev(), meta.ino()));
+    let mut socket_guard = BoundSocketGuard {
+        path: &path,
+        inode: bound_inode,
+        armed: true,
+    };
+
+    // Set socket permissions to read/write for owner only (0o600)
+    let permissions = fs::Permissions::from_mode(0o600);
+    fs::set_permissions(&path, permissions)
+        .map_err(|e| format!("Failed to set permissions on IPC socket {:?}: {}", path, e))?;
 
     listener
         .set_nonblocking(true)
@@ -313,14 +339,9 @@ pub fn start_ipc_server_at(
         .spawn(move || {
             run_ipc_server_loop(listener, wake_read_fd, running_clone, proxy);
         })
-        .map_err(|e| {
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && bound_inode == Some((meta.dev(), meta.ino()))
-            {
-                let _ = fs::remove_file(&path);
-            }
-            format!("Failed to spawn IPC listener thread: {}", e)
-        })?;
+        .map_err(|e| format!("Failed to spawn IPC listener thread: {}", e))?;
+
+    socket_guard.armed = false;
 
     log::info!("Velox single-instance IPC server listening on {:?}", path);
 
@@ -335,7 +356,7 @@ pub fn start_ipc_server_at(
 
 enum ClientState {
     ReadingHeader { buf: [u8; 4], pos: usize },
-    ReadingBody { buf: Vec<u8>, pos: usize },
+    ReadingBody { buf: Vec<u8>, expected_len: usize },
     Writing { buf: Vec<u8>, pos: usize },
 }
 
@@ -380,8 +401,8 @@ impl ClientConn {
                                     return false;
                                 }
                                 self.state = ClientState::ReadingBody {
-                                    buf: vec![0u8; payload_len],
-                                    pos: 0,
+                                    buf: Vec::with_capacity(payload_len.min(4096)),
+                                    expected_len: payload_len,
                                 };
                             }
                         }
@@ -390,12 +411,27 @@ impl ClientConn {
                         Err(_) => return false,
                     }
                 }
-                ClientState::ReadingBody { buf, pos } => {
-                    match self.stream.read(&mut buf[*pos..]) {
+                ClientState::ReadingBody { buf, expected_len } => {
+                    let remaining = expected_len.saturating_sub(buf.len());
+                    if remaining == 0 {
+                        match dispatch_ipc_payload(buf, proxy) {
+                            Ok(resp_frame) => {
+                                self.state = ClientState::Writing {
+                                    buf: resp_frame,
+                                    pos: 0,
+                                };
+                            }
+                            Err(_) => return false,
+                        }
+                        continue;
+                    }
+                    let mut tmp = [0u8; 8192];
+                    let to_read = remaining.min(tmp.len());
+                    match self.stream.read(&mut tmp[..to_read]) {
                         Ok(0) => return false,
                         Ok(n) => {
-                            *pos += n;
-                            if *pos == buf.len() {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.len() == *expected_len {
                                 match dispatch_ipc_payload(buf, proxy) {
                                     Ok(resp_frame) => {
                                         self.state = ClientState::Writing {
@@ -935,6 +971,30 @@ mod tests {
             for mut h in winners {
                 h.shutdown();
             }
+        }
+    }
+
+    #[test]
+    fn test_ipc_partial_large_header_does_not_eagerly_allocate() {
+        let (s1, _s2) = UnixStream::pair().unwrap();
+        s1.set_nonblocking(true).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let proxy = EventLoopProxy::new(tx, -1);
+
+        let mut conn = ClientConn::new(s1, Instant::now());
+        // Simulate receiving a 4-byte header claiming 16 MiB payload
+        let hdr = (MAX_IPC_PAYLOAD_SIZE as u32).to_be_bytes();
+        // Feed via _s2
+        let mut writer = _s2;
+        writer.write_all(&hdr).unwrap();
+
+        assert!(conn.drive(&proxy));
+        match &conn.state {
+            ClientState::ReadingBody { buf, expected_len } => {
+                assert_eq!(*expected_len, MAX_IPC_PAYLOAD_SIZE);
+                assert!(buf.capacity() <= 4096, "must not eagerly allocate 16 MiB");
+            }
+            _ => panic!("expected ReadingBody state"),
         }
     }
 }

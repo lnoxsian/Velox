@@ -251,29 +251,26 @@ impl SearchState {
             }
         }
 
-        // 2. Scan scrollback history rows backwards (from most recent down to oldest)
+        // 2. Scan scrollback history rows backwards in chunk batches (from most recent down to oldest)
         if self.matches.len() < MAX_SEARCH_MATCHES && history_len > 0 {
-            for hist_idx in (0..history_len).rev() {
-                if self.matches.len() >= MAX_SEARCH_MATCHES {
-                    break;
-                }
-                grid.scrollback
-                    .with_row_slice(hist_idx, |row_cells, is_wrapped| {
-                        find_matches_in_row(
-                            row_cells,
-                            hist_idx,
-                            &lower_query,
-                            is_wrapped,
-                            grid.default_bg,
-                            &mut self.scratch,
-                            &mut self.matches,
-                        );
-                    });
-                if self.matches.len() >= MAX_SEARCH_MATCHES {
-                    self.matches.truncate(MAX_SEARCH_MATCHES);
-                    break;
-                }
-            }
+            grid.scrollback
+                .for_each_row_with_wrapped_rev(0, history_len - 1, |hist_idx, row_cells, is_wrapped| {
+                    find_matches_in_row(
+                        row_cells,
+                        hist_idx,
+                        &lower_query,
+                        is_wrapped,
+                        grid.default_bg,
+                        &mut self.scratch,
+                        &mut self.matches,
+                    );
+                    if self.matches.len() >= MAX_SEARCH_MATCHES {
+                        self.matches.truncate(MAX_SEARCH_MATCHES);
+                        false
+                    } else {
+                        true
+                    }
+                });
         }
 
         // 3. Sort matches into ascending row and column order

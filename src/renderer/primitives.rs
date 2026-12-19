@@ -34,7 +34,7 @@ pub fn try_render_primitive(
         // Lower half block
         '▄' => {
             let h = cell_h / 2;
-            let y = py + cell_h.saturating_sub(h);
+            let y = py.saturating_add(cell_h.saturating_sub(h));
             fb.fill_span(px, y, cell_w, h, fg);
             true
         }
@@ -47,7 +47,7 @@ pub fn try_render_primitive(
         // Right half block
         '▐' => {
             let w = cell_w / 2;
-            let x = px + cell_w.saturating_sub(w);
+            let x = px.saturating_add(cell_w.saturating_sub(w));
             fb.fill_span(x, py, w, cell_h, fg);
             true
         }
@@ -56,7 +56,7 @@ pub fn try_render_primitive(
         '\u{2581}'..='\u{2587}' => {
             let frac = (c as u32 - 0x2580) as f32 / 8.0;
             let h = ((cell_h as f32 * frac).round() as u32).max(1);
-            let y = py + cell_h.saturating_sub(h);
+            let y = py.saturating_add(cell_h.saturating_sub(h));
             fb.fill_span(px, y, cell_w, h, fg);
             true
         }
@@ -79,7 +79,7 @@ pub fn try_render_primitive(
         // Right one eighth
         '▕' => {
             let w = (cell_w / 8).max(1);
-            let x = px + cell_w.saturating_sub(w);
+            let x = px.saturating_add(cell_w.saturating_sub(w));
             fb.fill_span(x, py, w, cell_h, fg);
             true
         }
@@ -87,14 +87,14 @@ pub fn try_render_primitive(
         // Quadrant blocks
         '▖' => {
             // Lower left
-            fb.fill_span(px, py + cell_h / 2, cell_w / 2, cell_h - cell_h / 2, fg);
+            fb.fill_span(px, py.saturating_add(cell_h / 2), cell_w / 2, cell_h - cell_h / 2, fg);
             true
         }
         '▗' => {
             // Lower right
             fb.fill_span(
-                px + cell_w / 2,
-                py + cell_h / 2,
+                px.saturating_add(cell_w / 2),
+                py.saturating_add(cell_h / 2),
                 cell_w - cell_w / 2,
                 cell_h - cell_h / 2,
                 fg,
@@ -108,15 +108,15 @@ pub fn try_render_primitive(
         }
         '▝' => {
             // Upper right
-            fb.fill_span(px + cell_w / 2, py, cell_w - cell_w / 2, cell_h / 2, fg);
+            fb.fill_span(px.saturating_add(cell_w / 2), py, cell_w - cell_w / 2, cell_h / 2, fg);
             true
         }
         '▙' => {
             // Upper left, lower left, lower right
             fb.fill_span(px, py, cell_w / 2, cell_h, fg);
             fb.fill_span(
-                px + cell_w / 2,
-                py + cell_h / 2,
+                px.saturating_add(cell_w / 2),
+                py.saturating_add(cell_h / 2),
                 cell_w - cell_w / 2,
                 cell_h - cell_h / 2,
                 fg,
@@ -127,8 +127,8 @@ pub fn try_render_primitive(
             // Upper left and lower right
             fb.fill_span(px, py, cell_w / 2, cell_h / 2, fg);
             fb.fill_span(
-                px + cell_w / 2,
-                py + cell_h / 2,
+                px.saturating_add(cell_w / 2),
+                py.saturating_add(cell_h / 2),
                 cell_w - cell_w / 2,
                 cell_h - cell_h / 2,
                 fg,
@@ -138,15 +138,15 @@ pub fn try_render_primitive(
         '▛' => {
             // Upper left, upper right, lower left
             fb.fill_span(px, py, cell_w, cell_h / 2, fg);
-            fb.fill_span(px, py + cell_h / 2, cell_w / 2, cell_h - cell_h / 2, fg);
+            fb.fill_span(px, py.saturating_add(cell_h / 2), cell_w / 2, cell_h - cell_h / 2, fg);
             true
         }
         '▜' => {
             // Upper left, upper right, lower right
             fb.fill_span(px, py, cell_w, cell_h / 2, fg);
             fb.fill_span(
-                px + cell_w / 2,
-                py + cell_h / 2,
+                px.saturating_add(cell_w / 2),
+                py.saturating_add(cell_h / 2),
                 cell_w - cell_w / 2,
                 cell_h - cell_h / 2,
                 fg,
@@ -155,14 +155,14 @@ pub fn try_render_primitive(
         }
         '▞' => {
             // Upper right and lower left
-            fb.fill_span(px + cell_w / 2, py, cell_w - cell_w / 2, cell_h / 2, fg);
-            fb.fill_span(px, py + cell_h / 2, cell_w / 2, cell_h - cell_h / 2, fg);
+            fb.fill_span(px.saturating_add(cell_w / 2), py, cell_w - cell_w / 2, cell_h / 2, fg);
+            fb.fill_span(px, py.saturating_add(cell_h / 2), cell_w / 2, cell_h - cell_h / 2, fg);
             true
         }
         '▟' => {
             // Lower left, lower right, upper right
-            fb.fill_span(px, py + cell_h / 2, cell_w, cell_h - cell_h / 2, fg);
-            fb.fill_span(px + cell_w / 2, py, cell_w - cell_w / 2, cell_h / 2, fg);
+            fb.fill_span(px, py.saturating_add(cell_h / 2), cell_w, cell_h - cell_h / 2, fg);
+            fb.fill_span(px.saturating_add(cell_w / 2), py, cell_w - cell_w / 2, cell_h / 2, fg);
             true
         }
 
@@ -177,12 +177,12 @@ pub fn try_render_primitive(
             let pixels = fb.as_mut_slice();
 
             for dy in 0..max_h {
-                let y = py + dy;
+                let y = py.saturating_add(dy);
                 let row_offset = (y as usize) * stride;
                 for dx in 0..max_w {
-                    let x = px + dx;
+                    let x = px.saturating_add(dx);
                     let set = if c == '▒' {
-                        (x + y).is_multiple_of(2)
+                        x.saturating_add(y).is_multiple_of(2)
                     } else if c == '░' {
                         x.is_multiple_of(2) && y.is_multiple_of(2)
                     } else {
@@ -414,8 +414,8 @@ fn draw_smooth_arc(
         return;
     }
 
-    let mid_x = px + cell_w / 2;
-    let mid_y = py + cell_h / 2;
+    let mid_x = px.saturating_add(cell_w / 2);
+    let mid_y = py.saturating_add(cell_h / 2);
     let t_light = (cell_w / 10).max(1);
     let half_tl = t_light / 2;
     let x_s_light = mid_x.saturating_sub(half_tl);
@@ -437,8 +437,8 @@ fn draw_smooth_arc(
         ArcCorner::UpLeft => (x0 - r, y0 - r),
     };
 
-    let max_x = (px + cell_w).min(fb.width);
-    let max_y = (py + cell_h).min(fb.height);
+    let max_x = px.saturating_add(cell_w).min(fb.width);
+    let max_y = py.saturating_add(cell_h).min(fb.height);
     let stride = fb.stride;
     let pixels = fb.as_mut_slice();
 
@@ -474,9 +474,9 @@ fn draw_smooth_arc(
                 is_h,
                 is_v,
                 y_s_light,
-                y_s_light + t_light,
+                y_s_light.saturating_add(t_light),
                 x_s_light,
-                x_s_light + t_light,
+                x_s_light.saturating_add(t_light),
                 solid_thresh,
                 aa_width,
             );
@@ -504,8 +504,8 @@ fn draw_double_smooth_arc(
         return;
     }
 
-    let mid_x = px + cell_w / 2;
-    let mid_y = py + cell_h / 2;
+    let mid_x = px.saturating_add(cell_w / 2);
+    let mid_y = py.saturating_add(cell_h / 2);
     let t_light = (cell_w / 10).max(1);
     let half_tl = t_light / 2;
 
@@ -513,9 +513,9 @@ fn draw_double_smooth_arc(
     let d_off_y = (cell_h / 5).max(t_light + 1);
 
     let x_d_left = (mid_x.saturating_sub(d_off_x)).saturating_sub(half_tl);
-    let x_d_right = (mid_x + d_off_x).saturating_sub(half_tl);
+    let x_d_right = (mid_x.saturating_add(d_off_x)).saturating_sub(half_tl);
     let y_d_top = (mid_y.saturating_sub(d_off_y)).saturating_sub(half_tl);
-    let y_d_bot = (mid_y + d_off_y).saturating_sub(half_tl);
+    let y_d_bot = (mid_y.saturating_add(d_off_y)).saturating_sub(half_tl);
 
     let xl = x_d_left as f32 + (t_light as f32) / 2.0;
     let xr = x_d_right as f32 + (t_light as f32) / 2.0;
@@ -534,45 +534,45 @@ fn draw_double_smooth_arc(
             yt + r_out,
             xr + r_in,
             yb + r_in,
-            (y_d_top, y_d_top + t_light),
-            (y_d_bot, y_d_bot + t_light),
-            (x_d_left, x_d_left + t_light),
-            (x_d_right, x_d_right + t_light),
+            (y_d_top, y_d_top.saturating_add(t_light)),
+            (y_d_bot, y_d_bot.saturating_add(t_light)),
+            (x_d_left, x_d_left.saturating_add(t_light)),
+            (x_d_right, x_d_right.saturating_add(t_light)),
         ),
         ArcCorner::DownLeft => (
             xr - r_out,
             yt + r_out,
             xl - r_in,
             yb + r_in,
-            (y_d_top, y_d_top + t_light),
-            (y_d_bot, y_d_bot + t_light),
-            (x_d_right, x_d_right + t_light),
-            (x_d_left, x_d_left + t_light),
+            (y_d_top, y_d_top.saturating_add(t_light)),
+            (y_d_bot, y_d_bot.saturating_add(t_light)),
+            (x_d_right, x_d_right.saturating_add(t_light)),
+            (x_d_left, x_d_left.saturating_add(t_light)),
         ),
         ArcCorner::UpRight => (
             xl + r_out,
             yb - r_out,
             xr + r_in,
             yt - r_in,
-            (y_d_bot, y_d_bot + t_light),
-            (y_d_top, y_d_top + t_light),
-            (x_d_left, x_d_left + t_light),
-            (x_d_right, x_d_right + t_light),
+            (y_d_bot, y_d_bot.saturating_add(t_light)),
+            (y_d_top, y_d_top.saturating_add(t_light)),
+            (x_d_left, x_d_left.saturating_add(t_light)),
+            (x_d_right, x_d_right.saturating_add(t_light)),
         ),
         ArcCorner::UpLeft => (
             xr - r_out,
             yb - r_out,
             xl - r_in,
             yt - r_in,
-            (y_d_bot, y_d_bot + t_light),
-            (y_d_top, y_d_top + t_light),
-            (x_d_right, x_d_right + t_light),
-            (x_d_left, x_d_left + t_light),
+            (y_d_bot, y_d_bot.saturating_add(t_light)),
+            (y_d_top, y_d_top.saturating_add(t_light)),
+            (x_d_right, x_d_right.saturating_add(t_light)),
+            (x_d_left, x_d_left.saturating_add(t_light)),
         ),
     };
 
-    let max_x = (px + cell_w).min(fb.width);
-    let max_y = (py + cell_h).min(fb.height);
+    let max_x = px.saturating_add(cell_w).min(fb.width);
+    let max_y = py.saturating_add(cell_h).min(fb.height);
     let stride = fb.stride;
     let pixels = fb.as_mut_slice();
 
@@ -692,8 +692,8 @@ fn draw_box_arms(
     fg: u32,
     fb: &mut Framebuffer,
 ) {
-    let mid_x = px + cell_w / 2;
-    let mid_y = py + cell_h / 2;
+    let mid_x = px.saturating_add(cell_w / 2);
+    let mid_y = py.saturating_add(cell_h / 2);
 
     let t_light = (cell_w / 10).max(1);
     let t_heavy = if cell_w <= t_light {
@@ -710,8 +710,8 @@ fn draw_box_arms(
     let y_s_heavy = mid_y.saturating_sub(half_th);
     let x_s_heavy = mid_x.saturating_sub(half_th);
 
-    let cell_right = px + cell_w;
-    let cell_bottom = py + cell_h;
+    let cell_right = px.saturating_add(cell_w);
+    let cell_bottom = py.saturating_add(cell_h);
 
     let has_double = up == LineStyle::Double
         || down == LineStyle::Double
@@ -723,9 +723,9 @@ fn draw_box_arms(
         let d_off_y = (cell_h / 5).max(t_light + 1);
 
         let y_d_top = (mid_y.saturating_sub(d_off_y)).saturating_sub(half_tl);
-        let y_d_bot = (mid_y + d_off_y).saturating_sub(half_tl);
+        let y_d_bot = (mid_y.saturating_add(d_off_y)).saturating_sub(half_tl);
         let x_d_left = (mid_x.saturating_sub(d_off_x)).saturating_sub(half_tl);
-        let x_d_right = (mid_x + d_off_x).saturating_sub(half_tl);
+        let x_d_right = (mid_x.saturating_add(d_off_x)).saturating_sub(half_tl);
 
         match (up, down, left, right) {
             // Pure double
@@ -762,7 +762,7 @@ fn draw_box_arms(
                     x_d_right,
                     py,
                     t_light,
-                    (y_d_top + t_light).saturating_sub(py),
+                    (y_d_top.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 fb.fill_span(
@@ -794,7 +794,7 @@ fn draw_box_arms(
                     x_d_left,
                     py,
                     t_light,
-                    (y_d_top + t_light).saturating_sub(py),
+                    (y_d_top.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 fb.fill_span(
@@ -807,14 +807,14 @@ fn draw_box_arms(
                 fb.fill_span(
                     px,
                     y_d_top,
-                    (x_d_left + t_light).saturating_sub(px),
+                    (x_d_left.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
                 fb.fill_span(
                     px,
                     y_d_bot,
-                    (x_d_left + t_light).saturating_sub(px),
+                    (x_d_left.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -825,7 +825,7 @@ fn draw_box_arms(
                 fb.fill_span(
                     px,
                     y_d_bot,
-                    (x_d_left + t_light).saturating_sub(px),
+                    (x_d_left.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -857,7 +857,7 @@ fn draw_box_arms(
                 fb.fill_span(
                     px,
                     y_d_top,
-                    (x_d_left + t_light).saturating_sub(px),
+                    (x_d_left.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -872,14 +872,14 @@ fn draw_box_arms(
                     x_d_left,
                     py,
                     t_light,
-                    (y_d_top + t_light).saturating_sub(py),
+                    (y_d_top.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 fb.fill_span(
                     x_d_right,
                     py,
                     t_light,
-                    (y_d_top + t_light).saturating_sub(py),
+                    (y_d_top.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
             }
@@ -889,7 +889,7 @@ fn draw_box_arms(
                 fb.fill_span(
                     px,
                     y_d_top,
-                    (x_d_left + t_light).saturating_sub(px),
+                    (x_d_left.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -897,7 +897,7 @@ fn draw_box_arms(
                     x_d_left,
                     py,
                     t_light,
-                    (y_d_top + t_light).saturating_sub(py),
+                    (y_d_top.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 // Top-right
@@ -912,14 +912,14 @@ fn draw_box_arms(
                     x_d_right,
                     py,
                     t_light,
-                    (y_d_top + t_light).saturating_sub(py),
+                    (y_d_top.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 // Bottom-left
                 fb.fill_span(
                     px,
                     y_d_bot,
-                    (x_d_left + t_light).saturating_sub(px),
+                    (x_d_left.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -1008,14 +1008,14 @@ fn draw_box_arms(
                 fb.fill_span(
                     px,
                     y_d_top,
-                    (x_s_light + t_light).saturating_sub(px),
+                    (x_s_light.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
                 fb.fill_span(
                     px,
                     y_d_bot,
-                    (x_s_light + t_light).saturating_sub(px),
+                    (x_s_light.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -1025,7 +1025,7 @@ fn draw_box_arms(
                 fb.fill_span(
                     px,
                     y_s_light,
-                    (x_d_right + t_light).saturating_sub(px),
+                    (x_d_right.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -1050,7 +1050,7 @@ fn draw_box_arms(
                     x_s_light,
                     py,
                     t_light,
-                    (y_d_bot + t_light).saturating_sub(py),
+                    (y_d_bot.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 fb.fill_span(
@@ -1081,14 +1081,14 @@ fn draw_box_arms(
                     x_d_left,
                     py,
                     t_light,
-                    (y_s_light + t_light).saturating_sub(py),
+                    (y_s_light.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 fb.fill_span(
                     x_d_right,
                     py,
                     t_light,
-                    (y_s_light + t_light).saturating_sub(py),
+                    (y_s_light.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
             }
@@ -1098,20 +1098,20 @@ fn draw_box_arms(
                     x_s_light,
                     py,
                     t_light,
-                    (y_d_bot + t_light).saturating_sub(py),
+                    (y_d_bot.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 fb.fill_span(
                     px,
                     y_d_top,
-                    (x_s_light + t_light).saturating_sub(px),
+                    (x_s_light.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
                 fb.fill_span(
                     px,
                     y_d_bot,
-                    (x_s_light + t_light).saturating_sub(px),
+                    (x_s_light.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -1121,7 +1121,7 @@ fn draw_box_arms(
                 fb.fill_span(
                     px,
                     y_s_light,
-                    (x_d_right + t_light).saturating_sub(px),
+                    (x_d_right.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -1129,14 +1129,14 @@ fn draw_box_arms(
                     x_d_left,
                     py,
                     t_light,
-                    (y_s_light + t_light).saturating_sub(py),
+                    (y_s_light.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 fb.fill_span(
                     x_d_right,
                     py,
                     t_light,
-                    (y_s_light + t_light).saturating_sub(py),
+                    (y_s_light.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
             }
@@ -1176,14 +1176,14 @@ fn draw_box_arms(
                 fb.fill_span(
                     px,
                     y_d_top,
-                    (x_s_light + t_light).saturating_sub(px),
+                    (x_s_light.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
                 fb.fill_span(
                     px,
                     y_d_bot,
-                    (x_s_light + t_light).saturating_sub(px),
+                    (x_s_light.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -1195,7 +1195,7 @@ fn draw_box_arms(
                 fb.fill_span(
                     px,
                     y_s_light,
-                    (x_d_left + t_light).saturating_sub(px),
+                    (x_d_left.saturating_add(t_light)).saturating_sub(px),
                     t_light,
                     fg,
                 );
@@ -1238,7 +1238,7 @@ fn draw_box_arms(
                     x_s_light,
                     py,
                     t_light,
-                    (y_d_top + t_light).saturating_sub(py),
+                    (y_d_top.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
             }
@@ -1249,14 +1249,14 @@ fn draw_box_arms(
                     x_d_left,
                     py,
                     t_light,
-                    (y_s_light + t_light).saturating_sub(py),
+                    (y_s_light.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
                 fb.fill_span(
                     x_d_right,
                     py,
                     t_light,
-                    (y_s_light + t_light).saturating_sub(py),
+                    (y_s_light.saturating_add(t_light)).saturating_sub(py),
                     fg,
                 );
             }
@@ -1303,14 +1303,14 @@ fn draw_box_arms(
     let has_h = left != LineStyle::None || right != LineStyle::None;
 
     let (v_x_start, v_x_end) = match (up, down) {
-        (LineStyle::Heavy, _) | (_, LineStyle::Heavy) => (x_s_heavy, x_s_heavy + t_heavy),
-        (LineStyle::Light, _) | (_, LineStyle::Light) => (x_s_light, x_s_light + t_light),
+        (LineStyle::Heavy, _) | (_, LineStyle::Heavy) => (x_s_heavy, x_s_heavy.saturating_add(t_heavy)),
+        (LineStyle::Light, _) | (_, LineStyle::Light) => (x_s_light, x_s_light.saturating_add(t_light)),
         _ => (mid_x, mid_x),
     };
 
     let (h_y_start, h_y_end) = match (left, right) {
-        (LineStyle::Heavy, _) | (_, LineStyle::Heavy) => (y_s_heavy, y_s_heavy + t_heavy),
-        (LineStyle::Light, _) | (_, LineStyle::Light) => (y_s_light, y_s_light + t_light),
+        (LineStyle::Heavy, _) | (_, LineStyle::Heavy) => (y_s_heavy, y_s_heavy.saturating_add(t_heavy)),
+        (LineStyle::Light, _) | (_, LineStyle::Light) => (y_s_light, y_s_light.saturating_add(t_light)),
         _ => (mid_y, mid_y),
     };
 
@@ -1405,8 +1405,8 @@ fn render_box_drawing(
         return true;
     }
 
-    let mid_x = px + cell_w / 2;
-    let mid_y = py + cell_h / 2;
+    let mid_x = px.saturating_add(cell_w / 2);
+    let mid_y = py.saturating_add(cell_h / 2);
     let t_light = (cell_w / 10).max(1);
     let t_heavy = if cell_w <= t_light {
         cell_w
@@ -1469,8 +1469,8 @@ fn render_box_drawing(
             };
             let dash_w = (cell_w / 5).max(1);
             fb.fill_span(px, y, dash_w, t, fg);
-            fb.fill_span(px + (cell_w.saturating_sub(dash_w)) / 2, y, dash_w, t, fg);
-            fb.fill_span(px + cell_w.saturating_sub(dash_w), y, dash_w, t, fg);
+            fb.fill_span(px.saturating_add((cell_w.saturating_sub(dash_w)) / 2), y, dash_w, t, fg);
+            fb.fill_span(px.saturating_add(cell_w.saturating_sub(dash_w)), y, dash_w, t, fg);
             true
         }
         '┈' | '┉' => {
@@ -1482,7 +1482,7 @@ fn render_box_drawing(
             };
             let dash_w = (cell_w / 7).max(1);
             for k in 0..4 {
-                let dx = px + (k * cell_w.saturating_sub(dash_w)) / 3;
+                let dx = px.saturating_add((k * cell_w.saturating_sub(dash_w)) / 3);
                 fb.fill_span(dx, y, dash_w, t, fg);
             }
             true
@@ -1496,7 +1496,7 @@ fn render_box_drawing(
             };
             let dash_w = (cell_w / 3).max(1);
             fb.fill_span(px, y, dash_w, t, fg);
-            fb.fill_span(px + cell_w.saturating_sub(dash_w), y, dash_w, t, fg);
+            fb.fill_span(px.saturating_add(cell_w.saturating_sub(dash_w)), y, dash_w, t, fg);
             true
         }
 
@@ -1510,8 +1510,8 @@ fn render_box_drawing(
             };
             let dash_h = (cell_h / 5).max(1);
             fb.fill_span(x, py, t, dash_h, fg);
-            fb.fill_span(x, py + (cell_h.saturating_sub(dash_h)) / 2, t, dash_h, fg);
-            fb.fill_span(x, py + cell_h.saturating_sub(dash_h), t, dash_h, fg);
+            fb.fill_span(x, py.saturating_add((cell_h.saturating_sub(dash_h)) / 2), t, dash_h, fg);
+            fb.fill_span(x, py.saturating_add(cell_h.saturating_sub(dash_h)), t, dash_h, fg);
             true
         }
         '┊' | '┋' => {
@@ -1523,7 +1523,7 @@ fn render_box_drawing(
             };
             let dash_h = (cell_h / 7).max(1);
             for k in 0..4 {
-                let dy = py + (k * cell_h.saturating_sub(dash_h)) / 3;
+                let dy = py.saturating_add((k * cell_h.saturating_sub(dash_h)) / 3);
                 fb.fill_span(x, dy, t, dash_h, fg);
             }
             true
@@ -1537,7 +1537,7 @@ fn render_box_drawing(
             };
             let dash_h = (cell_h / 3).max(1);
             fb.fill_span(x, py, t, dash_h, fg);
-            fb.fill_span(x, py + cell_h.saturating_sub(dash_h), t, dash_h, fg);
+            fb.fill_span(x, py.saturating_add(cell_h.saturating_sub(dash_h)), t, dash_h, fg);
             true
         }
 
@@ -1591,8 +1591,11 @@ fn draw_diagonal_line(
     // connect seamlessly with full anti-aliased stroke thickness across rows without a gap.
     let x_extend = ((radius + 0.5) * len / h).ceil() as u32;
     let min_x = px.saturating_sub(x_extend);
-    let max_x = (px + cell_w + x_extend).min(fb.width);
-    let max_y = (py + cell_h).min(fb.height);
+    let max_x = px
+        .saturating_add(cell_w)
+        .saturating_add(x_extend)
+        .min(fb.width);
+    let max_y = py.saturating_add(cell_h).min(fb.height);
     let stride = fb.stride;
     let pixels = fb.as_mut_slice();
 
@@ -2112,8 +2115,8 @@ mod tests {
             let x_s_heavy = mid_x.saturating_sub(t_heavy / 2);
             let y_s_heavy = mid_y.saturating_sub(t_heavy / 2);
 
-            let max_valid_x = x_s_heavy + t_heavy - 1;
-            let max_valid_y = y_s_heavy + t_heavy - 1;
+            let max_valid_x = x_s_heavy.saturating_add(t_heavy) - 1;
+            let max_valid_y = y_s_heavy.saturating_add(t_heavy) - 1;
 
             // 1. Top-right corner ┓
             let mut fb = Framebuffer::new(cw, ch);
@@ -2220,8 +2223,8 @@ mod tests {
             let x_s_heavy = mid_x.saturating_sub(t_heavy / 2);
             let y_s_heavy = mid_y.saturating_sub(t_heavy / 2);
 
-            let expected_right_edge = 2 * cw + x_s_heavy + t_heavy - 1;
-            let expected_bottom_edge = 2 * ch + y_s_heavy + t_heavy - 1;
+            let expected_right_edge = 2 * cw + x_s_heavy.saturating_add(t_heavy) - 1;
+            let expected_bottom_edge = 2 * ch + y_s_heavy.saturating_add(t_heavy) - 1;
             let expected_top_edge = y_s_heavy;
             let expected_left_edge = x_s_heavy;
 

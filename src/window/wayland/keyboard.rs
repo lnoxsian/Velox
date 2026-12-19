@@ -44,13 +44,28 @@ impl XkbHandler {
     /// Compile a new keymap from the compositor's shared memory fd using pure-Rust `kbvm`.
     /// Runs compilation on a background thread so Wayland startup does not block on XKB parsing.
     pub fn update_keymap(&mut self, fd: &std::os::fd::OwnedFd, size: u32) {
-        if size == 0 {
+        const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
+        let size_usize = size as usize;
+        if size_usize == 0 || size_usize > MAX_KEYMAP_BYTES {
+            return;
+        }
+
+        // Verify backing fd is at least `size` bytes to prevent SIGBUS on mmap reads
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0
+            || st.st_size < size as libc::off_t
+        {
+            log::warn!(
+                "Rejecting Wayland keymap fd with invalid size (requested={}, stat={})",
+                size,
+                st.st_size
+            );
             return;
         }
 
         let mmap = unsafe {
             match memmap2::MmapOptions::new()
-                .len(size as usize)
+                .len(size_usize)
                 .map(fd.as_raw_fd())
             {
                 Ok(m) => m,
@@ -61,14 +76,17 @@ impl XkbHandler {
             }
         };
 
-        let len = if size > 0 && mmap.last() == Some(&0) {
-            size as usize - 1
+        let len = if size_usize > 0 && mmap.last() == Some(&0) {
+            size_usize - 1
         } else {
-            size as usize
+            size_usize
         };
 
         let bytes = mmap[..len].to_vec();
         self.lookup_table = None;
+        if let Some(prev) = self.pending_compile.take() {
+            let _ = prev.join();
+        }
         self.pending_compile = std::thread::Builder::new()
             .name("velox-xkb".into())
             .spawn(move || {
@@ -710,5 +728,25 @@ xkb_keymap {
         let (key_q, text_q, _, _) = handler.translate_key(16, ModifiersState::empty());
         assert_eq!(key_q, Some(Key::Character("q".to_string())));
         assert_eq!(text_q, Some("q".to_string()));
+    }
+
+    #[test]
+    fn test_update_keymap_rejects_short_or_oversized_fd() {
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        use std::os::fd::FromRawFd;
+
+        let mut handler = XkbHandler::new();
+        let mut tmp = tempfile::tempfile().unwrap();
+        tmp.write_all(b"short").unwrap();
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(tmp.into_raw_fd()) };
+
+        // Requesting 1024 bytes from a 5-byte file must be rejected cleanly without SIGBUS
+        handler.update_keymap(&owned, 1024);
+        assert!(handler.pending_compile.is_none());
+
+        // Oversized (> 16 MiB) must be rejected cleanly
+        handler.update_keymap(&owned, 32 * 1024 * 1024);
+        assert!(handler.pending_compile.is_none());
     }
 }

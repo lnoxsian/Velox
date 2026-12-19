@@ -12,6 +12,10 @@ thread_local! {
 }
 
 pub const MAX_COMBINING_SEQUENCES: usize = 4096;
+/// Maximum number of combining marks attached to a single base character cell.
+pub const MAX_COMBINING_MARKS_PER_CELL: usize = 16;
+/// Maximum UTF-8 byte length of a combining-character sequence in `CombiningRegistry`.
+pub const MAX_COMBINING_SEQ_BYTES: usize = 64;
 
 pub struct CombiningRegistry {
     list: Vec<String>,
@@ -43,7 +47,10 @@ impl CombiningRegistry {
 
     #[inline]
     pub fn append_to_entry(&mut self, reg_idx: usize, c: char) {
-        if reg_idx < self.list.len() {
+        if reg_idx < self.list.len()
+            && self.list[reg_idx].len() + c.len_utf8() <= MAX_COMBINING_SEQ_BYTES
+            && self.list[reg_idx].chars().count() <= MAX_COMBINING_MARKS_PER_CELL
+        {
             let old_str = &self.list[reg_idx];
             self.map.remove(old_str.as_str());
             self.list[reg_idx].push(c);
@@ -280,6 +287,17 @@ impl TabStops {
     }
 }
 
+pub const MAX_GRID_DIMENSION: usize = 1024;
+pub const MAX_GRID_CELLS: usize = 1024 * 1024;
+
+#[inline]
+pub fn clamp_grid_dimensions(cols: usize, rows: usize) -> (usize, usize) {
+    let w = cols.clamp(1, MAX_GRID_DIMENSION);
+    let max_h = (MAX_GRID_CELLS / w).max(1).min(MAX_GRID_DIMENSION);
+    let h = rows.clamp(1, max_h);
+    (w, h)
+}
+
 impl Grid {
     pub fn new(
         width: usize,
@@ -289,6 +307,7 @@ impl Grid {
         scrollback_limit: usize,
         infinite_scrollback: bool,
     ) -> Self {
+        let (width, height) = clamp_grid_dimensions(width, height);
         let default_cell = Cell {
             character: ' ',
             foreground: fg,
@@ -299,7 +318,7 @@ impl Grid {
         Self {
             width,
             height,
-            cells: vec![default_cell; width * height],
+            cells: vec![default_cell; width.saturating_mul(height)],
             row_wrapped: vec![false; height],
             cursor: Cursor {
                 x: 0,
@@ -1030,17 +1049,21 @@ impl Grid {
                     } else {
                         seq.push(base_char);
                     }
-                    seq.push(c);
-                    let new_char = if let Ok(mut registry) = get_combining_registry().lock() {
-                        if let Some(id) = registry.get_or_insert(&seq) {
-                            char::from_u32(0x100000 + id).unwrap_or(base_char)
+                    if seq.len() + c.len_utf8() <= MAX_COMBINING_SEQ_BYTES
+                        && seq.chars().count() <= MAX_COMBINING_MARKS_PER_CELL
+                    {
+                        seq.push(c);
+                        let new_char = if let Ok(mut registry) = get_combining_registry().lock() {
+                            if let Some(id) = registry.get_or_insert(&seq) {
+                                char::from_u32(0x100000 + id).unwrap_or(base_char)
+                            } else {
+                                base_char
+                            }
                         } else {
                             base_char
-                        }
-                    } else {
-                        base_char
-                    };
-                    self.cells[idx].character = new_char;
+                        };
+                        self.cells[idx].character = new_char;
+                    }
                 }
             }
             self.damage.mark_dirty(self.cursor.y);
@@ -1193,6 +1216,9 @@ impl Grid {
         underline_color: Option<Color>,
         flags: CellFlags,
     ) {
+        if UnicodeWidthChar::width(c) == Some(0) {
+            return;
+        }
         for _ in 0..n {
             self.put_char(c, fg, bg, underline_color, flags);
         }
@@ -2295,5 +2321,50 @@ mod tests {
         // Cells: "café" takes 4 columns + space at col 4; URL starts at col 5
         grid.select_word_at(5, 0);
         assert_eq!(grid.extract_selection_text(), "https://example.com/path?x=1");
+    }
+
+    #[test]
+    fn test_combining_marks_per_cell_and_repeat_char_are_bounded() {
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let mut grid = Grid::new(80, 2, fg, bg, 100, false);
+
+        grid.put_char('Z', fg, bg, None, CellFlags::empty());
+        for _ in 0..200 {
+            grid.put_char('\u{0301}', fg, bg, None, CellFlags::empty());
+        }
+        // Zero-width repeat_char must be a no-op
+        grid.repeat_char(65535, '\u{0301}', fg, bg, None, CellFlags::empty());
+
+        let cell_ch = grid.cells[0].character;
+        assert!(('\u{100000}'..='\u{10ffff}').contains(&cell_ch));
+        let reg_idx = (cell_ch as u32 - 0x100000) as usize;
+        let reg = get_combining_registry().lock().unwrap();
+        let seq = reg.get_sequence(reg_idx).unwrap();
+        assert_eq!(seq.chars().count(), 1 + MAX_COMBINING_MARKS_PER_CELL);
+        assert!(seq.len() <= MAX_COMBINING_SEQ_BYTES);
+    }
+
+    #[test]
+    fn test_grid_new_and_resize_clamp_extreme_dimensions() {
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let mut grid = Grid::new(100_000, 100_000, fg, bg, 10, false);
+        assert!(grid.width <= MAX_GRID_DIMENSION);
+        assert!(grid.height <= MAX_GRID_DIMENSION);
+        assert!(grid.cells.len() <= MAX_GRID_CELLS);
+
+        grid.resize(u32::MAX, u32::MAX);
+        assert!(grid.width <= MAX_GRID_DIMENSION);
+        assert!(grid.height <= MAX_GRID_DIMENSION);
+        assert!(grid.cells.len() <= MAX_GRID_CELLS);
     }
 }
