@@ -3,6 +3,7 @@
 SCROLLBACK_ONLY=false
 GRID_ONLY=false
 BOX_ONLY=false
+STYLES_ONLY=false
 
 for arg in "$@"; do
     if [ "$arg" = "--scroll-back" ] || [ "$arg" = "--scrollback" ]; then
@@ -14,9 +15,73 @@ for arg in "$@"; do
     if [ "$arg" = "--box" ] || [ "$arg" = "--box-only" ] || [ "$arg" = "--box-draw" ]; then
         BOX_ONLY=true
     fi
+    if [ "$arg" = "--styles" ] || [ "$arg" = "--style" ] || [ "$arg" = "--bold-italic" ]; then
+        STYLES_ONLY=true
+    fi
 done
 
 clear
+
+run_style_variant_tests() {
+    local lower="abcdefghijklmnopqrstuvwxyz"
+    local upper="ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    local digits="0123456789"
+    local symbols='!"#$%&'\''()*+,-./:;<=>?@[\]^_`{|}~'
+
+    local lower_spaced="" upper_spaced="" digits_spaced="" symbols_spaced=""
+    local i
+    for ((i=0; i<${#lower}; i++)); do lower_spaced+="${lower:i:1} "; done
+    for ((i=0; i<${#upper}; i++)); do upper_spaced+="${upper:i:1} "; done
+    for ((i=0; i<${#digits}; i++)); do digits_spaced+="${digits:i:1} "; done
+    for ((i=0; i<${#symbols}; i++)); do symbols_spaced+="${symbols:i:1} "; done
+
+    local codes=("0" "1" "3" "1;3")
+    local labels=("Normal      " "Bold        " "Italic      " "Bold+Italic ")
+
+    echo "--- 2.1: FULL ALPHABET (a-z, A-Z), DIGITS (0-9) & ALL ASCII SYMBOLS ---"
+    echo
+
+    local categories=("Lowercase (a-z)" "Uppercase (A-Z)" "Numbers (0-9)" "Symbols (32 ASCII)")
+    local values=("$lower" "$upper" "$digits" "$symbols")
+    local spaced_values=("$lower_spaced" "$upper_spaced" "$digits_spaced" "$symbols_spaced")
+
+    local c s
+    for c in "${!categories[@]}"; do
+        printf "\e[1;36m[%s]\e[0m\n" "${categories[$c]}"
+        for s in "${!codes[@]}"; do
+            printf "  %s: \e[%sm%s\e[0m\n" "${labels[$s]}" "${codes[$s]}" "${values[$c]}"
+        done
+        echo
+    done
+
+    echo "--- 2.2: SPACED VARIANT (CLIPPING / SLANT / CELL-WIDTH CHECK) ---"
+    echo
+
+    for c in "${!categories[@]}"; do
+        printf "\e[1;36m[%s - Spaced]\e[0m\n" "${categories[$c]}"
+        for s in "${!codes[@]}"; do
+            printf "  %s: \e[%sm%s\e[0m\n" "${labels[$s]}" "${codes[$s]}" "${spaced_values[$c]}"
+        done
+        echo
+    done
+
+    echo "--- 2.3: INLINE COMBO & STYLE TRANSITION CHECK ---"
+    echo
+    printf "  Normal -> Bold -> Italic -> Bold+Italic -> Normal:\n"
+    printf "    \e[0m%s \e[1m%s \e[3m%s \e[1;3m%s \e[0m%s\n" "abcXYZ09" "abcXYZ09" "abcXYZ09" "abcXYZ09" "abcXYZ09"
+    printf "    \e[0m%s \e[1m%s \e[3m%s \e[1;3m%s \e[0m%s\n" '()[]{}<>' '()[]{}<>' '()[]{}<>' '()[]{}<>' '()[]{}<>'
+    printf "    \e[0m%s \e[1m%s \e[3m%s \e[1;3m%s \e[0m%s\n" '!?@#$%&*' '!?@#$%&*' '!?@#$%&*' '!?@#$%&*' '!?@#$%&*'
+    printf "    \e[0m%s \e[1m%s \e[3m%s \e[1;3m%s \e[0m%s\n" '/\|_-~^`' '/\|_-~^`' '/\|_-~^`' '/\|_-~^`' '/\|_-~^`'
+    echo
+    printf "  Combined SGR + Style Matrix (Extra Combos):\n"
+    printf "    Bold+Italic:             \e[1;3m%s %s %s\e[0m\n" "$lower" "$digits" "$symbols"
+    printf "    Bold+Italic+Underline:   \e[1;3;4m%s %s %s\e[0m\n" "$lower" "$digits" "$symbols"
+    printf "    Bold+Italic+Strike:      \e[1;3;9m%s %s %s\e[0m\n" "$lower" "$digits" "$symbols"
+    printf "    Dim+Italic:              \e[2;3m%s %s %s\e[0m\n" "$lower" "$digits" "$symbols"
+    printf "    Bold+Reverse:            \e[1;7m%s %s %s\e[0m\n" "$lower" "$digits" "$symbols"
+    printf "    Bold+Italic+Reverse:     \e[1;3;7m%s %s %s\e[0m\n" "$lower" "$digits" "$symbols"
+    echo
+}
 
 run_box_drawing_tests() {
     echo "================================================================================"
@@ -304,6 +369,19 @@ EOF
     echo
 }
 
+if [ "$STYLES_ONLY" = true ]; then
+    echo "==========================================="
+    echo "VELOX FONT STYLE VARIANTS TEST"
+    echo "==========================================="
+    echo
+    run_style_variant_tests
+    echo "==========================================="
+    echo "STYLE VARIANTS TEST COMPLETE"
+    echo "==========================================="
+    echo
+    exit 0
+fi
+
 if [ "$BOX_ONLY" = true ]; then
     run_box_drawing_tests
     echo "==========================================="
@@ -516,6 +594,8 @@ printf "\e[7mReverse:\e[0m         Hello Velox Terminal\n"
 printf "\e[8mHidden (Invisible):\e[0m [ \e[8mHIDDEN TEXT\e[0m ]\n"
 printf "\e[9mStrikethrough:\e[0m   Hello Velox Terminal\n"
 printf "\e[1;3;4;9mCombined (Bold+Italic+Underline+Strikethrough):\e[0m Hello Velox\n"
+echo
+run_style_variant_tests
 
 sleep 0.5
 

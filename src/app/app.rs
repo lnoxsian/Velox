@@ -853,7 +853,6 @@ impl WindowState {
         if self.mouse_hidden {
             self.mouse_hidden = false;
             self.window.set_cursor_visible(true);
-            self.window.set_cursor(self.current_cursor_icon);
         }
     }
 
@@ -1991,6 +1990,7 @@ impl WindowState {
             self.renderer.update_theme_and_palette(&new_theme, new_config.opacity());
             self.opacity = new_config.opacity();
             self.window_dim = new_config.window_dim();
+            self.window.set_opacity(self.opacity);
 
             // Update all terminal panes across all tabs
             for tab in &mut self.tabs {

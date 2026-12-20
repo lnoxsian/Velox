@@ -2,6 +2,29 @@ use crate::window::event::{Key, KeypadKey, ModifiersState, NamedKey};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Condvar, Mutex};
 
+struct WaylandKeymapDiagnosticHandler;
+
+impl kbvm::xkb::diagnostic::DiagnosticHandler for WaylandKeymapDiagnosticHandler {
+    fn filter(&self, _kind: kbvm::xkb::diagnostic::DiagnosticKind, is_fatal: bool) -> bool {
+        // Fatal errors are returned via Result::Err and logged by the caller.
+        !is_fatal
+    }
+
+    fn handle(&mut self, diag: kbvm::xkb::diagnostic::Diagnostic) {
+        // Route non-fatal compositor keymap quirks (e.g. truncated system keysyms like
+        // XF86KbdInputAssistPrevgrou) to debug logging instead of spamming ERROR on startup.
+        log::debug!(target: "kbvm", "{}", diag.with_code());
+    }
+}
+
+fn compile_keymap_lookup_table(
+    bytes: &[u8],
+) -> Result<kbvm::lookup::LookupTable, kbvm::xkb::diagnostic::Diagnostic> {
+    let ctx = kbvm::xkb::Context::default();
+    let keymap = ctx.keymap_from_bytes(WaylandKeymapDiagnosticHandler, None, bytes)?;
+    Ok(keymap.to_builder().build_lookup_table())
+}
+
 struct XkbCompileState {
     latest_gen: u64,
     pending_job: Option<(u64, Vec<u8>)>,
@@ -45,10 +68,8 @@ impl XkbCompileWorker {
                 job
             };
 
-            let ctx = kbvm::xkb::Context::default();
-            let table = match ctx.keymap_from_bytes(kbvm::xkb::diagnostic::WriteToLog, None, &bytes)
-            {
-                Ok(keymap) => Some(keymap.to_builder().build_lookup_table()),
+            let table = match compile_keymap_lookup_table(&bytes) {
+                Ok(table) => Some(table),
                 Err(e) => {
                     log::error!("kbvm failed to compile Wayland keymap: {}", e);
                     None
@@ -812,15 +833,9 @@ xkb_keymap {
     };
 };
 "#;
-        let ctx = kbvm::xkb::Context::default();
-        let res = ctx.keymap_from_bytes(
-            kbvm::xkb::diagnostic::WriteToLog,
-            None,
-            TEST_KEYMAP.as_bytes(),
-        );
+        let res = compile_keymap_lookup_table(TEST_KEYMAP.as_bytes());
         assert!(res.is_ok(), "Failed to parse test keymap: {:?}", res.err());
-        let keymap = res.unwrap();
-        handler.lookup_table = Some(keymap.to_builder().build_lookup_table());
+        handler.lookup_table = Some(res.unwrap());
 
         // AC01 keycode is 38 => evdev scancode is 38 - 8 = 30 ('a')
         let (key, text, repeats, mods) = handler.translate_key(30, ModifiersState::empty());
@@ -905,5 +920,52 @@ xkb_keymap {
         let (key, text, _, _) = handler.translate_key(16, ModifiersState::empty());
         assert_eq!(key, Some(Key::Character("q".to_string())));
         assert_eq!(text, Some("q".to_string()));
+    }
+
+    #[test]
+    fn test_kbvm_unknown_system_keysyms_compile_and_filter_properly() {
+        use kbvm::xkb::diagnostic::{DiagnosticHandler, DiagnosticKind};
+
+        assert!(WaylandKeymapDiagnosticHandler.filter(DiagnosticKind::UnknownKeysym, false));
+        assert!(!WaylandKeymapDiagnosticHandler.filter(DiagnosticKind::UnknownKeysym, true));
+
+        const KEYMAP_WITH_TRUNCATED_KEYSYMS: &str = r#"
+xkb_keymap {
+    xkb_keycodes {
+        minimum = 8;
+        maximum = 700;
+        <AC01> = 38;
+        <I618> = 618;
+        <I619> = 619;
+    };
+    xkb_types {
+        type "ALPHABETIC" {
+            modifiers = Shift;
+            map[Shift] = Level2;
+            level_name[Level1] = "Base";
+            level_name[Level2] = "Caps";
+        };
+    };
+    xkb_compat {};
+    xkb_symbols {
+        key <AC01> {
+            type = "ALPHABETIC",
+            symbols[Group1] = [ a, A ]
+        };
+        key <I618> { [ XF86KbdInputAssistPrevgrou ] };
+        key <I619> { [ XF86KbdInputAssistNextgrou ] };
+    };
+};
+"#;
+
+        let table = compile_keymap_lookup_table(KEYMAP_WITH_TRUNCATED_KEYSYMS.as_bytes())
+            .expect("unknown system keysyms must not fail keymap compilation");
+        let mut handler = XkbHandler::new();
+        handler.lookup_table = Some(table);
+
+        let (key, text, repeats, _) = handler.translate_key(30, ModifiersState::empty());
+        assert_eq!(key, Some(Key::Character("a".to_string())));
+        assert_eq!(text, Some("a".to_string()));
+        assert!(repeats);
     }
 }

@@ -1,12 +1,25 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use wayland_client::{Proxy, QueueHandle};
 use wayland_client::protocol::{wl_compositor, wl_pointer, wl_shm, wl_surface};
+use wayland_client::{Proxy, QueueHandle};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
 use super::WaylandState;
 use super::shm::WaylandShmBuffer;
 use crate::window::event::CursorIcon;
+
+/// Maps Velox's `CursorIcon` to the native Wayland `wp_cursor_shape_device_v1::Shape`.
+#[inline]
+pub fn cursor_icon_to_shape(icon: CursorIcon) -> Shape {
+    match icon {
+        CursorIcon::Default => Shape::Default,
+        CursorIcon::Text => Shape::Text,
+        CursorIcon::Pointer => Shape::Pointer,
+        CursorIcon::ColResize => Shape::ColResize,
+        CursorIcon::RowResize => Shape::RowResize,
+    }
+}
 
 pub struct LoadedCursor {
     pub buffer: WaylandShmBuffer,
@@ -121,6 +134,13 @@ impl WaylandCursorManager {
         self.cursor_surface.attach(None, 0, 0);
         self.cursor_surface.commit();
         pointer.set_cursor(serial, None, 0, 0);
+    }
+}
+
+impl Drop for WaylandCursorManager {
+    fn drop(&mut self) {
+        self.cursors.clear();
+        self.cursor_surface.destroy();
     }
 }
 
@@ -553,5 +573,20 @@ mod tests {
         // Ensure at least fallback cursor works even if host theme is missing
         let fallback = create_fallback_cursor(CursorIcon::Default);
         assert_eq!(fallback.width, 24);
+    }
+
+    #[test]
+    fn test_cursor_icon_to_shape_mapping() {
+        assert_eq!(cursor_icon_to_shape(CursorIcon::Default), Shape::Default);
+        assert_eq!(cursor_icon_to_shape(CursorIcon::Text), Shape::Text);
+        assert_eq!(cursor_icon_to_shape(CursorIcon::Pointer), Shape::Pointer);
+        assert_eq!(
+            cursor_icon_to_shape(CursorIcon::ColResize),
+            Shape::ColResize
+        );
+        assert_eq!(
+            cursor_icon_to_shape(CursorIcon::RowResize),
+            Shape::RowResize
+        );
     }
 }

@@ -5,6 +5,8 @@ use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
 use wayland_client::{Dispatch, Proxy, QueueHandle};
 
+use crate::window::DamageRect;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferState {
     /// Buffer is free and ready to be acquired and drawn into.
@@ -42,6 +44,8 @@ pub struct BufferSlot<Id> {
     pub height: u32,
     pub state: BufferState,
     pub pending_destroy: bool,
+    pub pending_damage: Option<DamageRect>,
+    pub needs_full_copy: bool,
 }
 
 /// Maximum number of obsolete buffers kept in `retired_buffers` while awaiting
@@ -129,13 +133,58 @@ impl<Id: Clone + Eq + std::hash::Hash> BufferLifecycleState<Id> {
             height,
             state: BufferState::Acquired,
             pending_destroy: false,
+            pending_damage: None,
+            needs_full_copy: true,
         });
     }
 
+    /// Computes the minimal damage rectangle that must be copied into `id` so it is fully
+    /// up to date for `current_damage`. Returns `None` when a full-frame copy is required.
+    pub fn copy_rect_for_slot(&self, id: &Id, current_damage: DamageRect) -> Option<DamageRect> {
+        let slot = self.active_buffers.iter().find(|s| &s.id == id)?;
+        if slot.needs_full_copy {
+            return None;
+        }
+        Some(match slot.pending_damage {
+            Some(prev) => prev.union(current_damage),
+            None => current_damage,
+        })
+    }
+
     /// Marks an acquired buffer as submitted (attached & committed; compositor-owned).
+    /// Conservatively invalidates peer slots when no explicit frame damage is provided.
     pub fn submit(&mut self, id: &Id) {
-        if let Some(slot) = self.active_buffers.iter_mut().find(|s| &s.id == id) {
-            slot.state = BufferState::CompositorOwned;
+        for slot in &mut self.active_buffers {
+            if &slot.id == id {
+                slot.state = BufferState::CompositorOwned;
+                slot.pending_damage = None;
+                slot.needs_full_copy = false;
+            } else {
+                slot.pending_damage = None;
+                slot.needs_full_copy = true;
+            }
+        }
+    }
+
+    /// Marks an acquired buffer as submitted with the frame's `damage` rect, accumulating
+    /// that damage onto peer slots of matching dimensions so reused buffers only copy changed rows.
+    pub fn submit_with_damage(&mut self, id: &Id, damage: DamageRect) {
+        let target_w = self.width;
+        let target_h = self.height;
+        for slot in &mut self.active_buffers {
+            if &slot.id == id {
+                slot.state = BufferState::CompositorOwned;
+                slot.pending_damage = None;
+                slot.needs_full_copy = false;
+            } else if slot.width == target_w && slot.height == target_h && !slot.needs_full_copy {
+                slot.pending_damage = Some(match slot.pending_damage {
+                    Some(prev) => prev.union(damage),
+                    None => damage,
+                });
+            } else {
+                slot.pending_damage = None;
+                slot.needs_full_copy = true;
+            }
         }
     }
 
@@ -713,6 +762,34 @@ impl WaylandBufferPool {
     where
         D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
     {
+        self.acquire_with_copy_rect(
+            shm,
+            qh,
+            width,
+            height,
+            DamageRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        )
+        .map(|(buf, _)| buf)
+    }
+
+    /// Acquires a buffer along with the minimal damage rectangle that must be copied into it
+    /// (`None` means a full-frame copy is required, e.g. for a newly allocated or invalidated slot).
+    pub fn acquire_with_copy_rect<D>(
+        &mut self,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<D>,
+        width: u32,
+        height: u32,
+        current_damage: DamageRect,
+    ) -> Option<(&mut WaylandShmBuffer, Option<DamageRect>)>
+    where
+        D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+    {
         let (action, immediate_destroys) = self.lifecycle.acquire(width, height);
 
         // Recycle any obsolete available buffers' pools immediately so resizing reuses memfd/mmap!
@@ -723,7 +800,10 @@ impl WaylandBufferPool {
         }
 
         match action {
-            AcquireAction::Reuse(id) => self.buffers.get_mut(&id),
+            AcquireAction::Reuse(id) => {
+                let copy_rect = self.lifecycle.copy_rect_for_slot(&id, current_damage);
+                self.buffers.get_mut(&id).map(|buf| (buf, copy_rect))
+            }
             AcquireAction::AllocateNew => {
                 let layout = match validate_buffer_dimensions(width, height) {
                     Ok(l) => l,
@@ -760,7 +840,7 @@ impl WaylandBufferPool {
                         let id = new_buf.buffer.id();
                         self.lifecycle.register_new(id.clone(), width, height);
                         self.buffers.insert(id.clone(), new_buf);
-                        self.buffers.get_mut(&id)
+                        self.buffers.get_mut(&id).map(|buf| (buf, None))
                     }
                     Err(e) => {
                         log::error!("Failed to allocate new WaylandShmBuffer: {}", e);
@@ -775,6 +855,11 @@ impl WaylandBufferPool {
     /// Submits a buffer (marks it as owned by the compositor).
     pub fn submit(&mut self, id: &ObjectId) {
         self.lifecycle.submit(id);
+    }
+
+    /// Submits a buffer along with the frame damage rectangle for multi-buffer partial copy tracking.
+    pub fn submit_with_damage(&mut self, id: &ObjectId, damage: DamageRect) {
+        self.lifecycle.submit_with_damage(id, damage);
     }
 
     /// Handles a buffer release event from the compositor.
@@ -839,5 +924,80 @@ mod tests {
         allocate_shm_fd(fd, 4096, 8192).unwrap();
         let meta = file.metadata().unwrap();
         assert_eq!(meta.len(), 12288);
+    }
+
+    #[test]
+    fn test_submit_with_damage_tracks_per_slot_copy_rect() {
+        let mut pool = BufferLifecycleState::<u32>::new(3);
+        let d1 = DamageRect {
+            x: 0,
+            y: 10,
+            width: 800,
+            height: 20,
+        };
+        let d2 = DamageRect {
+            x: 0,
+            y: 100,
+            width: 800,
+            height: 18,
+        };
+        let d3 = DamageRect {
+            x: 0,
+            y: 200,
+            width: 800,
+            height: 18,
+        };
+
+        // Allocate buffer 1: newly registered slot requires a full copy.
+        let (action1, _) = pool.acquire(800, 600);
+        assert_eq!(action1, AcquireAction::AllocateNew);
+        pool.register_new(1, 800, 600);
+        assert_eq!(pool.copy_rect_for_slot(&1, d1), None);
+        pool.submit_with_damage(&1, d1);
+
+        // Allocate buffer 2: newly registered slot also requires a full copy.
+        let (action2, _) = pool.acquire(800, 600);
+        assert_eq!(action2, AcquireAction::AllocateNew);
+        pool.register_new(2, 800, 600);
+        assert_eq!(pool.copy_rect_for_slot(&2, d2), None);
+        pool.submit_with_damage(&2, d2);
+
+        // Buffer 1 was previously up to date before frame 2, so its pending damage is d2.
+        assert_eq!(pool.on_release(&1), ReleaseAction::MakeAvailable);
+        let (reuse1, _) = pool.acquire(800, 600);
+        assert_eq!(reuse1, AcquireAction::Reuse(1));
+        assert_eq!(pool.copy_rect_for_slot(&1, d3), Some(d2.union(d3)));
+        pool.submit_with_damage(&1, d3);
+
+        // Buffer 2 now only needs d3 + next frame damage d1.
+        assert_eq!(pool.on_release(&2), ReleaseAction::MakeAvailable);
+        let (reuse2, _) = pool.acquire(800, 600);
+        assert_eq!(reuse2, AcquireAction::Reuse(2));
+        assert_eq!(pool.copy_rect_for_slot(&2, d1), Some(d3.union(d1)));
+    }
+
+    #[test]
+    fn test_submit_without_damage_marks_other_slots_full_copy() {
+        let mut pool = BufferLifecycleState::<u32>::new(2);
+        let d1 = DamageRect {
+            x: 0,
+            y: 10,
+            width: 800,
+            height: 20,
+        };
+
+        pool.acquire(800, 600);
+        pool.register_new(1, 800, 600);
+        pool.submit_with_damage(&1, d1);
+
+        pool.acquire(800, 600);
+        pool.register_new(2, 800, 600);
+        pool.submit(&2);
+
+        // Backward-compatible submit() without damage must conservatively force a full copy on slot 1.
+        assert_eq!(pool.on_release(&1), ReleaseAction::MakeAvailable);
+        let (reuse1, _) = pool.acquire(800, 600);
+        assert_eq!(reuse1, AcquireAction::Reuse(1));
+        assert_eq!(pool.copy_rect_for_slot(&1, d1), None);
     }
 }

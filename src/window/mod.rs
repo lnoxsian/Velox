@@ -191,10 +191,11 @@ impl PlatformWindow {
     }
 
     #[inline]
-    pub fn set_opacity(&self, opacity: f32) {
+    pub fn set_opacity(&mut self, opacity: f32) {
         match self {
             Self::X11(w) => w.set_opacity(opacity),
-            Self::Wayland(_) | Self::Dummy { .. } => {}
+            Self::Wayland(w) => w.set_opacity(opacity),
+            Self::Dummy { .. } => {}
         }
     }
 

@@ -15,9 +15,13 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-    wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_data_source, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+};
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
     zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
@@ -57,6 +61,104 @@ pub struct PendingDndRead {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct PointerScrollState {
+    pub accumulator_y: f64,
+    pub pending_axis_y: f64,
+    pub pending_v120_y: i32,
+    pub pending_discrete_y: i32,
+    pub pending_stop_y: bool,
+}
+
+impl PointerScrollState {
+    const MAX_AXIS_STEPS: i32 = 100;
+    const CONTINUOUS_THRESHOLD: f64 = 15.0;
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn on_axis(&mut self, value: f64) {
+        if value.is_finite() {
+            self.pending_axis_y += value;
+        }
+    }
+
+    pub fn on_discrete(&mut self, discrete: i32) {
+        self.pending_discrete_y = self.pending_discrete_y.saturating_add(discrete);
+    }
+
+    pub fn on_value120(&mut self, value120: i32) {
+        self.pending_v120_y = self.pending_v120_y.saturating_add(value120);
+    }
+
+    pub fn on_axis_stop(&mut self) {
+        self.pending_stop_y = true;
+    }
+
+    /// Flushes accumulated vertical scroll events for the current pointer frame.
+    /// Returns `(steps, delta_y)` where `steps` is in `0..=MAX_AXIS_STEPS` and
+    /// `delta_y` is `+1.0` (scroll up) or `-1.0` (scroll down).
+    pub fn flush_frame(&mut self) -> (i32, f32) {
+        let pending_axis = self.pending_axis_y;
+        let pending_v120 = self.pending_v120_y;
+        let pending_discrete = self.pending_discrete_y;
+        let pending_stop = self.pending_stop_y;
+
+        self.pending_axis_y = 0.0;
+        self.pending_v120_y = 0;
+        self.pending_discrete_y = 0;
+        self.pending_stop_y = false;
+
+        let (steps, delta_y) = if pending_v120 != 0 {
+            self.consume_notches((pending_v120 as f64) / 120.0)
+        } else if pending_discrete != 0 {
+            self.accumulator_y = 0.0;
+            let steps = pending_discrete
+                .unsigned_abs()
+                .min(Self::MAX_AXIS_STEPS as u32) as i32;
+            let delta = if pending_discrete > 0 { -1.0 } else { 1.0 };
+            (steps, delta)
+        } else if pending_axis != 0.0 {
+            self.consume_notches(pending_axis / Self::CONTINUOUS_THRESHOLD)
+        } else {
+            (0, 0.0)
+        };
+
+        if pending_stop {
+            self.accumulator_y = 0.0;
+        }
+
+        (steps, delta_y)
+    }
+
+    fn consume_notches(&mut self, notches: f64) -> (i32, f32) {
+        if !notches.is_finite() {
+            return (0, 0.0);
+        }
+        if !self.accumulator_y.is_finite()
+            || (self.accumulator_y > 0.0 && notches < 0.0)
+            || (self.accumulator_y < 0.0 && notches > 0.0)
+        {
+            self.accumulator_y = 0.0;
+        }
+        self.accumulator_y += notches;
+        let raw_steps = self.accumulator_y.trunc();
+        let clamped =
+            raw_steps.clamp(-(Self::MAX_AXIS_STEPS as f64), Self::MAX_AXIS_STEPS as f64) as i32;
+        if clamped != 0 {
+            self.accumulator_y -= clamped as f64;
+            if self.accumulator_y.abs() >= Self::MAX_AXIS_STEPS as f64 {
+                self.accumulator_y = 0.0;
+            }
+            let delta = if clamped > 0 { -1.0 } else { 1.0 };
+            (clamped.abs(), delta)
+        } else {
+            (0, 0.0)
+        }
+    }
+}
+
 pub struct WaylandState {
     pub running: bool,
     pub compositor: Option<wl_compositor::WlCompositor>,
@@ -66,6 +168,7 @@ pub struct WaylandState {
     pub seat_global_name: Option<u32>,
     pub data_device_mgr_global_name: Option<u32>,
     pub primary_mgr_global_name: Option<u32>,
+    pub cursor_shape_mgr_global_name: Option<u32>,
     pub surface: Option<wl_surface::WlSurface>,
     pub xdg_surface: Option<xdg_surface::XdgSurface>,
     pub xdg_toplevel: Option<xdg_toplevel::XdgToplevel>,
@@ -84,21 +187,29 @@ pub struct WaylandState {
     pub buffer_pool: WaylandBufferPool,
     pub has_deferred_frame: bool,
     pub deferred_damage: Option<crate::window::DamageRect>,
+    pub frame_callback: Option<wl_callback::WlCallback>,
     pub frame_callback_pending: bool,
     pub frame_callback_sent_at: Option<Instant>,
     pub width: u32,
     pub height: u32,
+    pub opacity: f32,
+    pub applied_opaque_region: Option<(u32, u32, bool)>,
     pub configured: bool,
     pub events: VecDeque<PlatformEvent>,
     pub modifiers: ModifiersState,
     pub mouse_x: f64,
     pub mouse_y: f64,
     pub is_maximized: bool,
+    pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    pub cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     pub cursor_manager: Option<cursor::WaylandCursorManager>,
     pub current_cursor: CursorIcon,
+    pub last_applied_cursor: Option<CursorIcon>,
+    pub last_applied_cursor_serial: u32,
     pub cursor_visible: bool,
     pub pointer_inside: bool,
     pub scroll_accumulator_y: f64,
+    pub scroll_state: PointerScrollState,
     pub data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     pub data_device: Option<wl_data_device::WlDataDevice>,
     pub current_selection_offer: Option<wl_data_offer::WlDataOffer>,
@@ -151,6 +262,7 @@ impl WaylandState {
             seat_global_name: None,
             data_device_mgr_global_name: None,
             primary_mgr_global_name: None,
+            cursor_shape_mgr_global_name: None,
             surface: None,
             xdg_surface: None,
             xdg_toplevel: None,
@@ -172,21 +284,29 @@ impl WaylandState {
             buffer_pool: WaylandBufferPool::new(3),
             has_deferred_frame: false,
             deferred_damage: None,
+            frame_callback: None,
             frame_callback_pending: false,
             frame_callback_sent_at: None,
             width: width.max(1),
             height: height.max(1),
+            opacity: 1.0,
+            applied_opaque_region: None,
             configured: false,
             events: VecDeque::new(),
             modifiers: ModifiersState::empty(),
             mouse_x: 0.0,
             mouse_y: 0.0,
             is_maximized: false,
+            cursor_shape_manager: None,
+            cursor_shape_device: None,
             cursor_manager: None,
             current_cursor: CursorIcon::Default,
+            last_applied_cursor: None,
+            last_applied_cursor_serial: 0,
             cursor_visible: true,
             pointer_inside: false,
             scroll_accumulator_y: 0.0,
+            scroll_state: PointerScrollState::default(),
             data_device_manager: None,
             data_device: None,
             current_selection_offer: None,
@@ -281,11 +401,13 @@ impl WaylandWindow {
             event_queue.blocking_dispatch(&mut state)?;
         }
 
-        let shm = state.shm.clone().ok_or("Wayland SHM not found")?;
+        let _shm = state.shm.clone().ok_or("Wayland SHM not found")?;
 
-        match cursor::WaylandCursorManager::new(&compositor, &shm, &qh) {
-            Ok(cm) => state.cursor_manager = Some(cm),
-            Err(e) => log::warn!("Failed to initialize Wayland cursor manager: {}", e),
+        if state.cursor_shape_manager.is_none() {
+            match cursor::WaylandCursorManager::new(&compositor, &_shm, &qh) {
+                Ok(cm) => state.cursor_manager = Some(cm),
+                Err(e) => log::warn!("Failed to initialize Wayland cursor manager: {}", e),
+            }
         }
 
         let raw_fd = conn.as_fd().as_raw_fd();
@@ -369,6 +491,16 @@ impl Drop for WaylandWindow {
                 data_device.release();
             }
         }
+        // wl_callback has no client-side destructor; dropping the handle stops tracking it.
+        self.state.frame_callback = None;
+        if let Some(device) = self.state.cursor_shape_device.take() {
+            device.destroy();
+        }
+        if let Some(mgr) = self.state.cursor_shape_manager.take() {
+            mgr.destroy();
+        }
+        // Dropping cursor_manager destroys its cursor_surface and frees cached cursor buffers.
+        let _ = self.state.cursor_manager.take();
         if let Some(pointer) = self.state.pointer.take() {
             if wayland_client::Proxy::version(&pointer) >= 3 {
                 pointer.release();
@@ -377,6 +509,11 @@ impl Drop for WaylandWindow {
         if let Some(keyboard) = self.state.keyboard.take() {
             if wayland_client::Proxy::version(&keyboard) >= 3 {
                 keyboard.release();
+            }
+        }
+        if let Some(seat) = self.state.seat.take() {
+            if wayland_client::Proxy::version(&seat) >= 5 {
+                seat.release();
             }
         }
         if let Some(dec) = self.state.toplevel_decoration.take() {
@@ -407,12 +544,11 @@ impl WaylandWindow {
 
     pub fn set_cursor(&mut self, icon: CursorIcon) {
         self.state.current_cursor = icon;
-        if self.state.pointer_inside && self.state.cursor_visible {
-            if let (Some(cm), Some(pointer)) = (&mut self.state.cursor_manager, &self.state.pointer)
-            {
-                cm.apply_cursor(self.state.pointer_enter_serial, icon, pointer);
-                let _ = self.conn.flush();
-            }
+        if self.state.pointer_inside
+            && self.state.cursor_visible
+            && self.state.apply_current_cursor(self.state.pointer_enter_serial)
+        {
+            let _ = self.conn.flush();
         }
     }
 
@@ -422,19 +558,33 @@ impl WaylandWindow {
         }
         self.state.cursor_visible = visible;
         if self.state.pointer_inside {
-            if let (Some(cm), Some(pointer)) = (&mut self.state.cursor_manager, &self.state.pointer)
-            {
-                if visible {
-                    cm.apply_cursor(
-                        self.state.pointer_enter_serial,
-                        self.state.current_cursor,
-                        pointer,
-                    );
-                } else {
-                    cm.hide_cursor(self.state.pointer_enter_serial, pointer);
-                }
+            let serial = self.state.pointer_enter_serial;
+            let changed = if visible {
+                self.state.apply_current_cursor(serial)
+            } else {
+                self.state.hide_current_cursor(serial)
+            };
+            if changed {
                 let _ = self.conn.flush();
             }
+        }
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32) {
+        let clamped = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if (self.state.opacity - clamped).abs() <= f32::EPSILON {
+            return;
+        }
+        self.state.opacity = clamped;
+        if self.state.sync_opaque_region(&self.qh) {
+            if let Some(surface) = &self.state.surface {
+                surface.commit();
+            }
+            let _ = self.conn.flush();
         }
     }
 
@@ -547,9 +697,15 @@ impl WaylandWindow {
             return;
         };
 
-        let acquired = self.state.buffer_pool.acquire(shm, &self.qh, width, height);
+        let acquired = self.state.buffer_pool.acquire_with_copy_rect(
+            shm,
+            &self.qh,
+            width,
+            height,
+            effective_damage,
+        );
 
-        let Some(buf) = acquired else {
+        let Some((buf, copy_rect)) = acquired else {
             self.state.has_deferred_frame = true;
             self.state.deferred_damage = Some(effective_damage);
             log::debug!(
@@ -566,13 +722,33 @@ impl WaylandWindow {
 
         let dest_stride = width as usize;
         let dest = buf.pixels_mut();
+        let mut submitted_damage = effective_damage;
 
         if src_stride == dest_stride {
-            let copy_len = dest.len().min(src_pixels.len());
-            dest[..copy_len].copy_from_slice(&src_pixels[..copy_len]);
+            let (copy_y, copy_h) = match copy_rect {
+                Some(cr) => {
+                    let y = cr.y.min(height);
+                    let h = cr.height.min(height.saturating_sub(y));
+                    (y, h)
+                }
+                None => (0, height),
+            };
+            let start_px = (copy_y as usize).saturating_mul(dest_stride);
+            let end_px = start_px
+                .saturating_add((copy_h as usize).saturating_mul(dest_stride))
+                .min(dest.len())
+                .min(src_pixels.len());
+            if start_px < end_px {
+                dest[start_px..end_px].copy_from_slice(&src_pixels[start_px..end_px]);
+            }
+
+            if self.state.sync_opaque_region(&self.qh) {
+                // Opaque region update commits atomically with this frame.
+            }
 
             if let Some(surface) = &self.state.surface {
-                let _ = surface.frame(&self.qh, ());
+                let cb = surface.frame(&self.qh, ());
+                self.state.frame_callback = Some(cb);
                 self.state.frame_callback_pending = true;
                 self.state.frame_callback_sent_at = Some(Instant::now());
                 surface.attach(Some(&wl_buf_clone), 0, 0);
@@ -595,9 +771,18 @@ impl WaylandWindow {
                         .copy_from_slice(&src_pixels[src_start..src_start + copy_w]);
                 }
             }
+            submitted_damage = crate::window::DamageRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+
+            let _ = self.state.sync_opaque_region(&self.qh);
 
             if let Some(surface) = &self.state.surface {
-                let _ = surface.frame(&self.qh, ());
+                let cb = surface.frame(&self.qh, ());
+                self.state.frame_callback = Some(cb);
                 self.state.frame_callback_pending = true;
                 self.state.frame_callback_sent_at = Some(Instant::now());
                 surface.attach(Some(&wl_buf_clone), 0, 0);
@@ -610,7 +795,9 @@ impl WaylandWindow {
             }
         }
 
-        self.state.buffer_pool.submit(&buffer_id);
+        self.state
+            .buffer_pool
+            .submit_with_damage(&buffer_id, submitted_damage);
         let _ = self.conn.flush();
     }
 
@@ -694,14 +881,18 @@ impl WaylandWindow {
                 && let (Some(mgr), Some(device)) =
                     (&self.state.data_device_manager, &self.state.data_device)
             {
-                if let Some(old_source) = self.state.current_data_source.take() {
-                    old_source.destroy();
-                }
+                // Set the new selection BEFORE destroying the previous source so the compositor
+                // replaces ownership atomically instead of emitting an intermediate selection(None)
+                // that would wipe self-ownership state.
+                let old_source = self.state.current_data_source.take();
                 let source = mgr.create_data_source(&self.qh, text_arc);
                 for mime in WAYLAND_OFFER_MIMES {
                     source.offer(mime.to_string());
                 }
                 device.set_selection(Some(&source), self.state.last_input_serial);
+                if let Some(old_source) = old_source {
+                    old_source.destroy();
+                }
                 self.state.current_data_source = Some(source);
                 self.state.awaiting_self_selection_acks =
                     self.state.awaiting_self_selection_acks.saturating_add(1);
@@ -727,14 +918,15 @@ impl WaylandWindow {
                     &self.state.primary_selection_device,
                 )
             {
-                if let Some(old_source) = self.state.current_primary_source.take() {
-                    old_source.destroy();
-                }
+                let old_source = self.state.current_primary_source.take();
                 let source = mgr.create_source(&self.qh, text_arc);
                 for mime in WAYLAND_OFFER_MIMES {
                     source.offer(mime.to_string());
                 }
                 device.set_selection(Some(&source), self.state.last_input_serial);
+                if let Some(old_source) = old_source {
+                    old_source.destroy();
+                }
                 self.state.current_primary_source = Some(source);
                 self.state.awaiting_self_primary_acks =
                     self.state.awaiting_self_primary_acks.saturating_add(1);
@@ -758,6 +950,10 @@ impl WaylandWindow {
             return self.state.events.pop_front();
         }
         self.flush_pending_clipboard();
+
+        if let Some(event) = self.state.events.pop_front() {
+            return Some(event);
+        }
 
         let _ = self.conn.flush();
         if let Some(guard) = self.conn.prepare_read() {
@@ -832,10 +1028,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind(name, version.min(4), qh, ()));
+                    state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
                 }
                 "wl_seat" => {
-                    let seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ());
+                    let seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(8), qh, ());
                     if let Some(old_data_device) = state.data_device.take()
                         && old_data_device.version() >= 2
                     {
@@ -889,6 +1085,22 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "wp_cursor_shape_manager_v1" => {
+                    let mgr = registry.bind::<
+                        wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+                        _,
+                        _,
+                    >(name, version.min(1), qh, ());
+                    if let Some(old_dev) = state.cursor_shape_device.take() {
+                        old_dev.destroy();
+                    }
+                    if let Some(pointer) = &state.pointer {
+                        state.cursor_shape_device = Some(mgr.get_pointer(pointer, qh, ()));
+                    }
+                    state.cursor_shape_mgr_global_name = Some(name);
+                    state.cursor_shape_manager = Some(mgr);
+                    state.last_applied_cursor = None;
+                }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
@@ -896,15 +1108,32 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     state.seat_global_name = None;
                     state.active_repeat = None;
                     state.pointer_inside = false;
+                    state.last_applied_cursor = None;
+                    state.last_applied_cursor_serial = 0;
+                    state.scroll_state.reset();
                     state.scroll_accumulator_y = 0.0;
                     state.last_input_serial = 0;
                     state.pointer_enter_serial = 0;
                     state.pointer_button_serial = 0;
+                    let prev_mods = state.modifiers;
+                    state.modifiers = ModifiersState::empty();
+                    if state.modifiers != prev_mods {
+                        state
+                            .events
+                            .push_back(PlatformEvent::ModifiersChanged(state.modifiers));
+                    }
+                    if let Some(dev) = state.cursor_shape_device.take() {
+                        dev.destroy();
+                    }
                     if let Some(pointer) = state.pointer.take() {
-                        pointer.release();
+                        if wayland_client::Proxy::version(&pointer) >= 3 {
+                            pointer.release();
+                        }
                     }
                     if let Some(keyboard) = state.keyboard.take() {
-                        keyboard.release();
+                        if wayland_client::Proxy::version(&keyboard) >= 3 {
+                            keyboard.release();
+                        }
                     }
                     if let Some(data_device) = state.data_device.take()
                         && data_device.version() >= 2
@@ -921,6 +1150,27 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     }
                     state.reset_clipboard_offers();
                     state.reset_primary_offers();
+                } else if state.cursor_shape_mgr_global_name == Some(name) {
+                    state.cursor_shape_mgr_global_name = None;
+                    state.cursor_shape_manager = None;
+                    if let Some(dev) = state.cursor_shape_device.take() {
+                        dev.destroy();
+                    }
+                    state.last_applied_cursor = None;
+                    if state.cursor_manager.is_none()
+                        && let (Some(comp), Some(shm)) = (&state.compositor, &state.shm)
+                    {
+                        match cursor::WaylandCursorManager::new(comp, shm, qh) {
+                            Ok(cm) => state.cursor_manager = Some(cm),
+                            Err(e) => log::warn!(
+                                "Failed to initialize fallback Wayland cursor manager: {}",
+                                e
+                            ),
+                        }
+                    }
+                    if state.pointer_inside && state.cursor_visible {
+                        state.apply_current_cursor(state.pointer_enter_serial);
+                    }
                 } else if state.data_device_mgr_global_name == Some(name) {
                     state.data_device_mgr_global_name = None;
                     state.data_device_manager = None;
@@ -1014,18 +1264,57 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandState {
     }
 }
 
+impl Dispatch<wl_region::WlRegion, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wl_region::WlRegion,
+        _: wl_region::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        _: wp_cursor_shape_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
+        _: wp_cursor_shape_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<wl_callback::WlCallback, ()> for WaylandState {
     fn event(
         state: &mut Self,
-        _: &wl_callback::WlCallback,
+        callback: &wl_callback::WlCallback,
         event: wl_callback::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            state.frame_callback_pending = false;
-            state.frame_callback_sent_at = None;
+            if state.frame_callback.as_ref() == Some(callback) {
+                state.frame_callback = None;
+                state.frame_callback_pending = false;
+                state.frame_callback_sent_at = None;
+            }
         }
     }
 }
@@ -1036,11 +1325,12 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WaylandState {
         wm_base: &xdg_wm_base::XdgWmBase,
         event: xdg_wm_base::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let xdg_wm_base::Event::Ping { serial } = event {
             wm_base.pong(serial);
+            let _ = conn.flush();
         }
     }
 }
@@ -1055,8 +1345,19 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for WaylandState {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            let was_configured = state.configured;
             surface.ack_configure(serial);
             state.configured = true;
+            if was_configured
+                && !state.has_deferred_frame
+                && !state
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, PlatformEvent::Resized { .. }))
+                && let Some(wl_surface) = &state.surface
+            {
+                wl_surface.commit();
+            }
         }
     }
 }
@@ -1124,11 +1425,30 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
         {
             if caps.contains(wl_seat::Capability::Pointer) {
                 if state.pointer.is_none() {
-                    state.pointer = Some(seat.get_pointer(qh, ()));
+                    let pointer = seat.get_pointer(qh, ());
+                    if let Some(mgr) = &state.cursor_shape_manager {
+                        if let Some(old_dev) = state.cursor_shape_device.take() {
+                            old_dev.destroy();
+                        }
+                        state.cursor_shape_device = Some(mgr.get_pointer(&pointer, qh, ()));
+                    }
+                    state.pointer = Some(pointer);
                 }
-            } else if let Some(pointer) = state.pointer.take() {
-                if wayland_client::Proxy::version(&pointer) >= 3 {
-                    pointer.release();
+            } else {
+                state.pointer_inside = false;
+                state.pointer_enter_serial = 0;
+                state.pointer_button_serial = 0;
+                state.last_applied_cursor = None;
+                state.last_applied_cursor_serial = 0;
+                state.scroll_state.reset();
+                state.scroll_accumulator_y = 0.0;
+                if let Some(dev) = state.cursor_shape_device.take() {
+                    dev.destroy();
+                }
+                if let Some(pointer) = state.pointer.take() {
+                    if wayland_client::Proxy::version(&pointer) >= 3 {
+                        pointer.release();
+                    }
                 }
             }
 
@@ -1139,6 +1459,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
             } else if let Some(keyboard) = state.keyboard.take() {
                 state.active_repeat = None;
                 state.last_input_serial = 0;
+                let prev_mods = state.modifiers;
+                state.modifiers = ModifiersState::empty();
+                if state.modifiers != prev_mods {
+                    state
+                        .events
+                        .push_back(PlatformEvent::ModifiersChanged(state.modifiers));
+                }
                 if wayland_client::Proxy::version(&keyboard) >= 3 {
                     keyboard.release();
                 }
@@ -1167,12 +1494,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 state.pointer_inside = true;
                 state.mouse_x = surface_x;
                 state.mouse_y = surface_y;
-                if let Some(cm) = &mut state.cursor_manager {
-                    if state.cursor_visible {
-                        cm.apply_cursor(serial, state.current_cursor, pointer);
-                    } else {
-                        cm.hide_cursor(serial, pointer);
-                    }
+                state.last_applied_cursor = None;
+                if state.cursor_visible {
+                    state.apply_current_cursor(serial);
+                } else {
+                    state.hide_current_cursor(serial);
                 }
                 if let Some(PlatformEvent::CursorMoved { x, y }) = state.events.back_mut() {
                     *x = surface_x;
@@ -1186,6 +1512,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_inside = false;
+                state.last_applied_cursor = None;
+                state.scroll_state.reset();
                 state.scroll_accumulator_y = 0.0;
             }
             wl_pointer::Event::Motion {
@@ -1251,34 +1579,29 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
             }
             wl_pointer::Event::Axis { axis, value, .. } => {
                 if let wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll) = axis {
-                    if !value.is_finite() {
-                        return;
-                    }
-                    if !state.scroll_accumulator_y.is_finite()
-                        || (state.scroll_accumulator_y > 0.0 && value < 0.0)
-                        || (state.scroll_accumulator_y < 0.0 && value > 0.0)
-                    {
-                        state.scroll_accumulator_y = 0.0;
-                    }
-                    state.scroll_accumulator_y += value;
-                    const THRESHOLD: f64 = 10.0;
-                    const MAX_AXIS_STEPS: i32 = 100;
-                    let raw_steps = (state.scroll_accumulator_y / THRESHOLD).trunc();
-                    let steps =
-                        raw_steps.clamp(-(MAX_AXIS_STEPS as f64), MAX_AXIS_STEPS as f64) as i32;
-                    if steps != 0 {
-                        state.scroll_accumulator_y -= (steps as f64) * THRESHOLD;
-                        if state.scroll_accumulator_y.abs() >= THRESHOLD * (MAX_AXIS_STEPS as f64) {
-                            state.scroll_accumulator_y = 0.0;
-                        }
-                        let delta = if steps > 0 { -1.0 } else { 1.0 };
-                        for _ in 0..steps.abs() {
-                            state
-                                .events
-                                .push_back(PlatformEvent::MouseWheel { delta_y: delta });
-                        }
+                    state.scroll_state.on_axis(value);
+                    if pointer.version() < 5 {
+                        state.flush_pointer_scroll();
                     }
                 }
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => {
+                if let wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll) = axis {
+                    state.scroll_state.on_discrete(discrete);
+                }
+            }
+            wl_pointer::Event::AxisValue120 { axis, value120 } => {
+                if let wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll) = axis {
+                    state.scroll_state.on_value120(value120);
+                }
+            }
+            wl_pointer::Event::AxisStop { axis, .. } => {
+                if let wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll) = axis {
+                    state.scroll_state.on_axis_stop();
+                }
+            }
+            wl_pointer::Event::Frame => {
+                state.flush_pointer_scroll();
             }
             _ => {}
         }
@@ -1456,10 +1779,11 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Way
         event: zxdg_toplevel_decoration_v1::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
             log::debug!("Wayland window decoration mode: {:?}", mode);
+            let prev_csd = state.use_csd;
             match mode {
                 wayland_client::WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
                     state.use_csd = false;
@@ -1469,6 +1793,9 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Way
                     state.use_csd = true;
                     log::info!("Wayland compositor requires client-side decorations (CSD)");
                 }
+            }
+            if state.use_csd != prev_csd {
+                state.sync_opaque_region(qh);
             }
         }
     }
@@ -1487,6 +1814,77 @@ impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for WaylandState 
 }
 
 impl WaylandState {
+    fn flush_pointer_scroll(&mut self) {
+        let (steps, delta_y) = self.scroll_state.flush_frame();
+        self.scroll_accumulator_y = self.scroll_state.accumulator_y;
+        for _ in 0..steps {
+            self.events
+                .push_back(PlatformEvent::MouseWheel { delta_y });
+        }
+    }
+
+    fn apply_current_cursor(&mut self, serial: u32) -> bool {
+        let icon = self.current_cursor;
+        if self.last_applied_cursor == Some(icon) && self.last_applied_cursor_serial == serial {
+            return false;
+        }
+        if let Some(dev) = &self.cursor_shape_device {
+            dev.set_shape(serial, cursor::cursor_icon_to_shape(icon));
+            self.last_applied_cursor = Some(icon);
+            self.last_applied_cursor_serial = serial;
+            true
+        } else if let (Some(cm), Some(pointer)) = (&mut self.cursor_manager, &self.pointer) {
+            cm.apply_cursor(serial, icon, pointer);
+            self.last_applied_cursor = Some(icon);
+            self.last_applied_cursor_serial = serial;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn hide_current_cursor(&mut self, serial: u32) -> bool {
+        self.last_applied_cursor = None;
+        self.last_applied_cursor_serial = serial;
+        if let Some(cm) = &mut self.cursor_manager
+            && let Some(pointer) = &self.pointer
+        {
+            cm.hide_cursor(serial, pointer);
+            true
+        } else if let Some(pointer) = &self.pointer {
+            pointer.set_cursor(serial, None, 0, 0);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates `wl_surface.set_opaque_region` only when dimensions, opacity, or decoration mode change.
+    /// Returns `true` if a new opaque region state was sent to the compositor.
+    fn sync_opaque_region(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let Some(surface) = &self.surface else {
+            return false;
+        };
+        let is_opaque = self.opacity >= 1.0 && !self.use_csd && self.width > 0 && self.height > 0;
+        let next = (self.width, self.height, is_opaque);
+        if self.applied_opaque_region == Some(next) {
+            return false;
+        }
+        if is_opaque {
+            let Some(compositor) = &self.compositor else {
+                return false;
+            };
+            let region = compositor.create_region(qh, ());
+            region.add(0, 0, self.width as i32, self.height as i32);
+            surface.set_opaque_region(Some(&region));
+            region.destroy();
+        } else {
+            surface.set_opaque_region(None);
+        }
+        self.applied_opaque_region = Some(next);
+        true
+    }
+
     fn update_dnd_offer_acceptance(&mut self) {
         self.dnd_selected_mime = clipboard::preferred_dnd_mime(&self.dnd_mime_types);
         if let Some(offer) = &self.current_dnd_offer {
@@ -1569,6 +1967,34 @@ impl WaylandState {
         }
         crate::clipboard::clipboard::clear_internal_primary();
     }
+
+    fn handle_clipboard_selection_clear(&mut self, has_active_source: bool) {
+        if let Ok(mut lock) = self.active_offer.write() {
+            *lock = None;
+        }
+        if let Ok(mut lock) = self.active_mime_types.write() {
+            lock.clear();
+        }
+        if self.awaiting_self_selection_acks > 0 && has_active_source {
+            return;
+        }
+        self.awaiting_self_selection_acks = 0;
+        self.clear_cached_clipboard();
+    }
+
+    fn handle_primary_selection_clear(&mut self, has_active_source: bool) {
+        if let Ok(mut lock) = self.active_primary_offer.write() {
+            *lock = None;
+        }
+        if let Ok(mut lock) = self.active_primary_mime_types.write() {
+            lock.clear();
+        }
+        if self.awaiting_self_primary_acks > 0 && has_active_source {
+            return;
+        }
+        self.awaiting_self_primary_acks = 0;
+        self.clear_cached_primary();
+    }
 }
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
@@ -1626,14 +2052,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
                         state.clear_cached_clipboard();
                     }
                 } else {
-                    state.awaiting_self_selection_acks = 0;
-                    if let Ok(mut lock) = state.active_offer.write() {
-                        *lock = None;
-                    }
-                    if let Ok(mut lock) = state.active_mime_types.write() {
-                        lock.clear();
-                    }
-                    state.clear_cached_clipboard();
+                    state.handle_clipboard_selection_clear(state.current_data_source.is_some());
                 }
                 state.current_selection_offer = id;
             }
@@ -1728,7 +2147,9 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<String>> for WaylandState {
                     state.awaiting_self_selection_acks = 0;
                     state.clear_cached_clipboard();
                 }
-                source.destroy();
+                if source.is_alive() {
+                    source.destroy();
+                }
             }
             _ => {}
         }
@@ -1826,14 +2247,7 @@ impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> 
                         state.clear_cached_primary();
                     }
                 } else {
-                    state.awaiting_self_primary_acks = 0;
-                    if let Ok(mut lock) = state.active_primary_offer.write() {
-                        *lock = None;
-                    }
-                    if let Ok(mut lock) = state.active_primary_mime_types.write() {
-                        lock.clear();
-                    }
-                    state.clear_cached_primary();
+                    state.handle_primary_selection_clear(state.current_primary_source.is_some());
                 }
                 state.current_primary_offer = id;
             }
@@ -1871,7 +2285,9 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, Arc<
                     state.awaiting_self_primary_acks = 0;
                     state.clear_cached_primary();
                 }
-                source.destroy();
+                if source.is_alive() {
+                    source.destroy();
+                }
             }
             _ => {}
         }
@@ -2025,5 +2441,108 @@ mod tests {
         assert_eq!(repeat_interval_from_rate(0), Duration::from_secs(1));
         assert_eq!(repeat_interval_from_rate(-5), Duration::from_secs(1));
         assert_eq!(repeat_interval_from_rate(25), Duration::from_millis(40));
+    }
+
+    #[test]
+    fn test_transient_selection_clear_preserves_pending_self_ownership() {
+        let mut state = WaylandState::new(800, 600);
+        *state.clipboard_text.write().unwrap() = Arc::new("copied text".to_string());
+        state.owns_clipboard.store(true, Ordering::Release);
+        state.awaiting_self_selection_acks = 1;
+        *state.active_mime_types.write().unwrap() = vec!["text/plain".to_string()];
+
+        // Transient selection(None) while a new self-selection source is awaiting ack
+        // must clear stale offer metadata without wiping pending self-ownership or cached text.
+        state.handle_clipboard_selection_clear(true);
+        assert_eq!(state.awaiting_self_selection_acks, 1);
+        assert!(state.owns_clipboard.load(Ordering::Acquire));
+        assert_eq!(state.clipboard_text.read().unwrap().as_str(), "copied text");
+        assert!(state.active_mime_types.read().unwrap().is_empty());
+
+        // Same behavior for primary selection.
+        *state.primary_text.write().unwrap() = Arc::new("primary text".to_string());
+        state.owns_primary.store(true, Ordering::Release);
+        state.awaiting_self_primary_acks = 1;
+        state.handle_primary_selection_clear(true);
+        assert_eq!(state.awaiting_self_primary_acks, 1);
+        assert!(state.owns_primary.load(Ordering::Acquire));
+        assert_eq!(state.primary_text.read().unwrap().as_str(), "primary text");
+    }
+
+    #[test]
+    fn test_selection_clear_without_pending_ack_clears_ownership() {
+        let mut state = WaylandState::new(800, 600);
+        *state.clipboard_text.write().unwrap() = Arc::new("copied text".to_string());
+        state.owns_clipboard.store(true, Ordering::Release);
+        state.awaiting_self_selection_acks = 0;
+
+        state.handle_clipboard_selection_clear(false);
+        assert_eq!(state.awaiting_self_selection_acks, 0);
+        assert!(!state.owns_clipboard.load(Ordering::Acquire));
+        assert!(state.clipboard_text.read().unwrap().is_empty());
+
+        *state.primary_text.write().unwrap() = Arc::new("primary text".to_string());
+        state.owns_primary.store(true, Ordering::Release);
+        state.awaiting_self_primary_acks = 0;
+
+        state.handle_primary_selection_clear(false);
+        assert_eq!(state.awaiting_self_primary_acks, 0);
+        assert!(!state.owns_primary.load(Ordering::Acquire));
+        assert!(state.primary_text.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_pointer_scroll_state_value120_and_accumulator() {
+        let mut s = PointerScrollState::default();
+
+        // Standard mouse wheel detent (+120) paired with Axis(15.0) must emit exactly 1 step down (-1.0)
+        s.on_axis(15.0);
+        s.on_value120(120);
+        assert_eq!(s.flush_frame(), (1, -1.0));
+        assert_eq!(s.accumulator_y, 0.0);
+
+        // Fractional high-resolution scroll wheel: 60 + 60 = 120 (1 step)
+        s.on_value120(60);
+        assert_eq!(s.flush_frame(), (0, 0.0));
+        s.on_value120(60);
+        assert_eq!(s.flush_frame(), (1, -1.0));
+        assert_eq!(s.accumulator_y, 0.0);
+
+        // Direction reversal resets fractional accumulator cleanly
+        s.on_value120(60);
+        assert_eq!(s.flush_frame(), (0, 0.0));
+        s.on_value120(-120);
+        assert_eq!(s.flush_frame(), (1, 1.0));
+        assert_eq!(s.accumulator_y, 0.0);
+
+        // Extreme values are bounded to MAX_AXIS_STEPS
+        s.on_value120(120 * 5000);
+        assert_eq!(s.flush_frame(), (PointerScrollState::MAX_AXIS_STEPS, -1.0));
+    }
+
+    #[test]
+    fn test_pointer_scroll_state_discrete_and_continuous_fallback() {
+        let mut s = PointerScrollState::default();
+
+        // AxisDiscrete takes priority over Axis within the same pointer frame
+        s.on_axis(30.0);
+        s.on_discrete(-1);
+        assert_eq!(s.flush_frame(), (1, 1.0));
+        assert_eq!(s.accumulator_y, 0.0);
+
+        // Continuous fallback uses 15.0 threshold
+        s.on_axis(7.5);
+        assert_eq!(s.flush_frame(), (0, 0.0));
+        s.on_axis(7.5);
+        assert_eq!(s.flush_frame(), (1, -1.0));
+        assert_eq!(s.accumulator_y, 0.0);
+
+        // AxisStop clears leftover fractional accumulator
+        s.on_axis(10.0);
+        assert_eq!(s.flush_frame(), (0, 0.0));
+        assert!(s.accumulator_y > 0.0);
+        s.on_axis_stop();
+        assert_eq!(s.flush_frame(), (0, 0.0));
+        assert_eq!(s.accumulator_y, 0.0);
     }
 }

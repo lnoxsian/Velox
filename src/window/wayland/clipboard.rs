@@ -356,6 +356,44 @@ pub fn write_selection_pipe_nonblocking(fd: OwnedFd, text: Arc<String>) {
     }
 }
 
+fn read_offer_candidates_with<F>(
+    offered_mimes: &[String],
+    timeout: Duration,
+    mut receive_fn: F,
+) -> Result<String, ClipboardReadError>
+where
+    F: FnMut(&str, BorrowedFd<'_>),
+{
+    let candidate_mimes = preferred_offer_mimes(offered_mimes);
+    if candidate_mimes.is_empty() {
+        return Err(ClipboardReadError::UnsupportedMime);
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut last_err = ClipboardReadError::UnsupportedMime;
+    for mime in candidate_mimes {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClipboardReadError::Timeout);
+        }
+
+        let (read_fd, write_fd) = create_nonblocking_pipe()?;
+        receive_fn(&mime, write_fd.as_fd());
+        drop(write_fd);
+
+        match read_clipboard_for_mime(read_fd, &mime, MAX_CLIPBOARD_BYTES, remaining) {
+            Ok(text) if !text.is_empty() => return Ok(text),
+            Ok(_) => last_err = ClipboardReadError::Empty,
+            Err(err @ (ClipboardReadError::TooLarge { .. } | ClipboardReadError::Timeout)) => {
+                return Err(err);
+            }
+            Err(err) => last_err = err,
+        }
+    }
+
+    Err(last_err)
+}
+
 pub struct WaylandClipboardProvider {
     pub clipboard_text: Arc<RwLock<Arc<String>>>,
     pub primary_text: Arc<RwLock<Arc<String>>>,
@@ -408,37 +446,14 @@ impl WaylandClipboardProvider {
     where
         F: FnMut(String, BorrowedFd<'_>),
     {
-        let candidate_mimes = {
-            let lock = mime_types
-                .read()
-                .map_err(|_| ClipboardReadError::UnsupportedMime)?;
-            preferred_offer_mimes(&lock)
-        };
-        if candidate_mimes.is_empty() {
-            return Err(ClipboardReadError::UnsupportedMime);
-        }
-
-        let mut last_err = ClipboardReadError::UnsupportedMime;
-        for mime in candidate_mimes {
-            let (read_fd, write_fd) = create_nonblocking_pipe()?;
-            receive_fn(mime.clone(), write_fd.as_fd());
-            drop(write_fd);
+        let offered = mime_types
+            .read()
+            .map_err(|_| ClipboardReadError::UnsupportedMime)?
+            .clone();
+        read_offer_candidates_with(&offered, WAYLAND_CLIPBOARD_TIMEOUT, |mime, fd| {
+            receive_fn(mime.to_string(), fd);
             let _ = self.conn.flush();
-
-            match read_clipboard_for_mime(
-                read_fd,
-                &mime,
-                MAX_CLIPBOARD_BYTES,
-                WAYLAND_CLIPBOARD_TIMEOUT,
-            ) {
-                Ok(text) if !text.is_empty() => return Ok(text),
-                Ok(_) => last_err = ClipboardReadError::Empty,
-                Err(err @ ClipboardReadError::TooLarge { .. }) => return Err(err),
-                Err(err) => last_err = err,
-            }
-        }
-
-        Err(last_err)
+        })
     }
 
     pub fn read_from_offer(&self) -> Result<String, ClipboardReadError> {
@@ -836,5 +851,60 @@ mod tests {
             Some("text/plain;charset=utf-8".to_string())
         );
         assert_eq!(preferred_dnd_mime(&["image/png".to_string()]), None);
+    }
+
+    #[test]
+    fn test_wayland_read_offer_candidates_short_circuits_on_timeout() {
+        let offered = vec![
+            "text/plain;charset=utf-8".to_string(),
+            "text/plain; charset=utf-8".to_string(),
+            "UTF8_STRING".to_string(),
+            "text/plain".to_string(),
+            "STRING".to_string(),
+            "TEXT".to_string(),
+        ];
+        let mut held_writers = Vec::new();
+        let mut attempts = 0usize;
+        let start = Instant::now();
+
+        let res = read_offer_candidates_with(&offered, Duration::from_millis(40), |_mime, fd| {
+            attempts += 1;
+            held_writers.push(fd.try_clone_to_owned().unwrap());
+        });
+
+        assert_eq!(res, Err(ClipboardReadError::Timeout));
+        assert_eq!(
+            attempts, 1,
+            "timeout on first MIME candidate must abort retries immediately"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "must not multiply timeout across all offered MIME types"
+        );
+    }
+
+    #[test]
+    fn test_wayland_read_offer_candidates_falls_back_on_empty_and_invalid_utf8() {
+        let offered = vec![
+            "text/plain;charset=utf-8".to_string(),
+            "UTF8_STRING".to_string(),
+            "text/plain".to_string(),
+        ];
+        let mut attempts = 0usize;
+
+        let res = read_offer_candidates_with(&offered, Duration::from_secs(1), |mime, fd| {
+            attempts += 1;
+            let owned = fd.try_clone_to_owned().unwrap();
+            let mut file = std::fs::File::from(owned);
+            match mime {
+                "text/plain;charset=utf-8" => {} // immediate EOF (Empty)
+                "UTF8_STRING" => file.write_all(&[0xff, 0xfe]).unwrap(),
+                "text/plain" => file.write_all(b"hello wayland").unwrap(),
+                other => panic!("unexpected mime: {}", other),
+            }
+        });
+
+        assert_eq!(res, Ok("hello wayland".to_string()));
+        assert_eq!(attempts, 3);
     }
 }
