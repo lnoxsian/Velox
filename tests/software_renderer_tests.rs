@@ -2582,3 +2582,185 @@ fn test_software_renderer_tall_grid_partial_redraw_scratch_reuse_and_damage() {
     renderer.release_memory();
     assert_eq!(renderer.scratch_dirty_map.capacity(), 0);
 }
+
+#[test]
+fn test_smooth_scroll_subpixel_rendering_and_fast_blit_parity() {
+    let mut theme = Theme::new();
+    theme.default_bg = Color { r: 16, g: 16, b: 16 };
+    theme.default_fg = Color {
+        r: 230,
+        g: 230,
+        b: 230,
+    };
+
+    let cols = 24usize;
+    let rows = 8usize;
+    let pad_x = 8u32;
+    let pad_y = 6u32;
+
+    let probe = setup_renderer(400, 300);
+    let cell_w = probe.glyph_cache.cell_width;
+    let cell_h = probe.glyph_cache.cell_height;
+    let fb_w = cols as u32 * cell_w + pad_x * 2;
+    let fb_h = rows as u32 * cell_h + pad_y * 2;
+
+    let mut grid = Grid::new(cols, rows, theme.default_fg, theme.default_bg, 50, false);
+    // Populate 20 lines with box-drawing borders, underlines, and text
+    for i in 0..20 {
+        let line = match i % 3 {
+            0 => "┌──────────────────────┐",
+            1 => "│ Smooth Scroll Line   │",
+            _ => "└──────────────────────┘",
+        };
+        let flags = if i % 2 == 0 {
+            CellFlags::UNDERLINE
+        } else {
+            CellFlags::empty()
+        };
+        for (x, ch) in line.chars().enumerate().take(cols) {
+            grid.put_char(ch, theme.default_fg, theme.default_bg, None, flags);
+            let _ = x;
+        }
+        if i < 19 {
+            grid.scroll_or_move_down(theme.default_bg);
+            grid.cursor.x = 0;
+        }
+    }
+    grid.clear_damage();
+
+    let pane_rect = velox::app::split::PaneRect {
+        pane_id: 1,
+        x: 0.0,
+        y: 0.0,
+        width: fb_w as f32,
+        height: fb_h as f32,
+        padding_x: pad_x as f32,
+        padding_y: pad_y as f32,
+        cols,
+        rows,
+        cell_width: cell_w as f32,
+        cell_height: cell_h as f32,
+    };
+
+    let pane_data = velox::renderer::CpuPaneRenderData {
+        pane_id: 1,
+        rect: pane_rect,
+        cells: &grid.cells,
+        grid: &grid,
+        font_size: 14.0,
+        theme: &theme,
+        bold_is_bright: true,
+        cursor_visible: false,
+        cursor_shape: CursorShape::Block,
+        display_cursor_x: 0,
+        is_active: true,
+    };
+
+    // 1. Fast scroll-blit path: render at (2, 0), then +5px to (2, 5), then -3px to (2, 2)
+    let mut fast_renderer =
+        CpuRenderer::new("monospace", 14.0, 1.5, &theme, fb_w, fb_h, true, 1.0);
+    let mut fb_fast = vec![0u32; (fb_w * fb_h) as usize];
+
+    fast_renderer.set_pane_smooth_scroll(1, 2, 0);
+    let _ = fast_renderer.render_splits(
+        &[pane_data],
+        &[],
+        1.0,
+        0.0,
+        true,
+        Some(&mut fb_fast),
+        None,
+        None,
+        None,
+    );
+
+    let sub_up = 5.min(cell_h.saturating_sub(1) as i32);
+    fast_renderer.set_pane_smooth_scroll(1, 2, sub_up);
+    let dmg_up = fast_renderer.render_splits(
+        &[pane_data],
+        &[],
+        1.0,
+        0.0,
+        true,
+        Some(&mut fb_fast),
+        None,
+        None,
+        None,
+    );
+    assert!(dmg_up.is_some());
+
+    // Compare pixel-for-pixel against a completely fresh full redraw at (2, sub_up)
+    let mut ref_renderer_up =
+        CpuRenderer::new("monospace", 14.0, 1.5, &theme, fb_w, fb_h, true, 1.0);
+    let mut fb_ref_up = vec![0u32; (fb_w * fb_h) as usize];
+    ref_renderer_up.set_pane_smooth_scroll(1, 2, sub_up);
+    let _ = ref_renderer_up.render_splits(
+        &[pane_data],
+        &[],
+        1.0,
+        0.0,
+        true,
+        Some(&mut fb_ref_up),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        fb_fast, fb_ref_up,
+        "Fast scroll-blit UP (+{sub_up}px) must match full redraw pixel-for-pixel"
+    );
+
+    // Verify zero bleed into top and bottom padding
+    let bg_u32 = velox::renderer::color::PackedColor::from_color(theme.default_bg).to_u32();
+    for y in 0..pad_y {
+        for x in 0..fb_w {
+            assert_eq!(
+                fb_fast[(y * fb_w + x) as usize], bg_u32,
+                "Top padding pixel ({x}, {y}) must remain clean background"
+            );
+        }
+    }
+    for y in (pad_y + rows as u32 * cell_h)..fb_h {
+        for x in 0..fb_w {
+            assert_eq!(
+                fb_fast[(y * fb_w + x) as usize], bg_u32,
+                "Bottom padding pixel ({x}, {y}) must remain clean background"
+            );
+        }
+    }
+
+    // Now test scrolling DOWN (-3px) to (2, sub_down)
+    let sub_down = (sub_up - 3).max(0);
+    fast_renderer.set_pane_smooth_scroll(1, 2, sub_down);
+    let _ = fast_renderer.render_splits(
+        &[pane_data],
+        &[],
+        1.0,
+        0.0,
+        true,
+        Some(&mut fb_fast),
+        None,
+        None,
+        None,
+    );
+
+    let mut ref_renderer_down =
+        CpuRenderer::new("monospace", 14.0, 1.5, &theme, fb_w, fb_h, true, 1.0);
+    let mut fb_ref_down = vec![0u32; (fb_w * fb_h) as usize];
+    ref_renderer_down.set_pane_smooth_scroll(1, 2, sub_down);
+    let _ = ref_renderer_down.render_splits(
+        &[pane_data],
+        &[],
+        1.0,
+        0.0,
+        true,
+        Some(&mut fb_ref_down),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        fb_fast, fb_ref_down,
+        "Fast scroll-blit DOWN (to {sub_down}px) must match full redraw pixel-for-pixel"
+    );
+}

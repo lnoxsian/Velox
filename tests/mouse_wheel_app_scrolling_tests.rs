@@ -242,3 +242,113 @@ fn test_ctrl_mouse_wheel_zoom_unconstrained() {
 
     unsafe { libc::close(read_fd) };
 }
+
+#[test]
+fn test_touchpad_scroll_subpixel_precision_and_alt_screen_fallback() {
+    let (pty_master, read_fd) = create_pipe_pty_master();
+    let mut ws = WindowState::create_test_window_state(pty_master, 80, 24);
+    ws.scroll_multiplier = 5.0; // 1:1 touchpad sensitivity
+
+    {
+        let pane = ws.active_pane_mut();
+        pane.terminal.mouse_mode = 0;
+        pane.terminal.is_alt_screen = false;
+        for i in 0..80 {
+            pane.terminal.feed(format!("Line {}\r\n", i).as_bytes());
+        }
+    }
+
+    // Small 4px touchpad movement must stay sub-pixel without jumping whole lines
+    ws.handle_touchpad_scroll(4.0, ModifiersState::empty());
+    let pane = ws.active_pane();
+    assert_eq!(pane.terminal.active_grid().scroll_offset, 0);
+    assert!((pane.smooth_scroll.subpixel_px - 4.0).abs() < 1e-4);
+
+    // Accumulating past cell_height advances scroll_offset seamlessly
+    for _ in 0..10 {
+        ws.handle_touchpad_scroll(4.0, ModifiersState::empty());
+    }
+    assert!(
+        ws.active_pane().terminal.active_grid().scroll_offset >= 1,
+        "Continuous sub-pixel deltas must roll over into scroll_offset"
+    );
+
+    // Scrolling back down past 0 clamps cleanly to 0 with zero subpixel residue
+    ws.handle_touchpad_scroll(-500.0, ModifiersState::empty());
+    assert_eq!(ws.active_pane().terminal.active_grid().scroll_offset, 0);
+    assert_eq!(ws.active_pane().smooth_scroll.subpixel_px, 0.0);
+
+    // In alternate screen, touchpad scroll falls back to 15px notch arrow keys
+    ws.active_pane_mut().terminal.is_alt_screen = true;
+    ws.handle_touchpad_scroll(15.0, ModifiersState::empty());
+    let output = read_pipe_bytes(read_fd);
+    assert_eq!(output, b"\x1b[A");
+
+    unsafe { libc::close(read_fd) };
+}
+
+#[test]
+fn test_smooth_scroll_animation_decay_settles_to_zero() {
+    let (pty_master, read_fd) = create_pipe_pty_master();
+    let mut ws = WindowState::create_test_window_state(pty_master, 80, 24);
+    ws.scroll_multiplier = 5.0;
+
+    {
+        let pane = ws.active_pane_mut();
+        for i in 0..80 {
+            pane.terminal.feed(format!("Line {}\r\n", i).as_bytes());
+        }
+    }
+
+    ws.handle_mouse_wheel(1.0, ModifiersState::empty());
+    assert_eq!(ws.active_pane().terminal.active_grid().scroll_offset, 5);
+    assert!(ws.active_pane().smooth_scroll.anim_offset_px < 0.0);
+
+    let mut now = std::time::Instant::now();
+    let mut settled = false;
+    for _ in 0..60 {
+        now += std::time::Duration::from_millis(16);
+        if ws.tick_smooth_scroll(now).is_none() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "Smooth scroll animation must converge and stop scheduling timers");
+    assert_eq!(ws.active_pane().smooth_scroll.anim_offset_px, 0.0);
+    assert!(ws.active_pane().smooth_scroll.last_tick.is_none());
+
+    unsafe { libc::close(read_fd) };
+}
+
+#[test]
+fn test_visual_row_to_abs_accounts_for_subpixel_offset() {
+    let (pty_master, read_fd) = create_pipe_pty_master();
+    let mut ws = WindowState::create_test_window_state(pty_master, 80, 24);
+    ws.scroll_multiplier = 5.0;
+
+    {
+        let pane = ws.active_pane_mut();
+        for i in 0..60 {
+            pane.terminal.feed(format!("Row {}\r\n", i).as_bytes());
+        }
+    }
+
+    let (pane_rects, _) = ws.recalculate_panes_layout(0);
+    let pane_rect = pane_rects[0];
+    let half_ch = (pane_rect.cell_height * 0.5).max(1.0);
+    ws.handle_touchpad_scroll(half_ch, ModifiersState::empty());
+
+    let pane = ws.active_pane();
+    let history_len = pane.terminal.active_grid().scrollback.len();
+    let py_top = (pane_rect.y + pane_rect.padding_y) as f64;
+
+    // Click inside top exposed strip [py_top, py_top + half_ch) maps to history_len - 1 (row r = -1)
+    let abs_top = pane.visual_row_to_abs(py_top + 1.0, &pane_rect);
+    assert_eq!(abs_top, history_len - 1);
+
+    // Click below subpixel offset maps to history_len (row r = 0)
+    let abs_row0 = pane.visual_row_to_abs(py_top + half_ch as f64 + 1.0, &pane_rect);
+    assert_eq!(abs_row0, history_len);
+
+    unsafe { libc::close(read_fd) };
+}

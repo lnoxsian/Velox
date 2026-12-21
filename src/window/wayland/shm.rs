@@ -477,9 +477,14 @@ impl ShmPoolBacking {
             buffer: None,
         };
 
+        // Use SYS_memfd_create directly so linking does not require glibc >= 2.27 (e.g. older cross sysroots).
         let fd = unsafe {
             let name = b"velox-shm\0";
-            libc::memfd_create(name.as_ptr() as *const libc::c_char, libc::MFD_CLOEXEC)
+            libc::syscall(
+                libc::SYS_memfd_create,
+                name.as_ptr() as *const libc::c_char,
+                libc::MFD_CLOEXEC as libc::c_uint,
+            ) as libc::c_int
         };
         if fd < 0 {
             return Err(WaylandBufferError::MemfdCreate(

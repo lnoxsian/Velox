@@ -304,7 +304,8 @@ impl WindowState {
             }
         };
 
-        let (col_idx, row_idx) = pane_cell_coords(&pane_rect, self.mouse_x, self.mouse_y);
+        let (col_idx, _) = pane_cell_coords(&pane_rect, self.mouse_x, self.mouse_y);
+        let mouse_y = self.mouse_y;
         let mut can_scroll = false;
 
         {
@@ -352,9 +353,13 @@ impl WindowState {
                 }
 
                 if active_grid.scroll_offset != prev_offset {
-                    let abs_y = active_grid.display_row_to_abs(row_idx);
-                    active_grid.selection.update_selection(col_idx, abs_y);
-                    active_grid.damage.mark_all();
+                    pane.smooth_scroll.reset();
+                    let abs_y = pane.visual_row_to_abs(mouse_y, &pane_rect);
+                    pane.terminal
+                        .active_grid_mut()
+                        .selection
+                        .update_selection(col_idx, abs_y);
+                    pane.terminal.active_grid_mut().damage.mark_all();
                     self.needs_redraw = true;
                 }
             }
@@ -539,12 +544,15 @@ impl WindowState {
                     }
                 } else {
                     self.set_cursor_cached(crate::window::event::CursorIcon::Text);
+                    let mouse_y = self.mouse_y;
                     let tab = self.active_tab_mut();
                     if let Some(pane) = tab.tree.find_pane_mut(drag_pane_id) {
-                        let active_grid = pane.terminal.active_grid_mut();
-                        if active_grid.selection.active {
-                            let abs_y = active_grid.display_row_to_abs(row_idx);
-                            active_grid.selection.update_selection(col_idx, abs_y);
+                        if pane.terminal.active_grid().selection.active {
+                            let abs_y = pane.visual_row_to_abs(mouse_y, &pane_rect);
+                            pane.terminal
+                                .active_grid_mut()
+                                .selection
+                                .update_selection(col_idx, abs_y);
                             self.needs_redraw = true;
                         }
                     }
@@ -790,9 +798,8 @@ impl WindowState {
                             || modifiers.shift_key()
                             || modifiers.control_key()
                         {
-                            let active_grid = pane.terminal.active_grid();
-                            let y_offset = active_grid.display_row_to_abs(row_idx);
-                            active_grid.has_url_at(col_idx, y_offset)
+                            let y_offset = pane.visual_row_to_abs(self.mouse_y, &pane_rect);
+                            pane.terminal.active_grid().has_url_at(col_idx, y_offset)
                         } else {
                             false
                         };
@@ -983,18 +990,41 @@ impl WindowState {
                         return true;
                     } else {
                         let lines = (notches as f64 * self.scroll_multiplier).round() as i32;
+                        let cell_h_f = pane_rect.cell_height.max(1.0);
+                        let max_anim_px = (pane_rect.rows.max(1) as f32) * cell_h_f;
+                        let smooth_enabled = self.smooth_scroll_enabled;
+                        let frame_dur = self.frame_duration();
                         let tab_mut = self.active_tab_mut();
                         if let Some(pane_mut) = tab_mut.tree.find_pane_mut(pane_rect.pane_id) {
                             let active_grid = pane_mut.terminal.active_grid_mut();
                             let history_len = active_grid.scrollback.len();
+                            let prev_offset = active_grid.scroll_offset;
                             if lines > 0 {
                                 active_grid.scroll_offset =
                                     (active_grid.scroll_offset + lines as usize).min(history_len);
-                                active_grid.damage.mark_all();
                             } else if lines < 0 {
                                 active_grid.scroll_offset = active_grid
                                     .scroll_offset
                                     .saturating_sub(lines.unsigned_abs() as usize);
+                            }
+                            let actual_delta =
+                                active_grid.scroll_offset as isize - prev_offset as isize;
+                            if active_grid.scroll_offset == 0
+                                || active_grid.scroll_offset == history_len
+                            {
+                                pane_mut.smooth_scroll.subpixel_px = 0.0;
+                            }
+                            if smooth_enabled && actual_delta != 0 {
+                                pane_mut.smooth_scroll.anim_offset_px =
+                                    (pane_mut.smooth_scroll.anim_offset_px
+                                        - (actual_delta as f32) * cell_h_f)
+                                        .clamp(-max_anim_px, max_anim_px);
+                                if pane_mut.smooth_scroll.last_tick.is_none() {
+                                    pane_mut.smooth_scroll.last_tick =
+                                        Some(std::time::Instant::now() - frame_dur);
+                                }
+                            } else if actual_delta != 0 {
+                                pane_mut.smooth_scroll.reset();
                                 active_grid.damage.mark_all();
                             }
                             self.needs_redraw = true;
@@ -1003,6 +1033,97 @@ impl WindowState {
                     }
                 }
             }
+        }
+        false
+    }
+
+    /// Handles continuous pixel-level touchpad scrolling from Wayland `Axis` events.
+    /// Routes to discrete notch handling for alt-screen, mouse reporting, zoom, and UI bars;
+    /// applies 1:1 sub-pixel smooth scrolling directly to normal terminal scrollback.
+    pub fn handle_touchpad_scroll(&mut self, delta_px: f32, modifiers: ModifiersState) -> bool {
+        if self.tabs.is_empty() || self.should_close || !delta_px.is_finite() || delta_px == 0.0 {
+            return false;
+        }
+        self.mark_interaction();
+        self.unhide_mouse();
+
+        if !self.smooth_scroll_enabled || modifiers.control_key() {
+            return self.handle_mouse_wheel(delta_px / 15.0, modifiers);
+        }
+
+        let csd_h = self.window.csd_title_bar_height() as f64;
+        if csd_h > 0.0 && self.mouse_y < csd_h {
+            return false;
+        }
+        if self.confirm_exit_dialog.is_some() {
+            return false;
+        }
+        let tab_bar_h = self.tab_bar_height() as f64;
+        if tab_bar_h > 0.0 && self.mouse_y >= csd_h && self.mouse_y < csd_h + tab_bar_h {
+            return self.handle_mouse_wheel(delta_px / 15.0, modifiers);
+        }
+        let banner_h = self.banner_height() as f64;
+        let win_h = self.window.height() as f64;
+        if banner_h > 0.0 && self.mouse_y >= win_h - banner_h {
+            return false;
+        }
+        let search_h = self.search_height() as f64;
+        if search_h > 0.0
+            && self.mouse_y >= (win_h - banner_h - search_h).max(0.0)
+            && self.mouse_y < win_h - banner_h
+        {
+            return false;
+        }
+
+        let (pane_rects, _) = self.recalculate_panes_layout(self.active_tab_index);
+        let hit_pane_rect = pane_rects
+            .iter()
+            .find(|r| r.contains(self.mouse_x as f32, self.mouse_y as f32))
+            .copied()
+            .or_else(|| pane_rects.first().copied());
+
+        let Some(pane_rect) = hit_pane_rect else {
+            return false;
+        };
+
+        let use_discrete = {
+            let tab = self.active_tab();
+            tab.tree
+                .find_pane(pane_rect.pane_id)
+                .is_some_and(|p| p.terminal.mouse_mode > 0 || p.terminal.is_alt_screen)
+        };
+        if use_discrete {
+            return self.handle_mouse_wheel(delta_px / 15.0, modifiers);
+        }
+
+        let ch = pane_rect.cell_height.max(1.0) as f64;
+        let sensitivity = (self.scroll_multiplier / 5.0).clamp(0.2, 4.0);
+        let scaled_px = (delta_px as f64) * sensitivity;
+
+        let tab_mut = self.active_tab_mut();
+        if let Some(pane_mut) = tab_mut.tree.find_pane_mut(pane_rect.pane_id) {
+            let active_grid = pane_mut.terminal.active_grid_mut();
+            let history_len = active_grid.scrollback.len();
+            if history_len == 0 {
+                pane_mut.smooth_scroll.reset();
+                return false;
+            }
+            let max_px = (history_len as f64) * ch;
+            let current_px = (active_grid.scroll_offset as f64) * ch
+                + (pane_mut.smooth_scroll.subpixel_px as f64);
+            let new_px = (current_px + scaled_px).clamp(0.0, max_px);
+            let new_lines = (new_px / ch).floor() as usize;
+            let new_sub = (new_px - (new_lines as f64) * ch) as f32;
+
+            active_grid.scroll_offset = new_lines.min(history_len);
+            pane_mut.smooth_scroll.subpixel_px = if active_grid.scroll_offset >= history_len {
+                0.0
+            } else {
+                new_sub.clamp(0.0, (ch as f32 - 0.01).max(0.0))
+            };
+            pane_mut.smooth_scroll.anim_offset_px = 0.0;
+            pane_mut.smooth_scroll.last_tick = None;
+            self.needs_redraw = true;
         }
         false
     }
@@ -1267,10 +1388,11 @@ impl WindowState {
                 && col_idx < grid_width
                 && row_idx < grid_height
             {
+                let mouse_y = self.mouse_y;
                 let tab = self.active_tab_mut();
                 if let Some(pane) = tab.tree.find_pane_mut(clicked_pane_id) {
+                    let y_offset = pane.visual_row_to_abs(mouse_y, &pane_rect);
                     let active_grid = pane.terminal.active_grid_mut();
-                    let y_offset = active_grid.display_row_to_abs(row_idx);
 
                     if let Some(url) = active_grid.hyperlink_url_at(col_idx, y_offset) {
                         let _ = crate::hyperlink::detector::open(&url);
@@ -1352,10 +1474,11 @@ impl WindowState {
                         self.last_click_pane_id = Some(clicked_pane_id);
                         let click_count = self.click_count;
 
+                        let mouse_y = self.mouse_y;
                         let tab = self.active_tab_mut();
                         if let Some(pane) = tab.tree.find_pane_mut(clicked_pane_id) {
+                            let y_offset = pane.visual_row_to_abs(mouse_y, &pane_rect);
                             let active_grid = pane.terminal.active_grid_mut();
-                            let y_offset = active_grid.display_row_to_abs(row_idx);
 
                             match click_count {
                                 1 => {

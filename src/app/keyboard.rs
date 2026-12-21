@@ -178,7 +178,9 @@ impl WindowState {
                     | Key::Named(NamedKey::PageDown)
                     | Key::Named(NamedKey::Home)
                     | Key::Named(NamedKey::End) => {
-                        let active_grid = self.active_pane_mut().terminal.active_grid_mut();
+                        let active_pane = self.active_pane_mut();
+                        active_pane.smooth_scroll.reset();
+                        let active_grid = active_pane.terminal.active_grid_mut();
                         match logical_key {
                             Key::Named(NamedKey::PageUp) => {
                                 let history_len = active_grid.scrollback.len();
@@ -490,6 +492,7 @@ impl WindowState {
                             let active_pane_id = self.active_pane().id;
                             if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
                                 if let Some(pane) = tab.tree.find_pane_mut(tab.active_pane_id) {
+                                    pane.smooth_scroll.reset();
                                     let active_grid = pane.terminal.active_grid_mut();
                                     if active_grid.scroll_offset > 0 {
                                         active_grid.scroll_offset = 0;
@@ -550,9 +553,14 @@ impl WindowState {
                 active_grid.selection.clear();
                 redraw = true;
             }
-            if scroll_on_keystroke && active_grid.scroll_offset > 0 {
+            if scroll_on_keystroke
+                && (active_grid.scroll_offset > 0
+                    || active_pane.smooth_scroll.subpixel_px != 0.0
+                    || active_pane.smooth_scroll.anim_offset_px != 0.0)
+            {
                 active_grid.scroll_offset = 0;
                 active_grid.damage.mark_all();
+                active_pane.smooth_scroll.reset();
                 redraw = true;
             }
             self.write_to_active_pane(bytes.to_vec());

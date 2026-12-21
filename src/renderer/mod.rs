@@ -104,13 +104,15 @@ use crate::screen::cursor::CursorShape;
 use crate::screen::grid::Grid;
 use crate::theme::theme::Theme;
 use decorations::{
-    draw_curly_underline, draw_cursor, draw_double_underline, draw_strike, draw_underline,
+    draw_curly_underline, draw_curly_underline_clipped, draw_cursor, draw_cursor_clipped,
+    draw_double_underline, draw_double_underline_clipped, draw_strike, draw_strike_clipped,
+    draw_underline, draw_underline_clipped,
 };
 use primitives::try_render_primitive;
 use raster::{
-    blit_alpha_glyph, blit_alpha_glyph_clipped, blit_alpha_glyph_clipped_opaque,
-    blit_alpha_glyph_slice_clipped, blit_alpha_glyph_slice_clipped_opaque,
-    blit_color_glyph_clipped, blit_color_glyph_clipped_opaque,
+    blit_alpha_glyph, blit_alpha_glyph_rect_clipped, blit_alpha_glyph_rect_clipped_opaque,
+    blit_alpha_glyph_slice_clipped, blit_color_glyph_rect_clipped,
+    blit_color_glyph_rect_clipped_opaque,
 };
 use std::time::Instant;
 
@@ -160,72 +162,161 @@ pub struct ResolvedCell {
 
 const _: () = assert!(std::mem::size_of::<ResolvedCell>() <= 20);
 
-/// Blit an overflowing monochrome glyph split across two adjacent cells with distinct foregrounds.
-#[inline]
+/// Blit a horizontal slice of an 8-bit glyph mask with optional opaque fast path.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn blit_alpha_glyph_pair(
+fn blit_alpha_slice(
     fb: &mut Framebuffer,
     px: u32,
+    py: u32,
+    mask: &[u8],
+    glyph_w: u16,
+    glyph_h: u16,
+    src_x_offset: u32,
+    src_y_offset: u32,
+    fg: u32,
+    clip_w: u32,
+    clip_h: u32,
+    is_opaque: bool,
+) {
+    if clip_w == 0 || clip_h == 0 {
+        return;
+    }
+    if is_opaque {
+        blit_alpha_glyph_rect_clipped_opaque(
+            fb,
+            px,
+            py,
+            mask,
+            glyph_w,
+            glyph_h,
+            src_x_offset,
+            src_y_offset,
+            fg,
+            clip_w,
+            clip_h,
+        );
+    } else {
+        blit_alpha_glyph_rect_clipped(
+            fb,
+            px,
+            py,
+            mask,
+            glyph_w,
+            glyph_h,
+            src_x_offset,
+            src_y_offset,
+            fg,
+            clip_w,
+            clip_h,
+        );
+    }
+}
+
+/// Blit a monochrome glyph that may overhang left and/or right past its cell boundary,
+/// splitting at cell borders whenever an adjacent cell has a contrasting `SurfaceKind`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blit_alpha_glyph_with_overhang(
+    fb: &mut Framebuffer,
+    dst_x: u32,
+    cell_x: u32,
     py: u32,
     cell_w: u32,
     mask: &[u8],
     glyph_w: u16,
     glyph_h: u16,
-    left_fg: u32,
-    right_fg: u32,
-    clip_w: u32,
+    src_start_x: u32,
+    src_y_offset: u32,
+    left_bleed: u32,
+    fg: u32,
+    left_fg: Option<u32>,
+    right_fg: Option<u32>,
+    effective_max_x: u32,
     clip_h: u32,
     is_opaque: bool,
 ) {
-    let left_clip_w = cell_w.min(clip_w);
-    let right_clip_w = clip_w.saturating_sub(cell_w);
-    if is_opaque {
-        blit_alpha_glyph_clipped_opaque(
+    let total_clip_w = effective_max_x.saturating_sub(dst_x);
+    if left_fg.is_none() && right_fg.is_none() {
+        blit_alpha_slice(
             fb,
-            px,
+            dst_x,
             py,
             mask,
             glyph_w,
             glyph_h,
-            left_fg,
-            left_clip_w,
+            src_start_x,
+            src_y_offset,
+            fg,
+            total_clip_w,
             clip_h,
+            is_opaque,
         );
-        blit_alpha_glyph_slice_clipped_opaque(
+        return;
+    }
+
+    // 1. Optional left overhang slice: [dst_x, cell_x)
+    if dst_x < cell_x {
+        let left_w = cell_x.min(effective_max_x).saturating_sub(dst_x);
+        blit_alpha_slice(
             fb,
-            px + cell_w,
+            dst_x,
             py,
             mask,
             glyph_w,
             glyph_h,
-            cell_w,
-            right_fg,
-            right_clip_w,
+            src_start_x,
+            src_y_offset,
+            left_fg.unwrap_or(fg),
+            left_w,
             clip_h,
+            is_opaque,
         );
+    }
+
+    // 2. Center cell body slice: [cell_x, cell_x + cell_w)
+    let body_src_x = if dst_x < cell_x {
+        left_bleed
     } else {
-        blit_alpha_glyph_clipped(
+        src_start_x
+    };
+    let body_dst_x = dst_x.max(cell_x);
+    let cell_end_x = cell_x.saturating_add(cell_w);
+    if body_dst_x < cell_end_x && body_dst_x < effective_max_x {
+        let body_w = cell_end_x.min(effective_max_x).saturating_sub(body_dst_x);
+        blit_alpha_slice(
             fb,
-            px,
+            body_dst_x,
             py,
             mask,
             glyph_w,
             glyph_h,
-            left_fg,
-            left_clip_w,
+            body_src_x,
+            src_y_offset,
+            fg,
+            body_w,
             clip_h,
+            is_opaque,
         );
-        blit_alpha_glyph_slice_clipped(
+    }
+
+    // 3. Optional right overhang slice: [cell_x + cell_w, effective_max_x)
+    if cell_end_x < effective_max_x {
+        let right_src_x = left_bleed.saturating_add(cell_w);
+        let right_w = effective_max_x.saturating_sub(cell_end_x);
+        blit_alpha_slice(
             fb,
-            px + cell_w,
+            cell_end_x,
             py,
             mask,
             glyph_w,
             glyph_h,
-            cell_w,
-            right_fg,
-            right_clip_w,
+            right_src_x,
+            src_y_offset,
+            right_fg.unwrap_or(fg),
+            right_w,
             clip_h,
+            is_opaque,
         );
     }
 }
@@ -234,6 +325,9 @@ fn blit_alpha_glyph_pair(
 pub struct CpuPaneState {
     pub row_states: Vec<CpuRowState>,
     pub last_scroll_offset: usize,
+    pub last_visual_scroll_px: i32,
+    pub last_cell_height: u32,
+    pub pending_visual_scroll: Option<(usize, i32)>,
     pub last_is_active: bool,
     pub last_rect: Option<PaneRect>,
     pub last_is_focused: bool,
@@ -286,6 +380,7 @@ pub struct CpuRenderer {
     pub active_search_index: Option<usize>,
     pub scratch_resolved: Vec<ResolvedCell>,
     pub scratch_dirty_map: Vec<bool>,
+    pub primitive_clip_fb: Framebuffer,
     pub stats: RenderStats,
 }
 
@@ -471,6 +566,7 @@ impl CpuRenderer {
             active_search_index: None,
             scratch_resolved: Vec::new(),
             scratch_dirty_map: Vec::new(),
+            primitive_clip_fb: Framebuffer::new(1, 1),
             stats: RenderStats::default(),
         }
     }
@@ -787,6 +883,8 @@ impl CpuRenderer {
             self.active_search_matches.shrink_to_fit();
         }
         self.framebuffer.release_memory();
+        self.primitive_clip_fb.resize(1, 1);
+        self.primitive_clip_fb.release_memory();
         self.prev_csd_hash = 0;
         self.last_target_ptr = 0;
     }
@@ -946,18 +1044,32 @@ impl CpuRenderer {
         }
     }
 
+    #[inline]
+    pub fn set_pane_smooth_scroll(
+        &mut self,
+        pane_id: PaneId,
+        visual_scroll_offset: usize,
+        visual_subpixel_y: i32,
+    ) {
+        self.pane_states
+            .entry(pane_id)
+            .or_default()
+            .pending_visual_scroll = Some((visual_scroll_offset, visual_subpixel_y));
+    }
+
     #[inline(always)]
     fn get_row_cursor_and_selection(
         pane: &CpuPaneRenderData,
-        y: usize,
+        y_signed: isize,
+        scroll_offset: usize,
         is_focused: bool,
         history_len: usize,
         sel_bounds: ((usize, usize), (usize, usize)),
     ) -> RowLayoutInfo {
         let grid = pane.grid;
-        let abs_y = y + history_len;
-        let (is_row_valid, abs_row) = if abs_y >= grid.scroll_offset {
-            (true, abs_y - grid.scroll_offset)
+        let abs_y = y_signed + history_len as isize;
+        let (is_row_valid, abs_row) = if abs_y >= scroll_offset as isize {
+            (true, (abs_y - scroll_offset as isize) as usize)
         } else {
             (false, 0)
         };
@@ -1077,8 +1189,20 @@ impl CpuRenderer {
                 effective_dim
             };
 
+            let cell_h = pane.rect.cell_height.round().max(1.0) as u32;
+            let (eff_scroll, raw_sub) = state
+                .pending_visual_scroll
+                .unwrap_or((grid.scroll_offset, 0));
+            let sub = raw_sub.clamp(0, cell_h.saturating_sub(1) as i32);
+            let cur_vis_px = (eff_scroll
+                .saturating_mul(cell_h as usize)
+                .saturating_add(sub as usize))
+            .min(i32::MAX as usize) as i32;
+            let scroll_changed = cur_vis_px != state.last_visual_scroll_px
+                || state.last_cell_height != cell_h;
+
             let pane_layout_changed = state.last_rect != Some(pane.rect)
-                || state.last_scroll_offset != grid.scroll_offset
+                || scroll_changed
                 || state.last_is_active != pane.is_active
                 || state.last_is_focused != is_focused
                 || (state.last_dim - pane_effective_dim).abs() > 0.001
@@ -1200,15 +1324,34 @@ impl CpuRenderer {
         let key = GlyphKey::with_overflow(ch, false, false, false, false);
         if let Some(glyph_ref) = self.tab_glyph_cache.get_or_rasterize(key) {
             let mask = self.tab_glyph_cache.atlas.get_alpha(&glyph_ref);
-            blit_alpha_glyph(
-                &mut self.framebuffer,
-                x,
-                y,
-                mask,
-                glyph_ref.width,
-                glyph_ref.height,
-                fg,
-            );
+            let lb = glyph_ref.left_bleed as u32;
+            if lb == 0 {
+                blit_alpha_glyph(
+                    &mut self.framebuffer,
+                    x,
+                    y,
+                    mask,
+                    glyph_ref.width,
+                    glyph_ref.height,
+                    fg,
+                );
+            } else {
+                let raw_x = x as i32 - lb as i32;
+                let dst_x = raw_x.max(0) as u32;
+                let src_x = (dst_x as i32 - raw_x) as u32;
+                blit_alpha_glyph_slice_clipped(
+                    &mut self.framebuffer,
+                    dst_x,
+                    y,
+                    mask,
+                    glyph_ref.width,
+                    glyph_ref.height,
+                    src_x,
+                    fg,
+                    u32::MAX,
+                    u32::MAX,
+                );
+            }
         }
     }
 
@@ -2229,33 +2372,107 @@ impl CpuRenderer {
         };
 
         let state = self.pane_states.entry(pane.pane_id).or_default();
+        let (effective_scroll_offset, raw_subpixel_y) = state
+            .pending_visual_scroll
+            .take()
+            .unwrap_or((grid.scroll_offset, 0));
+        let subpixel_y = raw_subpixel_y.clamp(0, cell_h.saturating_sub(1) as i32);
+        let has_subpixel = subpixel_y > 0;
+        let current_visual_scroll_px = (effective_scroll_offset
+            .saturating_mul(cell_h as usize)
+            .saturating_add(subpixel_y as usize))
+        .min(i32::MAX as usize) as i32;
+
+        let current_cursor_info =
+            if pane.is_active && pane.cursor_visible && effective_scroll_offset == 0 && subpixel_y == 0 {
+                Some((
+                    pane.display_cursor_x,
+                    pane.cursor_shape,
+                    grid.cursor.y,
+                    is_focused,
+                ))
+            } else {
+                None
+            };
+
         let pane_layout_changed = state.last_rect != Some(pane.rect)
-            || state.last_scroll_offset != grid.scroll_offset
             || state.last_is_active != pane.is_active
             || state.last_is_focused != is_focused
             || (state.last_dim - pane_effective_dim).abs() > 0.001
             || (state.last_font_size - font_size).abs() > 0.01;
 
-        let pane_full_redraw =
-            self.damage.full_redraw || grid.damage.full_redraw || pane_layout_changed;
+        let px_offset = (pane.rect.x + pane.rect.padding_x).round() as u32;
+        let py_offset = (pane.rect.y + pane.rect.padding_y).round() as u32;
+        let text_h = ((grid_h as u32).saturating_mul(cell_h)).min(max_y.saturating_sub(py_offset));
+        let text_clip_y_min = py_offset as i32;
+        let text_clip_y_max = py_offset.saturating_add(text_h) as i32;
+
+        let scroll_delta_px = current_visual_scroll_px.saturating_sub(state.last_visual_scroll_px);
+        let scroll_changed = scroll_delta_px != 0 || state.last_cell_height != cell_h;
+
+        let can_smooth_scroll_fast = !self.damage.full_redraw
+            && !grid.damage.full_redraw
+            && !grid.damage.has_damage()
+            && !self.damage.has_damage()
+            && !pane_layout_changed
+            && scroll_delta_px != 0
+            && state.last_cell_height == cell_h
+            && state.last_cursor_info == current_cursor_info
+            && state.last_selection_bounds == selection_bounds
+            && text_h > 0
+            && scroll_delta_px.unsigned_abs() < text_h
+            && tile_x < max_x;
+
+        let pane_full_redraw = self.damage.full_redraw
+            || grid.damage.full_redraw
+            || pane_layout_changed
+            || (scroll_changed && !can_smooth_scroll_fast);
+
         let already_cleared = self.damage.full_redraw && default_pane_bg == self.palette.default_bg;
         if pane_full_redraw && !already_cleared {
             self.framebuffer
                 .fill_span(tile_x, tile_y, tile_w, tile_h, default_pane_bg);
         }
 
-        if state.row_states.len() != grid_h {
-            state.row_states.resize(grid_h, CpuRowState::default());
+        let row_count = if has_subpixel { grid_h + 1 } else { grid_h };
+        if state.row_states.len() != row_count {
+            state.row_states.resize(row_count, CpuRowState::default());
         }
-
-        let px_offset = (pane.rect.x + pane.rect.padding_x).round() as u32;
-        let py_offset = (pane.rect.y + pane.rect.padding_y).round() as u32;
 
         let mut pane_min_y = u32::MAX;
         let mut pane_max_y = 0u32;
 
+        let (render_clip_y_min, render_clip_y_max) = if can_smooth_scroll_fast {
+            self.framebuffer.scroll_rect_vertical(
+                tile_x,
+                py_offset,
+                max_x.saturating_sub(tile_x),
+                text_h,
+                scroll_delta_px,
+                default_pane_bg,
+            );
+            pane_min_y = py_offset;
+            pane_max_y = text_clip_y_max as u32;
+            if scroll_delta_px > 0 {
+                (
+                    text_clip_y_min,
+                    (text_clip_y_min + scroll_delta_px).min(text_clip_y_max),
+                )
+            } else {
+                (
+                    (text_clip_y_max + scroll_delta_px).max(text_clip_y_min),
+                    text_clip_y_max,
+                )
+            }
+        } else {
+            (text_clip_y_min, text_clip_y_max)
+        };
+
         // Task 16: 1-line scroll fast path via copy_within
         let can_scroll_optimize = !pane_full_redraw
+            && !can_smooth_scroll_fast
+            && !has_subpixel
+            && effective_scroll_offset == 0
             && grid.damage.scrolled_lines == 1
             && grid.scroll_offset == 0
             && !grid.selection.active
@@ -2309,48 +2526,51 @@ impl CpuRenderer {
             flags: CellFlags::empty(),
         };
 
-        let current_cursor_info =
-            if pane.is_active && pane.cursor_visible && grid.scroll_offset == 0 {
-                Some((
-                    pane.display_cursor_x,
-                    pane.cursor_shape,
-                    grid.cursor.y,
-                    is_focused,
-                ))
-            } else {
-                None
-            };
-
-        // Task 6 & Task 8: Build list of dirty row indices instead of scanning 0..grid_h
+        // Task 6 & Task 8: Build list of dirty virtual row indices instead of scanning all rows
         let mut dirty_rows: smallvec::SmallVec<[usize; 64]> = smallvec::SmallVec::new();
         if pane_full_redraw {
-            for y in 0..grid_h {
-                dirty_rows.push(y);
+            for vr in 0..row_count {
+                dirty_rows.push(vr);
+            }
+        } else if can_smooth_scroll_fast {
+            for vr in 0..row_count {
+                let r_signed: isize = if has_subpixel {
+                    vr as isize - 1
+                } else {
+                    vr as isize
+                };
+                let row_py = (py_offset as i32) + (r_signed as i32) * (cell_h as i32) + subpixel_y;
+                if row_py + (cell_h as i32) > render_clip_y_min && row_py < render_clip_y_max {
+                    dirty_rows.push(vr);
+                }
             }
         } else {
-            let mut is_dirty = [false; 256];
-            let dirty_map: &mut [bool] = if grid_h <= 256 {
-                &mut is_dirty[..grid_h]
+            let mut is_dirty = [false; 257];
+            let dirty_map: &mut [bool] = if row_count <= 257 {
+                &mut is_dirty[..row_count]
             } else {
-                if self.scratch_dirty_map.len() < grid_h {
-                    self.scratch_dirty_map.resize(grid_h, false);
+                if self.scratch_dirty_map.len() < row_count {
+                    self.scratch_dirty_map.resize(row_count, false);
                 }
-                let slice = &mut self.scratch_dirty_map[..grid_h];
+                let slice = &mut self.scratch_dirty_map[..row_count];
                 slice.fill(false);
                 slice
             };
 
-            let mut mark_damage = |dirty_indices: &[usize], dirty_rows: &[bool]| {
+            let vr_offset = usize::from(has_subpixel);
+            let mut mark_damage = |dirty_indices: &[usize], d_rows: &[bool]| {
                 if !dirty_indices.is_empty() {
                     for &r in dirty_indices {
-                        if r < grid_h {
-                            dirty_map[r] = true;
+                        let vr = r + vr_offset;
+                        if vr < row_count {
+                            dirty_map[vr] = true;
                         }
                     }
                 } else {
-                    for (idx, &is_d) in dirty_rows.iter().enumerate() {
-                        if is_d && idx < grid_h {
-                            dirty_map[idx] = true;
+                    for (idx, &is_d) in d_rows.iter().enumerate() {
+                        let vr = idx + vr_offset;
+                        if is_d && vr < row_count {
+                            dirty_map[vr] = true;
                         }
                     }
                 }
@@ -2358,29 +2578,33 @@ impl CpuRenderer {
             mark_damage(grid.damage.dirty_indices(), &grid.damage.dirty_rows);
             mark_damage(self.damage.dirty_indices(), &self.damage.dirty_rows);
             if can_scroll_optimize {
-                if grid_h > 0 {
-                    dirty_map[grid_h - 1] = true;
+                if grid_h > 0 && (grid_h - 1 + vr_offset) < row_count {
+                    dirty_map[grid_h - 1 + vr_offset] = true;
                 }
-                if grid.cursor.y < grid_h {
-                    dirty_map[grid.cursor.y] = true;
+                if grid.cursor.y + vr_offset < row_count {
+                    dirty_map[grid.cursor.y + vr_offset] = true;
                 }
             }
             if state.last_cursor_info != current_cursor_info {
                 if let Some((_, _, old_y, _)) = state.last_cursor_info {
-                    if old_y < grid_h {
-                        dirty_map[old_y] = true;
+                    if old_y + vr_offset < row_count {
+                        dirty_map[old_y + vr_offset] = true;
                     }
                 }
                 if let Some((_, _, new_y, _)) = current_cursor_info {
-                    if new_y < grid_h {
-                        dirty_map[new_y] = true;
+                    if new_y + vr_offset < row_count {
+                        dirty_map[new_y + vr_offset] = true;
                     }
                 }
             }
             if state.last_selection_bounds != selection_bounds {
-                let vis_min = history_len.saturating_sub(grid.scroll_offset);
-                let vis_max =
-                    (history_len + grid_h.saturating_sub(1)).saturating_sub(grid.scroll_offset);
+                let vis_min = if has_subpixel {
+                    history_len.saturating_sub(effective_scroll_offset + 1)
+                } else {
+                    history_len.saturating_sub(effective_scroll_offset)
+                };
+                let vis_max = (history_len + grid_h.saturating_sub(1))
+                    .saturating_sub(effective_scroll_offset);
                 Self::mark_selection_diff_rows(
                     dirty_map,
                     state.last_selection_bounds,
@@ -2390,32 +2614,34 @@ impl CpuRenderer {
                 );
             }
             if blink_changed {
-                for y in 0..grid_h {
-                    if !dirty_map[y] {
+                for vr in 0..row_count {
+                    if !dirty_map[vr] {
+                        let r_signed = if has_subpixel {
+                            vr as isize - 1
+                        } else {
+                            vr as isize
+                        };
                         let has_blink = grid
-                            .active_display_row_slice(y)
-                            .map(|cells| cells.iter().any(|c| c.flags.contains(CellFlags::BLINK)))
-                            .unwrap_or_else(|| {
-                                grid.with_display_row_slice(y, |cells| {
-                                    cells.iter().any(|c| c.flags.contains(CellFlags::BLINK))
-                                })
-                                .unwrap_or(false)
-                            });
+                            .with_display_row_slice_signed(r_signed, effective_scroll_offset, |cells| {
+                                cells.iter().any(|c| c.flags.contains(CellFlags::BLINK))
+                            })
+                            .unwrap_or(false);
                         if has_blink {
-                            dirty_map[y] = true;
+                            dirty_map[vr] = true;
                         }
                     }
                 }
             }
 
-            for y in 0..grid_h {
-                if dirty_map[y] {
-                    dirty_rows.push(y);
+            for (vr, &d) in dirty_map.iter().enumerate() {
+                if d {
+                    dirty_rows.push(vr);
                 }
             }
         }
 
         let fb = &mut self.framebuffer;
+        let prim_fb = &mut self.primitive_clip_fb;
         let palette = &self.palette;
         let scratch_resolved = &mut self.scratch_resolved;
         let glyph_cache = if is_default_font {
@@ -2435,28 +2661,40 @@ impl CpuRenderer {
             surface_kind: SurfaceKind::Normal,
         }; 512];
 
-        for &y in &dirty_rows {
+        for &vr in &dirty_rows {
+            let r_signed: isize = if has_subpixel {
+                vr as isize - 1
+            } else {
+                vr as isize
+            };
             let row_info = Self::get_row_cursor_and_selection(
                 pane,
-                y,
+                r_signed,
+                effective_scroll_offset,
                 is_focused,
                 history_len,
                 selection_bounds,
             );
 
-            state.row_states[y].last_cursor = row_info.current_cursor;
-            state.row_states[y].last_selection_range = row_info.current_selection;
+            state.row_states[vr].last_cursor = row_info.current_cursor;
+            state.row_states[vr].last_selection_range = row_info.current_selection;
 
-            let py = py_offset.saturating_add((y as u32).saturating_mul(cell_h));
-            if py >= max_y {
-                break;
+            let row_py = (py_offset as i32) + (r_signed as i32) * (cell_h as i32) + subpixel_y;
+            let vis_y_min = row_py.max(render_clip_y_min);
+            let vis_y_max = (row_py + cell_h as i32).min(render_clip_y_max);
+            if vis_y_max <= vis_y_min {
+                continue;
             }
-            let row_end_y = py.saturating_add(cell_h).min(max_y);
-            pane_min_y = pane_min_y.min(py);
-            pane_max_y = pane_max_y.max(row_end_y);
+            let draw_py = vis_y_min as u32;
+            let vis_h = (vis_y_max - vis_y_min) as u32;
+            let src_y_off = (vis_y_min - row_py) as u32;
+            let is_vertically_clipped = vis_y_min > row_py || vis_y_max < row_py + cell_h as i32;
 
-            if !pane_full_redraw {
-                fb.fill_span(tile_x, py, tile_w, cell_h, default_pane_bg);
+            pane_min_y = pane_min_y.min(draw_py);
+            pane_max_y = pane_max_y.max(vis_y_max as u32);
+
+            if !pane_full_redraw && !can_smooth_scroll_fast {
+                fb.fill_span(tile_x, draw_py, tile_w, vis_h, default_pane_bg);
             }
 
             let resolved: &mut [ResolvedCell] = if grid_w <= 512 {
@@ -2468,7 +2706,7 @@ impl CpuRenderer {
             let mut has_custom_bg = false;
             let mut is_blank_row = false;
 
-            grid.with_display_row_slice(y, |row_cells| {
+            grid.with_display_row_slice_signed(r_signed, effective_scroll_offset, |row_cells| {
                 // Task 5: Fast path for completely blank dirty row
                 let is_cursor_row = pane.is_active
                     && pane.cursor_visible
@@ -2661,7 +2899,7 @@ impl CpuRenderer {
                                 let span_w = (((end_col - start_col) as u32) * cell_w)
                                     .min(max_x.saturating_sub(span_px));
                                 if span_w > 0 && span_px < max_x {
-                                    fb.fill_span(span_px, py, span_w, cell_h, bg);
+                                    fb.fill_span(span_px, draw_py, span_w, vis_h, bg);
                                 }
                             }
                         };
@@ -2732,7 +2970,7 @@ impl CpuRenderer {
                     let is_wide = res.flags.contains(CellFlags::WIDE);
                     let target_w = if is_wide { cell_w * 2 } else { cell_w };
                     let clip_w = max_x.saturating_sub(px);
-                    let clip_h = max_y.saturating_sub(py);
+                    let clip_h = vis_h;
 
                     if !skip_fg && cell.character != ' ' && clip_w > 0 && clip_h > 0 {
                         let has_deco = cell.underline_color.is_some()
@@ -2791,26 +3029,21 @@ impl CpuRenderer {
                             }
 
                             let span_w = ((span_count as u32) * cell_w).min(clip_w);
-                            match cell.character {
-                                '█' => {
-                                    fb.fill_span(px, py, span_w, cell_h.min(clip_h), fg);
-                                }
-                                '▀' => {
-                                    let h = (cell_h / 2).min(clip_h);
-                                    fb.fill_span(px, py, span_w, h, fg);
-                                }
+                            let (block_y, block_h) = match cell.character {
+                                '█' => (row_py, cell_h),
+                                '▀' => (row_py, cell_h / 2),
                                 '\u{2581}'..='\u{2587}' => {
                                     let frac = (cell.character as u32 - 0x2580) as f32 / 8.0;
                                     let h = ((cell_h as f32 * frac).round() as u32).max(1);
-                                    let y = py.saturating_add(cell_h.saturating_sub(h));
-                                    let h_clip = max_y.saturating_sub(y);
-                                    fb.fill_span(px, y, span_w, h.min(h_clip), fg);
+                                    (row_py.saturating_add(cell_h.saturating_sub(h) as i32), h)
                                 }
-                                '▔' => {
-                                    let h = (cell_h / 8).max(1).min(clip_h);
-                                    fb.fill_span(px, py, span_w, h, fg);
-                                }
+                                '▔' => (row_py, (cell_h / 8).max(1)),
                                 _ => unreachable!(),
+                            };
+                            let b0 = block_y.max(vis_y_min);
+                            let b1 = block_y.saturating_add(block_h as i32).min(vis_y_max);
+                            if b1 > b0 {
+                                fb.fill_span(px, b0 as u32, span_w, (b1 - b0) as u32, fg);
                             }
 
                             col += span_count;
@@ -2818,23 +3051,61 @@ impl CpuRenderer {
                         }
 
                         let prim_w = target_w.min(clip_w);
-                        if !try_render_primitive(
-                            cell.character,
-                            px,
-                            py,
-                            prim_w,
-                            cell_h.min(clip_h),
-                            fg,
-                            fb,
-                        ) {
+                        let prim_rendered = if !is_vertically_clipped {
+                            try_render_primitive(
+                                cell.character,
+                                px,
+                                draw_py,
+                                prim_w,
+                                cell_h.min(clip_h),
+                                fg,
+                                fb,
+                            )
+                        } else if prim_w > 0 && cell_h > 0 {
+                            if prim_fb.width < prim_w || prim_fb.height < cell_h {
+                                prim_fb.resize(prim_w.max(prim_fb.width), cell_h.max(prim_fb.height));
+                            }
+                            prim_fb.fill_span(0, 0, prim_w, cell_h, res.bg);
+                            if try_render_primitive(
+                                cell.character,
+                                0,
+                                0,
+                                prim_w,
+                                cell_h,
+                                fg,
+                                prim_fb,
+                            ) {
+                                for sy_row in 0..vis_h {
+                                    let src_off = ((src_y_off + sy_row) as usize) * prim_fb.stride;
+                                    let dst_off =
+                                        ((draw_py + sy_row) as usize) * fb.stride + (px as usize);
+                                    let copy_w = (prim_w as usize)
+                                        .min(fb.width.saturating_sub(px) as usize);
+                                    if src_off + copy_w <= prim_fb.pixels.len()
+                                        && dst_off + copy_w <= fb.pixels.len()
+                                    {
+                                        fb.pixels[dst_off..dst_off + copy_w]
+                                            .copy_from_slice(&prim_fb.pixels[src_off..src_off + copy_w]);
+                                    }
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !prim_rendered {
                             if let Some(glyph_key) = res.glyph_key {
                                 if let Some(glyph_ref) = glyph_cache.get_or_rasterize(glyph_key) {
-                                    let g_clip_w = if is_wide
+                                    let left_bleed = glyph_ref.left_bleed as u32;
+                                    let can_overhang = is_wide
+                                        || glyph_ref.allow_overhang
                                         || (glyph_ref.width > cell_w as u16
                                             && (glyph_key.allow_overflow
                                                 || col + 1 >= max_col
-                                                || row_cells[col + 1].character == ' '))
-                                    {
+                                                || row_cells[col + 1].character == ' '));
+                                    let g_clip_w = if can_overhang {
                                         clip_w
                                     } else {
                                         cell_w.min(clip_w)
@@ -2842,95 +3113,134 @@ impl CpuRenderer {
                                     if glyph_ref.is_color {
                                         let pixels = glyph_cache.atlas.get_color(&glyph_ref);
                                         if is_opaque {
-                                            blit_color_glyph_clipped_opaque(
+                                            blit_color_glyph_rect_clipped_opaque(
                                                 fb,
                                                 px,
-                                                py,
+                                                draw_py,
                                                 pixels,
                                                 glyph_ref.width,
                                                 glyph_ref.height,
+                                                src_y_off,
                                                 g_clip_w,
                                                 clip_h,
                                             );
                                         } else {
-                                            blit_color_glyph_clipped(
+                                            blit_color_glyph_rect_clipped(
                                                 fb,
                                                 px,
-                                                py,
+                                                draw_py,
                                                 pixels,
                                                 glyph_ref.width,
                                                 glyph_ref.height,
+                                                src_y_off,
+                                                g_clip_w,
+                                                clip_h,
+                                            );
+                                        }
+                                    } else if left_bleed == 0
+                                        && ((glyph_ref.width as u32) <= cell_w || !can_overhang)
+                                    {
+                                        let mask = glyph_cache.atlas.get_alpha(&glyph_ref);
+                                        if is_opaque {
+                                            blit_alpha_glyph_rect_clipped_opaque(
+                                                fb,
+                                                px,
+                                                draw_py,
+                                                mask,
+                                                glyph_ref.width,
+                                                glyph_ref.height,
+                                                0,
+                                                src_y_off,
+                                                fg,
+                                                g_clip_w,
+                                                clip_h,
+                                            );
+                                        } else {
+                                            blit_alpha_glyph_rect_clipped(
+                                                fb,
+                                                px,
+                                                draw_py,
+                                                mask,
+                                                glyph_ref.width,
+                                                glyph_ref.height,
+                                                0,
+                                                src_y_off,
+                                                fg,
                                                 g_clip_w,
                                                 clip_h,
                                             );
                                         }
                                     } else {
                                         let mask = glyph_cache.atlas.get_alpha(&glyph_ref);
-                                        let split_for_surface = (glyph_ref.width as u32) > cell_w
-                                            && g_clip_w > cell_w
-                                            && col + 1 < grid_w
-                                            && res.surface_kind != resolved[col + 1].surface_kind;
-
-                                        if split_for_surface {
-                                            let next_res = &resolved[col + 1];
-                                            let right_fg =
-                                                if next_res.surface_kind != SurfaceKind::Normal {
-                                                    next_res.fg
-                                                } else if res.surface_kind
-                                                    == SurfaceKind::BlockCursor
-                                                {
-                                                    block_cursor_base_fg
-                                                } else {
-                                                    palette
-                                                        .resolve_cell_colors_pane(
-                                                            cell,
-                                                            false,
-                                                            pane.bold_is_bright,
-                                                            pane_effective_dim,
-                                                            pane.theme,
-                                                            default_pane_bg,
-                                                        )
-                                                        .0
-                                                };
-                                            blit_alpha_glyph_pair(
-                                                fb,
-                                                px,
-                                                py,
-                                                cell_w,
-                                                mask,
-                                                glyph_ref.width,
-                                                glyph_ref.height,
-                                                fg,
-                                                right_fg,
-                                                g_clip_w,
-                                                clip_h,
-                                                is_opaque,
-                                            );
-                                        } else if is_opaque {
-                                            blit_alpha_glyph_clipped_opaque(
-                                                fb,
-                                                px,
-                                                py,
-                                                mask,
-                                                glyph_ref.width,
-                                                glyph_ref.height,
-                                                fg,
-                                                g_clip_w,
-                                                clip_h,
-                                            );
+                                        let raw_draw_x = px as i32 - left_bleed as i32;
+                                        let dst_x = raw_draw_x.max(tile_x as i32) as u32;
+                                        let src_start_x = (dst_x as i32 - raw_draw_x) as u32;
+                                        let raw_end_x = raw_draw_x + glyph_ref.width as i32;
+                                        let effective_max_x = if can_overhang {
+                                            max_x
                                         } else {
-                                            blit_alpha_glyph_clipped(
-                                                fb,
-                                                px,
-                                                py,
-                                                mask,
-                                                glyph_ref.width,
-                                                glyph_ref.height,
-                                                fg,
-                                                g_clip_w,
-                                                clip_h,
-                                            );
-                                        }
+                                            max_x.min(px.saturating_add(cell_w))
+                                        };
+
+                                        let resolve_overhang_fg = |neighbor_res: &ResolvedCell| -> u32 {
+                                            if neighbor_res.surface_kind != SurfaceKind::Normal {
+                                                neighbor_res.fg
+                                            } else if res.surface_kind == SurfaceKind::BlockCursor {
+                                                block_cursor_base_fg
+                                            } else {
+                                                palette
+                                                    .resolve_cell_colors_pane(
+                                                        cell,
+                                                        false,
+                                                        pane.bold_is_bright,
+                                                        pane_effective_dim,
+                                                        pane.theme,
+                                                        default_pane_bg,
+                                                    )
+                                                    .0
+                                            }
+                                        };
+
+                                        let left_fg = if dst_x < px
+                                            && col > 0
+                                            && res.surface_kind != resolved[col - 1].surface_kind
+                                        {
+                                            Some(resolve_overhang_fg(&resolved[col - 1]))
+                                        } else {
+                                            None
+                                        };
+
+                                        let cell_end_x = px.saturating_add(cell_w);
+                                        let right_fg = if can_overhang
+                                            && raw_end_x > cell_end_x as i32
+                                            && cell_end_x < effective_max_x
+                                            && col + 1 < grid_w
+                                            && res.surface_kind != resolved[col + 1].surface_kind
+                                        {
+                                            Some(resolve_overhang_fg(&resolved[col + 1]))
+                                        } else {
+                                            None
+                                        };
+
+                                        blit_alpha_glyph_with_overhang(
+                                            fb,
+                                            dst_x,
+                                            px,
+                                            draw_py,
+                                            cell_w,
+                                            mask,
+                                            glyph_ref.width,
+                                            glyph_ref.height,
+                                            src_start_x,
+                                            src_y_off,
+                                            left_bleed,
+                                            fg,
+                                            left_fg,
+                                            right_fg,
+                                            effective_max_x,
+                                            clip_h,
+                                            is_opaque,
+                                        );
                                     }
                                 }
                             }
@@ -2946,17 +3256,40 @@ impl CpuRenderer {
 
                     let deco_w = target_w.min(clip_w);
                     if deco_w > 0 {
-                        if res.flags.contains(CellFlags::UNDERLINE) {
-                            draw_underline(fb, px, py, deco_w, cell_h, ul_color);
-                        }
-                        if res.flags.contains(CellFlags::DOUBLE_UNDERLINE) {
-                            draw_double_underline(fb, px, py, deco_w, cell_h, ul_color);
-                        }
-                        if res.flags.contains(CellFlags::CURLY_UNDERLINE) {
-                            draw_curly_underline(fb, px, py, deco_w, cell_h, ul_color);
-                        }
-                        if res.flags.contains(CellFlags::STRIKE) {
-                            draw_strike(fb, px, py, deco_w, cell_h, ul_color);
+                        if !is_vertically_clipped {
+                            if res.flags.contains(CellFlags::UNDERLINE) {
+                                draw_underline(fb, px, draw_py, deco_w, cell_h, ul_color);
+                            }
+                            if res.flags.contains(CellFlags::DOUBLE_UNDERLINE) {
+                                draw_double_underline(fb, px, draw_py, deco_w, cell_h, ul_color);
+                            }
+                            if res.flags.contains(CellFlags::CURLY_UNDERLINE) {
+                                draw_curly_underline(fb, px, draw_py, deco_w, cell_h, ul_color);
+                            }
+                            if res.flags.contains(CellFlags::STRIKE) {
+                                draw_strike(fb, px, draw_py, deco_w, cell_h, ul_color);
+                            }
+                        } else {
+                            if res.flags.contains(CellFlags::UNDERLINE) {
+                                draw_underline_clipped(
+                                    fb, px, row_py, deco_w, cell_h, ul_color, vis_y_min, vis_y_max,
+                                );
+                            }
+                            if res.flags.contains(CellFlags::DOUBLE_UNDERLINE) {
+                                draw_double_underline_clipped(
+                                    fb, px, row_py, deco_w, cell_h, ul_color, vis_y_min, vis_y_max,
+                                );
+                            }
+                            if res.flags.contains(CellFlags::CURLY_UNDERLINE) {
+                                draw_curly_underline_clipped(
+                                    fb, px, row_py, deco_w, cell_h, ul_color, vis_y_min, vis_y_max,
+                                );
+                            }
+                            if res.flags.contains(CellFlags::STRIKE) {
+                                draw_strike_clipped(
+                                    fb, px, row_py, deco_w, cell_h, ul_color, vis_y_min, vis_y_max,
+                                );
+                            }
                         }
                     }
 
@@ -2973,7 +3306,6 @@ impl CpuRenderer {
                 && (!is_focused || cursor_shape != CursorShape::Block)
             {
                 let cursor_px = px_offset.saturating_add((cursor_x as u32).saturating_mul(cell_w));
-                let cursor_py = py_offset.saturating_add((y as u32).saturating_mul(cell_h));
 
                 let cursor_color = if cursor_x < grid_w {
                     resolved[cursor_x].fg
@@ -2981,24 +3313,39 @@ impl CpuRenderer {
                     palette.default_fg
                 };
 
-                if cursor_px.saturating_add(cell_w) <= max_x
-                    && cursor_py.saturating_add(cell_h) <= max_y
-                {
-                    draw_cursor(
-                        fb,
-                        cursor_px,
-                        cursor_py,
-                        cell_w,
-                        cell_h,
-                        cursor_shape,
-                        is_focused && pane.is_active,
-                        cursor_color,
-                    );
+                if cursor_px.saturating_add(cell_w) <= max_x {
+                    if !is_vertically_clipped {
+                        draw_cursor(
+                            fb,
+                            cursor_px,
+                            draw_py,
+                            cell_w,
+                            cell_h,
+                            cursor_shape,
+                            is_focused && pane.is_active,
+                            cursor_color,
+                        );
+                    } else {
+                        draw_cursor_clipped(
+                            fb,
+                            cursor_px,
+                            row_py,
+                            cell_w,
+                            cell_h,
+                            cursor_shape,
+                            is_focused && pane.is_active,
+                            cursor_color,
+                            vis_y_min,
+                            vis_y_max,
+                        );
+                    }
                 }
             }
         }
 
         state.last_scroll_offset = grid.scroll_offset;
+        state.last_visual_scroll_px = current_visual_scroll_px;
+        state.last_cell_height = cell_h;
         state.last_rect = Some(pane.rect);
         state.last_is_active = pane.is_active;
         state.last_is_focused = is_focused;

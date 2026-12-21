@@ -176,6 +176,7 @@ pub struct WindowState {
     pub mouse_y: f64,
     pub scroll_multiplier: f64,
     pub scroll_accumulator: f64,
+    pub smooth_scroll_enabled: bool,
     pub fps_limit: Option<u32>,
     pub last_frame_instant: std::time::Instant,
     pub last_input_instant: std::time::Instant,
@@ -278,6 +279,7 @@ impl WindowState {
             mouse_y: 0.0,
             scroll_multiplier: 1.0,
             scroll_accumulator: 0.0,
+            smooth_scroll_enabled: true,
             fps_limit: Some(60),
             last_frame_instant: now,
             last_input_instant: now,
@@ -347,6 +349,47 @@ impl WindowState {
             search: crate::screen::search::SearchState::new(),
             confirm_exit_dialog: None,
             should_close: false,
+        }
+    }
+
+    /// Advances smooth scroll animation for active panes when discrete wheel lag is non-zero.
+    /// Returns the next frame wake instant only while actively animating (zero idle CPU).
+    pub fn tick_smooth_scroll(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if self.tabs.is_empty() || !self.smooth_scroll_enabled {
+            return None;
+        }
+        let mut animating = false;
+        let active_tab = &mut self.tabs[self.active_tab_index];
+        for pane in active_tab.tree.panes_mut() {
+            let ss = &mut pane.smooth_scroll;
+            if ss.anim_offset_px.abs() <= 0.35 {
+                if ss.anim_offset_px != 0.0 || ss.last_tick.is_some() {
+                    ss.anim_offset_px = 0.0;
+                    ss.last_tick = None;
+                    self.needs_redraw = true;
+                }
+                continue;
+            }
+            let dt = ss
+                .last_tick
+                .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                .unwrap_or(0.016)
+                .clamp(0.001, 0.05);
+            ss.last_tick = Some(now);
+            let decay = (-dt / 0.055).exp();
+            ss.anim_offset_px *= decay;
+            if ss.anim_offset_px.abs() <= 0.35 {
+                ss.anim_offset_px = 0.0;
+                ss.last_tick = None;
+            } else {
+                animating = true;
+            }
+            self.needs_redraw = true;
+        }
+        if animating {
+            Some(now + self.frame_duration())
+        } else {
+            None
         }
     }
 
@@ -597,8 +640,12 @@ impl WindowState {
                         let grid_h = grid.height;
 
                         if match_abs_row >= history_len {
-                            if grid.scroll_offset != 0 {
+                            if grid.scroll_offset != 0
+                                || pane.smooth_scroll.subpixel_px != 0.0
+                                || pane.smooth_scroll.anim_offset_px != 0.0
+                            {
                                 grid.scroll_offset = 0;
+                                pane.smooth_scroll.reset();
                                 grid.damage.mark_all();
                                 self.content_dirty = true;
                             }
@@ -616,8 +663,12 @@ impl WindowState {
                                 let target_offset = (history_len.saturating_sub(match_abs_row)
                                     + half_h)
                                     .clamp(0, history_len);
-                                if grid.scroll_offset != target_offset {
+                                if grid.scroll_offset != target_offset
+                                    || pane.smooth_scroll.subpixel_px != 0.0
+                                    || pane.smooth_scroll.anim_offset_px != 0.0
+                                {
                                     grid.scroll_offset = target_offset;
+                                    pane.smooth_scroll.reset();
                                     grid.damage.mark_all();
                                     self.content_dirty = true;
                                 }
@@ -760,10 +811,9 @@ impl WindowState {
         }
         let formatted = self.active_pane().terminal.format_paste(text);
         if self.active_pane().terminal.scroll_on_keystroke {
-            self.active_pane_mut()
-                .terminal
-                .active_grid_mut()
-                .scroll_offset = 0;
+            let ap = self.active_pane_mut();
+            ap.terminal.active_grid_mut().scroll_offset = 0;
+            ap.smooth_scroll.reset();
         }
         self.write_to_active_pane(formatted.into_bytes());
         self.last_key_instant = std::time::Instant::now();
@@ -1792,6 +1842,17 @@ impl WindowState {
             self.is_focused,
         );
 
+        if self.smooth_scroll_enabled {
+            for rect in &pane_rects {
+                if let Some(pane) = active_tab.tree.find_pane(rect.pane_id) {
+                    let cell_h = rect.cell_height.round().max(1.0) as u32;
+                    let (vis_offset, sub_y) = pane.visual_scroll_position(cell_h);
+                    self.renderer
+                        .set_pane_smooth_scroll(pane.id, vis_offset, sub_y);
+                }
+            }
+        }
+
         let effective_dim = if !self.is_focused {
             self.window_dim
         } else {
@@ -2084,6 +2145,7 @@ impl WindowState {
             self.active_separator_color = new_config.pane_active_separator_color().map(String::from);
         }
         self.scroll_multiplier = new_config.scroll_multiplier().unwrap_or(1.0);
+        self.smooth_scroll_enabled = new_config.smooth_scroll();
         self.cursor_blink_enabled = new_config.cursor_blink().unwrap_or(true);
         self.hide_mouse_on_typing = new_config.hide_mouse_on_typing().unwrap_or(true);
 
@@ -2324,6 +2386,7 @@ impl App {
         let win_height = size.height.max(1);
 
         let scroll_multiplier = config.scroll_multiplier().unwrap_or(1.0);
+        let smooth_scroll_enabled = config.smooth_scroll();
         let cursor_blink_enabled = config.cursor_blink().unwrap_or(true);
         let hide_mouse_on_typing = config.hide_mouse_on_typing().unwrap_or(true);
         let fps_limit = config
@@ -2445,6 +2508,7 @@ impl App {
             mouse_y: 0.0,
             scroll_multiplier,
             scroll_accumulator: 0.0,
+            smooth_scroll_enabled,
             fps_limit,
             last_frame_instant: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
@@ -2875,6 +2939,11 @@ impl App {
                     pane.last_activity = std::time::Instant::now();
                     tab.last_activity = pane.last_activity;
                     pane.terminal.feed(&data);
+                    if pane.terminal.active_grid().scroll_offset == 0
+                        && pane.terminal.active_grid().damage.scrolled_lines > 0
+                    {
+                        pane.smooth_scroll.reset();
+                    }
                     let _ = pane.flush_outgoing();
                     if !pane.terminal.outgoing.is_empty() {
                         let unwritten = std::mem::take(&mut pane.terminal.outgoing);
@@ -3151,6 +3220,9 @@ impl App {
                         PlatformEvent::MouseWheel { delta_y } => {
                             ws.handle_mouse_wheel(delta_y, self.modifiers);
                         }
+                        PlatformEvent::TouchpadScroll { delta_px } => {
+                            ws.handle_touchpad_scroll(delta_px, self.modifiers);
+                        }
                         PlatformEvent::MouseInput { state, button } => {
                             ws.handle_mouse_input(state, button, self.modifiers);
                         }
@@ -3292,6 +3364,11 @@ impl App {
                         Some(min_next_wake.map_or(autoscroll_wake, |t| t.min(autoscroll_wake)));
                 }
 
+                if let Some(smooth_wake) = ws.tick_smooth_scroll(now) {
+                    min_next_wake =
+                        Some(min_next_wake.map_or(smooth_wake, |t| t.min(smooth_wake)));
+                }
+
                 if ws.needs_redraw {
                     if let Some(active_tab) = ws.tabs.get_mut(ws.active_tab_index)
                         && active_tab
@@ -3314,12 +3391,18 @@ impl App {
 
                     let next_frame = ws.last_frame_instant + frame_duration;
                     let pacing_blocked = !immediate_echo && ws.window.is_frame_pacing_blocked();
+                    let wayland_vsync_ready = matches!(
+                        ws.window,
+                        crate::window::PlatformWindow::Wayland(_)
+                    ) && ws.config.fps_limit().is_none()
+                        && !pacing_blocked;
 
-                    if !pacing_blocked && (immediate_echo || now >= next_frame) {
+                    if !pacing_blocked && (immediate_echo || wayland_vsync_ready || now >= next_frame)
+                    {
                         ws.draw();
                         ws.needs_redraw = false;
                         ws.pending_key_echo_draw = false;
-                        if immediate_echo {
+                        if immediate_echo || wayland_vsync_ready {
                             ws.last_frame_instant = now;
                         } else if now.duration_since(ws.last_frame_instant) > frame_duration * 2 {
                             ws.last_frame_instant = now;

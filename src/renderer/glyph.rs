@@ -720,6 +720,12 @@ impl GlyphCache {
         let is_overflow_sym = !key.wide
             && key.allow_overflow
             && crate::font::loader::is_overflow_symbol(base_codepoint);
+        let is_std_text = !is_nerd_or_pua
+            && !key.wide
+            && !is_pw_sep
+            && !is_box
+            && !is_braille
+            && !is_overflow_sym;
 
         let mut glyph_w = 0.0f32;
         let mut glyph_h = 0.0f32;
@@ -828,9 +834,10 @@ impl GlyphCache {
                         let bounds = outlined.px_bounds();
                         let gw = bounds.width();
                         let gh = bounds.height();
-                        // Allow overflowing symbol outlines up to 2 cells only when followed by space;
-                        // otherwise constrain to fit cleanly inside 1 cell width without clipping.
-                        let max_w = if is_overflow_sym {
+                        // Allow standard text glyphs (italic/bold-italic overhang) and overflowing
+                        // symbol outlines up to 2 cells without shrinking or clipping; constrain
+                        // non-overflow symbols cleanly to 1 cell width.
+                        let max_w = if is_overflow_sym || is_std_text {
                             base_target_width as f32 * 2.0
                         } else {
                             base_target_width as f32
@@ -935,8 +942,8 @@ impl GlyphCache {
             0
         };
 
-        let (x_offset, y_offset, pad_x) = if the_outlined.is_none() {
-            (0.0, 0.0, 0.0)
+        let (x_offset, y_offset, pad_x, left_bleed) = if the_outlined.is_none() {
+            (0.0, 0.0, 0.0, 0u8)
         } else if (is_nerd_or_pua || key.wide) && !is_pw_sep {
             let target_box_w = if key.wide || !key.allow_overflow {
                 base_target_width as f32
@@ -949,20 +956,20 @@ impl GlyphCache {
             let yo = ((self.cell_height as f32 - glyph_h) / 2.0)
                 .clamp(0.0, (self.cell_height as f32 - glyph_h).max(0.0))
                 .floor();
-            (xo, yo, 0.0)
+            (xo, yo, 0.0, 0u8)
         } else if is_pw_sep {
             let xo = ((base_target_width as f32 - glyph_w) / 2.0)
                 .clamp(0.0, (base_target_width as f32 - glyph_w).max(0.0));
             let yo = ((self.cell_height as f32 - glyph_h) / 2.0)
                 .clamp(0.0, (self.cell_height as f32 - glyph_h).max(0.0));
-            (xo, yo, 0.0)
+            (xo, yo, 0.0, 0u8)
         } else if is_box {
-            (bounds_min_x, self.baseline_y + bounds_min_y, 0.0)
+            (bounds_min_x, self.baseline_y + bounds_min_y, 0.0, 0u8)
         } else if is_braille {
             let px = ((base_target_width as f32 - font_adv) / 2.0).max(0.0);
             let xo = (px + bounds_min_x).max(0.0);
             let yo = (self.baseline_y + bounds_min_y).max(0.0);
-            (xo, yo, px)
+            (xo, yo, px, 0u8)
         } else if is_overflow_sym && glyph_w > base_target_width as f32 {
             let target_box_w = glyph_w.ceil().max(base_target_width as f32);
             let xo = ((target_box_w - glyph_w) / 2.0)
@@ -970,7 +977,21 @@ impl GlyphCache {
                 .floor();
             let yo = (self.baseline_y + bounds_min_y)
                 .clamp(0.0, (self.cell_height as f32 - glyph_h).max(0.0));
-            (xo, yo, 0.0)
+            (xo, yo, 0.0, 0u8)
+        } else if is_std_text {
+            let px = ((base_target_width as f32 - font_adv) / 2.0).max(0.0);
+            let raw_draw_x = (px + bounds_min_x).round() as i32;
+            let lb = if raw_draw_x < 0 {
+                (-raw_draw_x)
+                    .min(base_target_width as i32)
+                    .min(u8::MAX as i32) as u8
+            } else {
+                0
+            };
+            let xo = (raw_draw_x + lb as i32).max(0) as f32;
+            let max_yo = (self.cell_height as f32 - glyph_h).max(0.0).floor();
+            let yo = (self.baseline_y + bounds_min_y).round().clamp(0.0, max_yo);
+            (xo, yo, px + lb as f32, lb)
         } else {
             let px = ((base_target_width as f32 - font_adv) / 2.0).max(0.0);
             let avail_w = (base_target_width + italic_bleed) as f32;
@@ -978,7 +999,7 @@ impl GlyphCache {
             let xo = (px + bounds_min_x).clamp(0.0, max_xo);
             let yo = (self.baseline_y + bounds_min_y)
                 .clamp(0.0, (self.cell_height as f32 - glyph_h).max(0.0));
-            (xo, yo, px)
+            (xo, yo, px, 0u8)
         };
 
         let eff_adv = if font_adv > 0.0 {
@@ -988,9 +1009,9 @@ impl GlyphCache {
         };
 
         let mut max_needed_w = if the_outlined.is_some() {
-            x_offset + glyph_w
+            x_offset + glyph_w.ceil().max(0.0)
         } else {
-            base_target_width as f32
+            base_target_width as f32 + left_bleed as f32
         };
 
         for cm in &combining_marks {
@@ -1014,15 +1035,18 @@ impl GlyphCache {
             1
         };
 
+        let min_w = base_target_width.saturating_add(left_bleed as u32);
         let needed_w = if has_outline {
-            (max_needed_w.ceil() as u32).max(base_target_width)
+            (max_needed_w.ceil() as u32).max(min_w)
         } else {
-            base_target_width
+            min_w
         };
         let target_width = if key.wide {
             base_target_width
         } else if width_mult == 2 {
             (needed_w + italic_bleed).min(base_target_width * 2)
+        } else if is_std_text {
+            needed_w.min(base_target_width * 2 + italic_bleed)
         } else {
             base_target_width + italic_bleed
         };
@@ -1039,6 +1063,8 @@ impl GlyphCache {
                 pad_x,
                 eff_adv,
                 width_mult,
+                left_bleed,
+                is_std_text,
             ))
         }
     }
@@ -1053,6 +1079,8 @@ impl GlyphCache {
                 height: 0,
                 is_color: true,
                 width_mult,
+                left_bleed: 0,
+                allow_overhang: false,
             };
         };
         if w == 0
@@ -1069,6 +1097,8 @@ impl GlyphCache {
                 height: 0,
                 is_color: true,
                 width_mult,
+                left_bleed: 0,
+                allow_overhang: false,
             };
         }
         self.scratch.color_pixels.clear();
@@ -1180,6 +1210,8 @@ impl GlyphCache {
         pad_x: f32,
         eff_adv: f32,
         width_mult: u8,
+        left_bleed: u8,
+        allow_overhang: bool,
     ) -> GlyphRef {
         let Some(needed_alpha) = (target_width as usize).checked_mul(self.cell_height as usize)
         else {
@@ -1189,6 +1221,8 @@ impl GlyphCache {
                 height: 0,
                 is_color: false,
                 width_mult,
+                left_bleed: 0,
+                allow_overhang: false,
             };
         };
         if target_width == 0
@@ -1203,6 +1237,8 @@ impl GlyphCache {
                 height: 0,
                 is_color: false,
                 width_mult,
+                left_bleed: 0,
+                allow_overhang: false,
             };
         }
         self.scratch.alpha_pixels.clear();
@@ -1294,10 +1330,12 @@ impl GlyphCache {
             });
         }
 
-        self.atlas.insert_alpha(
+        self.atlas.insert_alpha_with_meta(
             target_width as u16,
             self.cell_height as u16,
             width_mult,
+            left_bleed,
+            allow_overhang,
             &self.scratch.alpha_pixels,
         )
     }
