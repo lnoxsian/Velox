@@ -16,6 +16,7 @@ pub fn default_config() -> Config {
             scrollback_limit: Some(2000),
             infinite_scrollback: Some(true),
             scroll_multiplier: Some(5.0),
+            smooth_scroll: Some(true),
             fps_limit: None,
             repeat_delay: None,
             repeat_rate: None,

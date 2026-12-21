@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::sync::{self, ConnectionExt as _};
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ColormapAlloc, ConnectionExt as _, CreateWindowAux,
     EventMask, Gravity, VisualClass, WindowClass,
@@ -38,6 +39,235 @@ struct X11DndState {
     selected_target: xproto::Atom,
     last_root_x: i16,
     last_root_y: i16,
+}
+
+const XI_ALL_DEVICES: u16 = 0;
+const XI_ALL_MASTER_DEVICES: u16 = 1;
+
+#[inline]
+fn fp3232_to_f64(fp: xinput::Fp3232) -> f64 {
+    (fp.integral as f64) + (fp.frac as f64) / 4_294_967_296.0
+}
+
+#[inline]
+fn is_touchpad_name(name_bytes: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(name_bytes).to_ascii_lowercase();
+    lower.contains("touchpad")
+        || lower.contains("trackpad")
+        || lower.contains("synaptics")
+        || lower.contains("elan")
+        || lower.contains("bcm5974")
+}
+
+#[inline]
+fn read_valuator_from_mask(
+    valuator_mask: &[u32],
+    axisvalues: &[xinput::Fp3232],
+    valuator_num: u16,
+) -> Option<f64> {
+    let word_idx = (valuator_num / 32) as usize;
+    let bit_idx = valuator_num % 32;
+    let word = *valuator_mask.get(word_idx)?;
+    let bit = 1u32 << bit_idx;
+    if (word & bit) == 0 {
+        return None;
+    }
+    let mut axis_idx = 0usize;
+    for &w in valuator_mask.iter().take(word_idx) {
+        axis_idx += w.count_ones() as usize;
+    }
+    let lower_mask = bit.wrapping_sub(1);
+    axis_idx += (word & lower_mask).count_ones() as usize;
+    axisvalues.get(axis_idx).copied().map(fp3232_to_f64)
+}
+
+#[derive(Debug, Clone)]
+struct Xi2ScrollValuator {
+    number: u16,
+    increment: f64,
+    last_value: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Xi2DeviceScroll {
+    is_touchpad: bool,
+    valuators: Vec<Xi2ScrollValuator>,
+}
+
+#[derive(Debug, Default)]
+struct Xi2ScrollTracker {
+    enabled: bool,
+    devices: ahash::AHashMap<u16, Xi2DeviceScroll>,
+    last_source_id: Option<u16>,
+    last_xi2_scroll_instant: Option<std::time::Instant>,
+}
+
+impl Xi2ScrollTracker {
+    fn parse_classes(
+        classes: &[xinput::DeviceClass],
+        seed_values: bool,
+    ) -> Vec<Xi2ScrollValuator> {
+        let mut valuators = Vec::new();
+        for cls in classes {
+            if let xinput::DeviceClassData::Scroll(sc) = &cls.data
+                && sc.scroll_type == xinput::ScrollType::VERTICAL
+            {
+                let inc = fp3232_to_f64(sc.increment);
+                if inc.is_finite() && inc.abs() > 1e-6 {
+                    let last_value = if seed_values {
+                        classes.iter().find_map(|c| {
+                            if let xinput::DeviceClassData::Valuator(v) = &c.data
+                                && v.number == sc.number
+                            {
+                                let val = fp3232_to_f64(v.value);
+                                if val.is_finite() {
+                                    Some(val)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    valuators.push(Xi2ScrollValuator {
+                        number: sc.number,
+                        increment: inc,
+                        last_value,
+                    });
+                }
+            }
+        }
+        valuators
+    }
+
+    fn init_from_query(&mut self, infos: &[xinput::XIDeviceInfo]) {
+        self.devices.clear();
+        for info in infos {
+            if !info.enabled {
+                continue;
+            }
+            let valuators = Self::parse_classes(&info.classes, true);
+            if !valuators.is_empty() {
+                self.devices.insert(
+                    info.deviceid,
+                    Xi2DeviceScroll {
+                        is_touchpad: is_touchpad_name(&info.name),
+                        valuators,
+                    },
+                );
+            }
+        }
+    }
+
+    fn on_device_changed(&mut self, ev: &xinput::DeviceChangedEvent) {
+        let sid = ev.sourceid;
+        self.last_source_id = Some(sid);
+        let valuators = Self::parse_classes(&ev.classes, true);
+        if valuators.is_empty() {
+            self.last_xi2_scroll_instant = None;
+            return;
+        }
+        let was_touchpad = self
+            .devices
+            .get(&sid)
+            .is_some_and(|d| d.is_touchpad);
+        self.devices.insert(
+            sid,
+            Xi2DeviceScroll {
+                is_touchpad: was_touchpad,
+                valuators,
+            },
+        );
+    }
+
+    fn reset_valuators(&mut self) {
+        for dev in self.devices.values_mut() {
+            for v in &mut dev.valuators {
+                v.last_value = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn should_suppress_core_scroll_button(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(t) = self.last_xi2_scroll_instant
+            && t.elapsed() < std::time::Duration::from_millis(250)
+        {
+            return true;
+        }
+        if let Some(sid) = self.last_source_id
+            && let Some(dev) = self.devices.get(&sid)
+            && !dev.valuators.is_empty()
+        {
+            return true;
+        }
+        false
+    }
+
+    fn on_motion(&mut self, ev: &xinput::MotionEvent, out: &mut VecDeque<PlatformEvent>) {
+        if !self.enabled || ev.valuator_mask.is_empty() || ev.axisvalues.is_empty() {
+            return;
+        }
+        let sid = if ev.sourceid != 0 {
+            ev.sourceid
+        } else {
+            ev.deviceid
+        };
+        let Some(dev) = self.devices.get_mut(&sid) else {
+            return;
+        };
+        self.last_source_id = Some(sid);
+
+        for v in &mut dev.valuators {
+            let Some(val) = read_valuator_from_mask(&ev.valuator_mask, &ev.axisvalues, v.number)
+            else {
+                continue;
+            };
+            let Some(prev) = v.last_value else {
+                v.last_value = Some(val);
+                continue;
+            };
+            v.last_value = Some(val);
+            let delta = val - prev;
+            if !delta.is_finite() || delta == 0.0 {
+                continue;
+            }
+            let notches = -delta / v.increment;
+            if notches.abs() > 50.0 {
+                continue;
+            }
+            self.last_xi2_scroll_instant = Some(std::time::Instant::now());
+            let frac = notches.abs().fract();
+            if frac > 0.001 && frac < 0.999 {
+                dev.is_touchpad = true;
+            }
+            if dev.is_touchpad {
+                let delta_px = (notches * 15.0).clamp(-2000.0, 2000.0) as f32;
+                if delta_px != 0.0 {
+                    out.push_back(PlatformEvent::TouchpadScroll { delta_px });
+                }
+            } else {
+                let steps = notches.round() as i32;
+                if steps != 0 {
+                    let dir = if steps > 0 { 1.0 } else { -1.0 };
+                    for _ in 0..steps.abs().min(50) {
+                        out.push_back(PlatformEvent::MouseWheel { delta_y: dir });
+                    }
+                } else {
+                    let delta_px = (notches * 15.0).clamp(-2000.0, 2000.0) as f32;
+                    if delta_px != 0.0 {
+                        out.push_back(PlatformEvent::TouchpadScroll { delta_px });
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct X11Window {
@@ -105,6 +335,7 @@ pub struct X11Window {
     max_keycode: u8,
     cached_refresh_rate: Option<u32>,
     last_x11_time: Arc<AtomicU32>,
+    xi2_scroll: Xi2ScrollTracker,
     disconnected: bool,
 }
 
@@ -327,6 +558,8 @@ impl X11Window {
             use x11rb::protocol::randr::ConnectionExt as _;
             conn.randr_get_screen_resources_current(root).ok()
         };
+        let xi_version_cookie = conn.xinput_xi_query_version(2, 2).ok();
+        let xi_devices_cookie = conn.xinput_xi_query_device(XI_ALL_DEVICES).ok();
 
         let cursor_handle = cursor_handle_cookie.and_then(|cookie| cookie.reply().ok());
         // Load only the default cursor at startup; secondary cursors lazy-load on first use.
@@ -371,6 +604,35 @@ impl X11Window {
         )?;
 
         conn.create_gc(gc, window_id, &xproto::CreateGCAux::new())?;
+
+        let mut xi2_scroll = Xi2ScrollTracker::default();
+        let xi_ver_reply = xi_version_cookie.and_then(|c| c.reply().ok());
+        let xi_dev_reply = if xi_ver_reply
+            .as_ref()
+            .is_some_and(|v| v.major_version > 2 || (v.major_version == 2 && v.minor_version >= 1))
+        {
+            let xi_mask = xinput::EventMask {
+                deviceid: XI_ALL_MASTER_DEVICES,
+                mask: vec![
+                    xinput::XIEventMask::MOTION
+                        | xinput::XIEventMask::DEVICE_CHANGED
+                        | xinput::XIEventMask::ENTER,
+                ],
+            };
+            if conn.xinput_xi_select_events(window_id, &[xi_mask]).is_ok() {
+                xi2_scroll.enabled = true;
+                xi_devices_cookie.and_then(|c| c.reply().ok())
+            } else {
+                drop(xi_devices_cookie);
+                None
+            }
+        } else {
+            drop(xi_devices_cookie);
+            None
+        };
+        if let Some(dev_reply) = xi_dev_reply {
+            xi2_scroll.init_from_query(&dev_reply.infos);
+        }
 
         // Collect all pipelined intern_atom replies
         let net_wm_name = net_wm_name_cookie.reply()?.atom;
@@ -673,6 +935,7 @@ impl X11Window {
             max_keycode,
             cached_refresh_rate,
             last_x11_time,
+            xi2_scroll,
             disconnected: false,
         })
     }
@@ -1281,12 +1544,18 @@ impl X11Window {
                     });
                 }
                 match ev.detail {
-                    4 => self
-                        .events
-                        .push_back(PlatformEvent::MouseWheel { delta_y: 1.0 }),
-                    5 => self
-                        .events
-                        .push_back(PlatformEvent::MouseWheel { delta_y: -1.0 }),
+                    4 => {
+                        if !self.xi2_scroll.should_suppress_core_scroll_button() {
+                            self.events
+                                .push_back(PlatformEvent::MouseWheel { delta_y: 1.0 });
+                        }
+                    }
+                    5 => {
+                        if !self.xi2_scroll.should_suppress_core_scroll_button() {
+                            self.events
+                                .push_back(PlatformEvent::MouseWheel { delta_y: -1.0 });
+                        }
+                    }
                     1 => self.events.push_back(PlatformEvent::MouseInput {
                         state: ElementState::Pressed,
                         button: MouseButton::Left,
@@ -1345,8 +1614,21 @@ impl X11Window {
                 }
             }
             x11rb::protocol::Event::FocusIn(_) => {
+                self.xi2_scroll.reset_valuators();
                 crate::clipboard::clipboard::register_provider(self.clipboard_provider.clone());
                 self.events.push_back(PlatformEvent::Focused(true));
+            }
+            x11rb::protocol::Event::XinputEnter(_) => {
+                self.xi2_scroll.reset_valuators();
+            }
+            x11rb::protocol::Event::XinputDeviceChanged(ev) => {
+                self.xi2_scroll.on_device_changed(&ev);
+            }
+            x11rb::protocol::Event::XinputMotion(ev) => {
+                if ev.time != 0 {
+                    self.last_x11_time.store(ev.time, Ordering::Release);
+                }
+                self.xi2_scroll.on_motion(&ev, &mut self.events);
             }
             x11rb::protocol::Event::FocusOut(_) => {
                 let old_mods = self.modifiers;
@@ -2338,6 +2620,81 @@ mod tests {
             compute_partial_copy_range(2, 3, 100, 1000, 1000),
             Some((200, 500))
         );
+    }
+
+    #[test]
+    fn test_xi2_scroll_tracker_touchpad_subpixel_and_enter_resync() {
+        let mut tracker = Xi2ScrollTracker::default();
+        tracker.enabled = true;
+        tracker.devices.insert(
+            12,
+            Xi2DeviceScroll {
+                is_touchpad: true,
+                valuators: vec![Xi2ScrollValuator {
+                    number: 3,
+                    increment: 15.0,
+                    last_value: Some(100.0),
+                }],
+            },
+        );
+
+        let make_motion = |val_i: i32, val_frac: u32| xinput::MotionEvent {
+            response_type: 35,
+            extension: 131,
+            sequence: 0,
+            length: 0,
+            event_type: xinput::MOTION_EVENT,
+            deviceid: 2,
+            time: 100,
+            detail: 0,
+            root: 0,
+            event: 0,
+            child: 0,
+            root_x: xinput::Fp1616::default(),
+            root_y: xinput::Fp1616::default(),
+            event_x: xinput::Fp1616::default(),
+            event_y: xinput::Fp1616::default(),
+            sourceid: 12,
+            flags: xinput::PointerEventFlags::from(0u32),
+            mods: xinput::ModifierInfo::default(),
+            group: xinput::GroupInfo::default(),
+            button_mask: vec![],
+            valuator_mask: vec![(1 << 0) | (1 << 3)],
+            axisvalues: vec![
+                xinput::Fp3232 { integral: 10, frac: 0 },
+                xinput::Fp3232 {
+                    integral: val_i,
+                    frac: val_frac,
+                },
+            ],
+        };
+
+        let mut events = VecDeque::new();
+        // Scroll down by 4.5px (valuator increases from 100.0 to 104.5)
+        tracker.on_motion(&make_motion(104, 0x8000_0000), &mut events);
+        assert_eq!(events.len(), 1);
+        match events.pop_front().unwrap() {
+            PlatformEvent::TouchpadScroll { delta_px } => {
+                assert!((delta_px - (-4.5)).abs() < 1e-4, "got {delta_px}");
+            }
+            other => panic!("expected TouchpadScroll, got {other:?}"),
+        }
+        assert!(tracker.should_suppress_core_scroll_button());
+
+        // Reset on XI_Enter (e.g., scrolled elsewhere before re-entering window)
+        tracker.reset_valuators();
+        // Jumping to 5000.0 seeds cleanly without emitting a bogus 4895px scroll
+        tracker.on_motion(&make_motion(5000, 0), &mut events);
+        assert!(events.is_empty());
+
+        // Next real 3.0px scroll up (5000.0 -> 4997.0) emits +3.0px
+        tracker.on_motion(&make_motion(4997, 0), &mut events);
+        match events.pop_front().unwrap() {
+            PlatformEvent::TouchpadScroll { delta_px } => {
+                assert!((delta_px - 3.0).abs() < 1e-4, "got {delta_px}");
+            }
+            other => panic!("expected TouchpadScroll, got {other:?}"),
+        }
     }
 }
 

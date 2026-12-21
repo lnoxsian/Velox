@@ -157,6 +157,97 @@ impl Framebuffer {
         }
     }
 
+    /// Scroll an arbitrary rectangular region vertically by `delta_px` pixels using `copy_within`,
+    /// filling the newly exposed top (`delta_px > 0`) or bottom (`delta_px < 0`) strip with `fill_color`.
+    /// Zero heap allocations; safe for split-pane sub-rectangles.
+    pub fn scroll_rect_vertical(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        delta_px: i32,
+        fill_color: u32,
+    ) {
+        if delta_px == 0 || x >= self.width || y >= self.height || w == 0 || h == 0 {
+            return;
+        }
+        let x_start = x as usize;
+        let y_start = y as usize;
+        let x_end = x.saturating_add(w).min(self.width) as usize;
+        let y_end = y.saturating_add(h).min(self.height) as usize;
+        if x_end <= x_start || y_end <= y_start {
+            return;
+        }
+
+        let rect_w = x_end - x_start;
+        let rect_h = y_end - y_start;
+        let abs_delta = delta_px.unsigned_abs() as usize;
+        if abs_delta >= rect_h {
+            self.fill_span(
+                x_start as u32,
+                y_start as u32,
+                rect_w as u32,
+                rect_h as u32,
+                fill_color,
+            );
+            return;
+        }
+
+        let stride = self.stride;
+        let Some(last_needed) = (y_end - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(x_end))
+        else {
+            return;
+        };
+        if last_needed > self.pixels.len() {
+            return;
+        }
+
+        if delta_px > 0 {
+            if x_start == 0 && rect_w == stride {
+                let src_start = y_start * stride;
+                let src_end = (y_end - abs_delta) * stride;
+                let dst_start = (y_start + abs_delta) * stride;
+                self.pixels.copy_within(src_start..src_end, dst_start);
+            } else {
+                for row in (y_start + abs_delta..y_end).rev() {
+                    let src_off = (row - abs_delta) * stride + x_start;
+                    let dst_off = row * stride + x_start;
+                    self.pixels.copy_within(src_off..src_off + rect_w, dst_off);
+                }
+            }
+            self.fill_span(
+                x_start as u32,
+                y_start as u32,
+                rect_w as u32,
+                abs_delta as u32,
+                fill_color,
+            );
+        } else {
+            if x_start == 0 && rect_w == stride {
+                let src_start = (y_start + abs_delta) * stride;
+                let src_end = y_end * stride;
+                let dst_start = y_start * stride;
+                self.pixels.copy_within(src_start..src_end, dst_start);
+            } else {
+                for row in y_start..(y_end - abs_delta) {
+                    let src_off = (row + abs_delta) * stride + x_start;
+                    let dst_off = row * stride + x_start;
+                    self.pixels.copy_within(src_off..src_off + rect_w, dst_off);
+                }
+            }
+            self.fill_span(
+                x_start as u32,
+                (y_end - abs_delta) as u32,
+                rect_w as u32,
+                abs_delta as u32,
+                fill_color,
+            );
+        }
+    }
+
     /// Optimized vertical row shift in memory using `copy_within`.
     pub fn scroll_region_up(
         &mut self,
@@ -293,5 +384,35 @@ mod tests {
         fb.fill_span(1, 1, u32::MAX, u32::MAX, 0x123456);
         fb.scroll_region_up(0, 10, u32::MAX, 0);
         fb.scroll_region_down(0, 10, u32::MAX, 0);
+        fb.scroll_rect_vertical(0, 0, u32::MAX, u32::MAX, i32::MAX, 0);
+    }
+
+    #[test]
+    fn test_framebuffer_scroll_rect_vertical_full_and_subrect() {
+        // 8x6 framebuffer with distinct sentinel outside sub-rect (x: 2..6, y: 1..5)
+        let mut fb = Framebuffer::new(8, 6);
+        fb.clear(0xAAAAAAAA);
+        for row in 0..4u32 {
+            fb.fill_span(2, 1 + row, 4, 1, row + 1);
+        }
+
+        // Shift sub-rect DOWN by 1px (content moves down, top row filled with 0x99)
+        fb.scroll_rect_vertical(2, 1, 4, 4, 1, 0x99);
+        assert_eq!(fb.pixels[1 * 8 + 2], 0x99);
+        assert_eq!(fb.pixels[2 * 8 + 2], 1);
+        assert_eq!(fb.pixels[3 * 8 + 2], 2);
+        assert_eq!(fb.pixels[4 * 8 + 2], 3);
+        // Outside sub-rect remains untouched
+        assert_eq!(fb.pixels[1 * 8 + 1], 0xAAAAAAAA);
+        assert_eq!(fb.pixels[1 * 8 + 6], 0xAAAAAAAA);
+        assert_eq!(fb.pixels[5 * 8 + 2], 0xAAAAAAAA);
+
+        // Shift sub-rect UP by 2px (content moves up, bottom 2 rows filled with 0x77)
+        fb.scroll_rect_vertical(2, 1, 4, 4, -2, 0x77);
+        assert_eq!(fb.pixels[1 * 8 + 2], 2);
+        assert_eq!(fb.pixels[2 * 8 + 2], 3);
+        assert_eq!(fb.pixels[3 * 8 + 2], 0x77);
+        assert_eq!(fb.pixels[4 * 8 + 2], 0x77);
+        assert_eq!(fb.pixels[0], 0xAAAAAAAA);
     }
 }

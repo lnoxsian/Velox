@@ -1,5 +1,6 @@
 /// Platform-specific memory trimming to release unused allocator pages back to the operating system.
-#[cfg(target_os = "linux")]
+/// `malloc_trim` is a glibc extension not available on musl or non-Linux targets.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[inline]
 pub fn trim_allocator_memory() {
     unsafe {
@@ -7,6 +8,6 @@ pub fn trim_allocator_memory() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[inline]
 pub fn trim_allocator_memory() {}

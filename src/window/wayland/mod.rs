@@ -68,11 +68,13 @@ pub struct PointerScrollState {
     pub pending_v120_y: i32,
     pub pending_discrete_y: i32,
     pub pending_stop_y: bool,
+    pub axis_source_wheel: Option<bool>,
 }
 
 impl PointerScrollState {
     const MAX_AXIS_STEPS: i32 = 100;
     const CONTINUOUS_THRESHOLD: f64 = 15.0;
+    const MAX_TOUCHPAD_DELTA_PX: f64 = 2000.0;
 
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -92,8 +94,51 @@ impl PointerScrollState {
         self.pending_v120_y = self.pending_v120_y.saturating_add(value120);
     }
 
+    pub fn on_axis_source_wheel(&mut self, is_wheel: bool) {
+        self.axis_source_wheel = Some(is_wheel);
+    }
+
     pub fn on_axis_stop(&mut self) {
         self.pending_stop_y = true;
+    }
+
+    /// Flushes accumulated vertical scroll events for the current pointer frame,
+    /// preserving sub-pixel continuous deltas for touchpads while keeping
+    /// discrete/high-res mouse wheel events quantized by notch.
+    pub fn flush_events(&mut self) -> smallvec::SmallVec<[PlatformEvent; 4]> {
+        let mut out = smallvec::SmallVec::new();
+        let is_discrete_or_wheel = self.pending_v120_y != 0
+            || self.pending_discrete_y != 0
+            || self.axis_source_wheel == Some(true);
+
+        if is_discrete_or_wheel {
+            let (steps, delta_y) = self.flush_frame();
+            for _ in 0..steps {
+                out.push(PlatformEvent::MouseWheel { delta_y });
+            }
+        } else {
+            let pending_axis = self.pending_axis_y;
+            let pending_stop = self.pending_stop_y;
+            self.pending_axis_y = 0.0;
+            self.pending_v120_y = 0;
+            self.pending_discrete_y = 0;
+            self.pending_stop_y = false;
+            self.accumulator_y = 0.0;
+            self.axis_source_wheel = None;
+
+            if pending_axis != 0.0 && pending_axis.is_finite() {
+                let delta_px = (-pending_axis)
+                    .clamp(-Self::MAX_TOUCHPAD_DELTA_PX, Self::MAX_TOUCHPAD_DELTA_PX)
+                    as f32;
+                if delta_px != 0.0 {
+                    out.push(PlatformEvent::TouchpadScroll { delta_px });
+                }
+            }
+            if pending_stop {
+                self.accumulator_y = 0.0;
+            }
+        }
+        out
     }
 
     /// Flushes accumulated vertical scroll events for the current pointer frame.
@@ -109,6 +154,7 @@ impl PointerScrollState {
         self.pending_v120_y = 0;
         self.pending_discrete_y = 0;
         self.pending_stop_y = false;
+        self.axis_source_wheel = None;
 
         let (steps, delta_y) = if pending_v120 != 0 {
             self.consume_notches((pending_v120 as f64) / 120.0)
@@ -1595,6 +1641,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                     state.scroll_state.on_value120(value120);
                 }
             }
+            wl_pointer::Event::AxisSource { axis_source } => {
+                let is_wheel = matches!(
+                    axis_source,
+                    wayland_client::WEnum::Value(
+                        wl_pointer::AxisSource::Wheel | wl_pointer::AxisSource::WheelTilt
+                    )
+                );
+                state.scroll_state.on_axis_source_wheel(is_wheel);
+            }
             wl_pointer::Event::AxisStop { axis, .. } => {
                 if let wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll) = axis {
                     state.scroll_state.on_axis_stop();
@@ -1815,11 +1870,10 @@ impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for WaylandState 
 
 impl WaylandState {
     fn flush_pointer_scroll(&mut self) {
-        let (steps, delta_y) = self.scroll_state.flush_frame();
+        let events = self.scroll_state.flush_events();
         self.scroll_accumulator_y = self.scroll_state.accumulator_y;
-        for _ in 0..steps {
-            self.events
-                .push_back(PlatformEvent::MouseWheel { delta_y });
+        for ev in events {
+            self.events.push_back(ev);
         }
     }
 
@@ -2544,5 +2598,33 @@ mod tests {
         s.on_axis_stop();
         assert_eq!(s.flush_frame(), (0, 0.0));
         assert_eq!(s.accumulator_y, 0.0);
+    }
+
+    #[test]
+    fn test_pointer_scroll_state_touchpad_vs_wheel_flush_events() {
+        let mut s = PointerScrollState::default();
+
+        // Continuous touchpad Finger source preserves sub-15px deltas without quantization
+        s.on_axis_source_wheel(false);
+        s.on_axis(-4.5);
+        let events = s.flush_events();
+        assert_eq!(events.len(), 1);
+        match events[0] {
+            PlatformEvent::TouchpadScroll { delta_px } => {
+                assert!((delta_px - 4.5).abs() < 1e-4, "got {delta_px}");
+            }
+            ref other => panic!("expected TouchpadScroll, got {other:?}"),
+        }
+
+        // Wheel source / AxisValue120 emits discrete MouseWheel notches
+        s.on_axis_source_wheel(true);
+        s.on_axis(15.0);
+        s.on_value120(120);
+        let wheel_events = s.flush_events();
+        assert_eq!(wheel_events.len(), 1);
+        match wheel_events[0] {
+            PlatformEvent::MouseWheel { delta_y } => assert_eq!(delta_y, -1.0),
+            ref other => panic!("expected MouseWheel, got {other:?}"),
+        }
     }
 }

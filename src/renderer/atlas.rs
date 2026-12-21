@@ -6,6 +6,8 @@ pub struct GlyphRef {
     pub height: u16,
     pub is_color: bool,
     pub width_mult: u8,
+    pub left_bleed: u8,
+    pub allow_overhang: bool,
 }
 
 pub const DEFAULT_ALPHA_CAPACITY: usize = 32 * 1024; // 32 KB initial capacity
@@ -86,6 +88,19 @@ impl GlyphAtlas {
         width_mult: u8,
         data: &[u8],
     ) -> GlyphRef {
+        self.insert_alpha_with_meta(width, height, width_mult, 0, false, data)
+    }
+
+    /// Insert an 8-bit alpha mask with horizontal overhang metadata into the atlas buffer.
+    pub fn insert_alpha_with_meta(
+        &mut self,
+        width: u16,
+        height: u16,
+        width_mult: u8,
+        left_bleed: u8,
+        allow_overhang: bool,
+        data: &[u8],
+    ) -> GlyphRef {
         let expected = (width as usize).saturating_mul(height as usize);
         if data.len() < expected || self.alpha_pixels.len() > u32::MAX as usize {
             return GlyphRef {
@@ -94,6 +109,8 @@ impl GlyphAtlas {
                 height: 0,
                 is_color: false,
                 width_mult,
+                left_bleed: 0,
+                allow_overhang: false,
             };
         }
         let offset = self.alpha_pixels.len() as u32;
@@ -104,6 +121,8 @@ impl GlyphAtlas {
             height,
             is_color: false,
             width_mult,
+            left_bleed,
+            allow_overhang,
         }
     }
 
@@ -123,6 +142,8 @@ impl GlyphAtlas {
                 height: 0,
                 is_color: true,
                 width_mult,
+                left_bleed: 0,
+                allow_overhang: false,
             };
         }
         let offset = self.color_pixels.len() as u32;
@@ -133,6 +154,8 @@ impl GlyphAtlas {
             height,
             is_color: true,
             width_mult,
+            left_bleed: 0,
+            allow_overhang: false,
         }
     }
 

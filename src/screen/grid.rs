@@ -509,16 +509,26 @@ impl Grid {
 
     #[inline(always)]
     pub fn with_display_row_slice<R>(&self, y: usize, f: impl FnOnce(&[Cell]) -> R) -> Option<R> {
-        let history_len = self.scrollback.len();
-        let abs_y = y + history_len;
-        if abs_y < self.scroll_offset {
+        self.with_display_row_slice_signed(y as isize, self.scroll_offset, f)
+    }
+
+    #[inline(always)]
+    pub fn with_display_row_slice_signed<R>(
+        &self,
+        y_signed: isize,
+        scroll_offset: usize,
+        f: impl FnOnce(&[Cell]) -> R,
+    ) -> Option<R> {
+        let history_len = self.scrollback.len() as isize;
+        let abs_y = y_signed + history_len;
+        if abs_y < scroll_offset as isize {
             return None;
         }
-        let abs_row = abs_y - self.scroll_offset;
-        if abs_row < history_len {
+        let abs_row = (abs_y - scroll_offset as isize) as usize;
+        if abs_row < self.scrollback.len() {
             self.scrollback.with_row_slice(abs_row, |cells, _| f(cells))
         } else {
-            let grid_y = abs_row - history_len;
+            let grid_y = abs_row - self.scrollback.len();
             if grid_y < self.height {
                 let physical_y = self.physical_row(grid_y);
                 let start = physical_y * self.width;

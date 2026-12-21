@@ -47,6 +47,8 @@ pub struct WindowConfig {
 
     #[serde(default)]
     pub scroll_multiplier: Option<f64>,
+    #[serde(default)]
+    pub smooth_scroll: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps_limit: Option<u32>,
     #[serde(default)]
@@ -585,6 +587,10 @@ impl Config {
                     v.clamp(0.01, 100.0)
                 }
             })
+    }
+
+    pub fn smooth_scroll(&self) -> bool {
+        self.window.smooth_scroll.unwrap_or(true)
     }
 
     pub fn fps_limit(&self) -> Option<u32> {

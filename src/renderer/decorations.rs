@@ -1,6 +1,44 @@
 use super::framebuffer::Framebuffer;
 use crate::screen::cursor::CursorShape;
 
+#[inline(always)]
+fn fill_span_y_clipped(
+    fb: &mut Framebuffer,
+    px: u32,
+    y: i32,
+    w: u32,
+    h: u32,
+    color: u32,
+    clip_y_min: i32,
+    clip_y_max: i32,
+) {
+    if w == 0 || h == 0 || clip_y_max <= clip_y_min {
+        return;
+    }
+    let y0 = y.max(clip_y_min);
+    let y1 = y.saturating_add(h as i32).min(clip_y_max);
+    if y1 > y0 {
+        fb.fill_span(px, y0 as u32, w, (y1 - y0) as u32, color);
+    }
+}
+
+/// Render single underline decoration clipped vertically to `[clip_y_min, clip_y_max)`.
+#[inline(always)]
+pub fn draw_underline_clipped(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: i32,
+    cell_w: u32,
+    cell_h: u32,
+    color: u32,
+    clip_y_min: i32,
+    clip_y_max: i32,
+) {
+    let thickness = 1.max(cell_h / 24);
+    let y = py.saturating_add(cell_h.saturating_sub(thickness + 1) as i32);
+    fill_span_y_clipped(fb, px, y, cell_w, thickness, color, clip_y_min, clip_y_max);
+}
+
 /// Render single underline decoration.
 #[inline(always)]
 pub fn draw_underline(
@@ -14,6 +52,27 @@ pub fn draw_underline(
     let thickness = 1.max(cell_h / 24);
     let y = py.saturating_add(cell_h.saturating_sub(thickness + 1));
     fb.fill_span(px, y, cell_w, thickness, color);
+}
+
+/// Render double underline decoration clipped vertically to `[clip_y_min, clip_y_max)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn draw_double_underline_clipped(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: i32,
+    cell_w: u32,
+    cell_h: u32,
+    color: u32,
+    clip_y_min: i32,
+    clip_y_max: i32,
+) {
+    let thickness = 1.max(cell_h / 32);
+    let gap = 1.max(cell_h / 24);
+    let y2 = py.saturating_add(cell_h.saturating_sub(thickness + 1) as i32);
+    let y1 = y2.saturating_sub((gap + thickness) as i32);
+    fill_span_y_clipped(fb, px, y1, cell_w, thickness, color, clip_y_min, clip_y_max);
+    fill_span_y_clipped(fb, px, y2, cell_w, thickness, color, clip_y_min, clip_y_max);
 }
 
 /// Render double underline decoration.
@@ -34,12 +93,62 @@ pub fn draw_double_underline(
     fb.fill_span(px, y2, cell_w, thickness, color);
 }
 
+/// Render strikethrough decoration clipped vertically to `[clip_y_min, clip_y_max)`.
+#[inline(always)]
+pub fn draw_strike_clipped(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: i32,
+    cell_w: u32,
+    cell_h: u32,
+    color: u32,
+    clip_y_min: i32,
+    clip_y_max: i32,
+) {
+    let thickness = (cell_h / 12).max(1);
+    let y = py.saturating_add((cell_h / 2) as i32);
+    fill_span_y_clipped(fb, px, y, cell_w, thickness, color, clip_y_min, clip_y_max);
+}
+
 /// Render strikethrough decoration.
 #[inline(always)]
 pub fn draw_strike(fb: &mut Framebuffer, px: u32, py: u32, cell_w: u32, cell_h: u32, color: u32) {
     let thickness = (cell_h / 12).max(1);
     let y = py.saturating_add(cell_h / 2);
     fb.fill_span(px, y, cell_w, thickness, color);
+}
+
+/// Render curly / wave underline decoration clipped vertically to `[clip_y_min, clip_y_max)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn draw_curly_underline_clipped(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: i32,
+    cell_w: u32,
+    cell_h: u32,
+    color: u32,
+    clip_y_min: i32,
+    clip_y_max: i32,
+) {
+    if cell_w == 0 || cell_h == 0 || fb.height == 0 || clip_y_max <= clip_y_min {
+        return;
+    }
+    let period = (cell_w as f32 * 0.75).clamp(6.0, 10.0);
+    let amp = (cell_h as f32 * 0.05).clamp(1.0, 1.8);
+    let thickness = 2.max(cell_h / 14).min(cell_h).min(fb.height);
+    let base_y = py as f32 + cell_h as f32 - amp - thickness as f32;
+    let min_y = py;
+    let max_y = py.saturating_add(cell_h.saturating_sub(thickness) as i32).max(min_y);
+
+    for x in 0..cell_w {
+        let px_x = px.saturating_add(x);
+        let global_x = px_x as f32;
+        let angle = (global_x / period) * std::f32::consts::TAU;
+        let y_offset = (angle.sin() * amp).round();
+        let y = ((base_y + y_offset).round() as i32).clamp(min_y, max_y);
+        fill_span_y_clipped(fb, px_x, y, 1, thickness, color, clip_y_min, clip_y_max);
+    }
 }
 
 /// Render curly / wave underline decoration with smooth continuous sinusoidal wave across columns.
@@ -70,6 +179,88 @@ pub fn draw_curly_underline(
         let y = ((base_y + y_offset).round() as i32).clamp(min_y, max_y) as u32;
         let y = y.min(fb.height.saturating_sub(thickness));
         fb.fill_span(px_x, y, 1, thickness, color);
+    }
+}
+
+/// Render cursor shape clipped vertically to `[clip_y_min, clip_y_max)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_cursor_clipped(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: i32,
+    cell_w: u32,
+    cell_h: u32,
+    shape: CursorShape,
+    is_focused: bool,
+    color: u32,
+    clip_y_min: i32,
+    clip_y_max: i32,
+) {
+    if !is_focused && (shape == CursorShape::Block || shape == CursorShape::HollowBlock) {
+        let t = (cell_w / 12).max(1);
+        fill_span_y_clipped(fb, px, py, cell_w, t, color, clip_y_min, clip_y_max);
+        fill_span_y_clipped(
+            fb,
+            px,
+            py.saturating_add(cell_h.saturating_sub(t) as i32),
+            cell_w,
+            t,
+            color,
+            clip_y_min,
+            clip_y_max,
+        );
+        fill_span_y_clipped(fb, px, py, t, cell_h, color, clip_y_min, clip_y_max);
+        fill_span_y_clipped(
+            fb,
+            px.saturating_add(cell_w.saturating_sub(t)),
+            py,
+            t,
+            cell_h,
+            color,
+            clip_y_min,
+            clip_y_max,
+        );
+        return;
+    }
+
+    match shape {
+        CursorShape::Block => {
+            fill_span_y_clipped(fb, px, py, cell_w, cell_h, color, clip_y_min, clip_y_max);
+        }
+        CursorShape::HollowBlock => {
+            let t = (cell_w / 12).max(1);
+            fill_span_y_clipped(fb, px, py, cell_w, t, color, clip_y_min, clip_y_max);
+            fill_span_y_clipped(
+                fb,
+                px,
+                py.saturating_add(cell_h.saturating_sub(t) as i32),
+                cell_w,
+                t,
+                color,
+                clip_y_min,
+                clip_y_max,
+            );
+            fill_span_y_clipped(fb, px, py, t, cell_h, color, clip_y_min, clip_y_max);
+            fill_span_y_clipped(
+                fb,
+                px.saturating_add(cell_w.saturating_sub(t)),
+                py,
+                t,
+                cell_h,
+                color,
+                clip_y_min,
+                clip_y_max,
+            );
+        }
+        CursorShape::Beam => {
+            let beam_w = (cell_w / 6).max(2);
+            fill_span_y_clipped(fb, px, py, beam_w, cell_h, color, clip_y_min, clip_y_max);
+        }
+        CursorShape::Underline => {
+            let underline_h = (cell_h / 6).max(2);
+            let y = py.saturating_add(cell_h.saturating_sub(underline_h) as i32);
+            fill_span_y_clipped(fb, px, y, cell_w, underline_h, color, clip_y_min, clip_y_max);
+        }
     }
 }
 

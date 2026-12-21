@@ -47,6 +47,7 @@ fn blit_alpha_mask_slice<const OPAQUE: bool>(
     glyph_w: u16,
     glyph_h: u16,
     src_x_offset: u32,
+    src_y_offset: u32,
     fg: u32,
     clip_w: u32,
     clip_h: u32,
@@ -54,21 +55,22 @@ fn blit_alpha_mask_slice<const OPAQUE: bool>(
     let gw = glyph_w as usize;
     let gh = glyph_h as usize;
     let sx = src_x_offset as usize;
+    let sy = src_y_offset as usize;
     let fb_w = fb.width as usize;
     let fb_h = fb.height as usize;
     let stride = fb.stride;
 
-    if sx >= gw || (px as usize) >= fb_w || (py as usize) >= fb_h {
+    if sx >= gw || sy >= gh || (px as usize) >= fb_w || (py as usize) >= fb_h {
         return;
     }
 
-    let max_y = gh
+    let max_y = (gh - sy)
         .min(fb_h.saturating_sub(py as usize))
         .min(clip_h as usize);
     let max_x = (gw - sx)
         .min(fb_w.saturating_sub(px as usize))
         .min(clip_w as usize);
-    if max_x == 0 || max_y == 0 || mask.len() < gw.saturating_mul(max_y) {
+    if max_x == 0 || max_y == 0 || mask.len() < gw.saturating_mul(sy + max_y) {
         return;
     }
 
@@ -78,7 +80,7 @@ fn blit_alpha_mask_slice<const OPAQUE: bool>(
     let fg_a = (fg >> 24) & 0xFF;
 
     for y in 0..max_y {
-        let src_row = y * gw + sx;
+        let src_row = (sy + y) * gw + sx;
         let dst_row = ((py as usize) + y) * stride + (px as usize);
         if src_row + max_x > mask.len() || dst_row + max_x > pixels.len() {
             break;
@@ -113,6 +115,69 @@ fn blit_alpha_mask_slice<const OPAQUE: bool>(
     }
 }
 
+/// Blit a rectangular sub-region of an 8-bit alpha mask onto the framebuffer tinted by `fg`,
+/// starting at `(src_x_offset, src_y_offset)` within the glyph and clipped to `(clip_w, clip_h)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn blit_alpha_glyph_rect_clipped(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: u32,
+    mask: &[u8],
+    glyph_w: u16,
+    glyph_h: u16,
+    src_x_offset: u32,
+    src_y_offset: u32,
+    fg: u32,
+    clip_w: u32,
+    clip_h: u32,
+) {
+    blit_alpha_mask_slice::<false>(
+        fb,
+        px,
+        py,
+        mask,
+        glyph_w,
+        glyph_h,
+        src_x_offset,
+        src_y_offset,
+        fg,
+        clip_w,
+        clip_h,
+    );
+}
+
+/// Optimized opaque rectangular sub-region blit.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn blit_alpha_glyph_rect_clipped_opaque(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: u32,
+    mask: &[u8],
+    glyph_w: u16,
+    glyph_h: u16,
+    src_x_offset: u32,
+    src_y_offset: u32,
+    fg: u32,
+    clip_w: u32,
+    clip_h: u32,
+) {
+    blit_alpha_mask_slice::<true>(
+        fb,
+        px,
+        py,
+        mask,
+        glyph_w,
+        glyph_h,
+        src_x_offset,
+        src_y_offset,
+        fg,
+        clip_w,
+        clip_h,
+    );
+}
+
 /// Blit a horizontal slice of an 8-bit alpha mask onto the framebuffer tinted by `fg` color,
 /// starting at `src_x_offset` within the glyph and clipped to `clip_w` and `clip_h`.
 #[inline]
@@ -137,6 +202,7 @@ pub fn blit_alpha_glyph_slice_clipped(
         glyph_w,
         glyph_h,
         src_x_offset,
+        0,
         fg,
         clip_w,
         clip_h,
@@ -157,7 +223,7 @@ pub fn blit_alpha_glyph_clipped(
     clip_w: u32,
     clip_h: u32,
 ) {
-    blit_alpha_mask_slice::<false>(fb, px, py, mask, glyph_w, glyph_h, 0, fg, clip_w, clip_h);
+    blit_alpha_mask_slice::<false>(fb, px, py, mask, glyph_w, glyph_h, 0, 0, fg, clip_w, clip_h);
 }
 
 /// Optimized opaque slice blit: assumes destination and source are full alpha (0xFF).
@@ -184,6 +250,7 @@ pub fn blit_alpha_glyph_slice_clipped_opaque(
         glyph_w,
         glyph_h,
         src_x_offset,
+        0,
         fg,
         clip_w,
         clip_h,
@@ -205,7 +272,7 @@ pub fn blit_alpha_glyph_clipped_opaque(
     clip_w: u32,
     clip_h: u32,
 ) {
-    blit_alpha_mask_slice::<true>(fb, px, py, mask, glyph_w, glyph_h, 0, fg, clip_w, clip_h);
+    blit_alpha_mask_slice::<true>(fb, px, py, mask, glyph_w, glyph_h, 0, 0, fg, clip_w, clip_h);
 }
 
 /// Blit an 8-bit alpha mask onto the framebuffer tinted by `fg` color.
@@ -222,43 +289,44 @@ pub fn blit_alpha_glyph(
     blit_alpha_glyph_clipped(fb, px, py, mask, glyph_w, glyph_h, fg, u32::MAX, u32::MAX);
 }
 
-/// Blit a 32-bit ARGB color bitmap (emoji) onto the framebuffer, clipped to `clip_w` and `clip_h`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub fn blit_color_glyph_clipped(
+fn blit_color_bitmap_slice<const OPAQUE: bool>(
     fb: &mut Framebuffer,
     px: u32,
     py: u32,
     color_pixels: &[u32],
     glyph_w: u16,
     glyph_h: u16,
+    src_y_offset: u32,
     clip_w: u32,
     clip_h: u32,
 ) {
     let gw = glyph_w as usize;
     let gh = glyph_h as usize;
+    let sy = src_y_offset as usize;
     let fb_w = fb.width as usize;
     let fb_h = fb.height as usize;
     let stride = fb.stride;
 
-    if (px as usize) >= fb_w || (py as usize) >= fb_h {
+    if sy >= gh || (px as usize) >= fb_w || (py as usize) >= fb_h {
         return;
     }
 
-    let max_y = (gh)
+    let max_y = (gh - sy)
         .min(fb_h.saturating_sub(py as usize))
         .min(clip_h as usize);
-    let max_x = (gw)
+    let max_x = gw
         .min(fb_w.saturating_sub(px as usize))
         .min(clip_w as usize);
-    if max_x == 0 || max_y == 0 || color_pixels.len() < gw.saturating_mul(max_y) {
+    if max_x == 0 || max_y == 0 || color_pixels.len() < gw.saturating_mul(sy + max_y) {
         return;
     }
 
     let pixels = fb.as_mut_slice();
 
     for y in 0..max_y {
-        let src_row = y * gw;
+        let src_row = (sy + y) * gw;
         let dst_row = ((py as usize) + y) * stride + (px as usize);
         if src_row + max_x > color_pixels.len() || dst_row + max_x > pixels.len() {
             break;
@@ -274,11 +342,94 @@ pub fn blit_color_glyph_clipped(
             }
             if alpha == 255 {
                 *dst_pix = src_px;
+            } else if OPAQUE {
+                let a = alpha as u32;
+                let inv_a = 255 - a;
+                let dst = *dst_pix;
+                let dst_rb = dst & 0x00FF00FF;
+                let src_rb = src_px & 0x00FF00FF;
+                let res_rb = ((src_rb * a + dst_rb * inv_a) >> 8) & 0x00FF00FF;
+                let dst_g = dst & 0x0000FF00;
+                let src_g = src_px & 0x0000FF00;
+                let res_g = ((src_g * a + dst_g * inv_a) >> 8) & 0x0000FF00;
+                *dst_pix = 0xFF000000 | res_rb | res_g;
             } else {
                 *dst_pix = blend_alpha(*dst_pix, src_px, alpha);
             }
         }
     }
+}
+
+/// Blit a 32-bit ARGB color bitmap (emoji) onto the framebuffer starting at `src_y_offset`,
+/// clipped to `clip_w` and `clip_h`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn blit_color_glyph_rect_clipped(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: u32,
+    color_pixels: &[u32],
+    glyph_w: u16,
+    glyph_h: u16,
+    src_y_offset: u32,
+    clip_w: u32,
+    clip_h: u32,
+) {
+    blit_color_bitmap_slice::<false>(
+        fb,
+        px,
+        py,
+        color_pixels,
+        glyph_w,
+        glyph_h,
+        src_y_offset,
+        clip_w,
+        clip_h,
+    );
+}
+
+/// Blit a 32-bit ARGB color bitmap (emoji) onto an opaque framebuffer starting at `src_y_offset`,
+/// clipped to `clip_w` and `clip_h`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn blit_color_glyph_rect_clipped_opaque(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: u32,
+    color_pixels: &[u32],
+    glyph_w: u16,
+    glyph_h: u16,
+    src_y_offset: u32,
+    clip_w: u32,
+    clip_h: u32,
+) {
+    blit_color_bitmap_slice::<true>(
+        fb,
+        px,
+        py,
+        color_pixels,
+        glyph_w,
+        glyph_h,
+        src_y_offset,
+        clip_w,
+        clip_h,
+    );
+}
+
+/// Blit a 32-bit ARGB color bitmap (emoji) onto the framebuffer, clipped to `clip_w` and `clip_h`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn blit_color_glyph_clipped(
+    fb: &mut Framebuffer,
+    px: u32,
+    py: u32,
+    color_pixels: &[u32],
+    glyph_w: u16,
+    glyph_h: u16,
+    clip_w: u32,
+    clip_h: u32,
+) {
+    blit_color_bitmap_slice::<false>(fb, px, py, color_pixels, glyph_w, glyph_h, 0, clip_w, clip_h);
 }
 
 /// Blit a 32-bit ARGB color bitmap (emoji) onto an opaque framebuffer, clipped to `clip_w` and `clip_h`.
@@ -294,59 +445,7 @@ pub fn blit_color_glyph_clipped_opaque(
     clip_w: u32,
     clip_h: u32,
 ) {
-    let gw = glyph_w as usize;
-    let gh = glyph_h as usize;
-    let fb_w = fb.width as usize;
-    let fb_h = fb.height as usize;
-    let stride = fb.stride;
-
-    if (px as usize) >= fb_w || (py as usize) >= fb_h {
-        return;
-    }
-
-    let max_y = (gh)
-        .min(fb_h.saturating_sub(py as usize))
-        .min(clip_h as usize);
-    let max_x = (gw)
-        .min(fb_w.saturating_sub(px as usize))
-        .min(clip_w as usize);
-    if max_x == 0 || max_y == 0 || color_pixels.len() < gw.saturating_mul(max_y) {
-        return;
-    }
-
-    let pixels = fb.as_mut_slice();
-
-    for y in 0..max_y {
-        let src_row = y * gw;
-        let dst_row = ((py as usize) + y) * stride + (px as usize);
-        if src_row + max_x > color_pixels.len() || dst_row + max_x > pixels.len() {
-            break;
-        }
-
-        let src_slice = &color_pixels[src_row..src_row + max_x];
-        let dst_slice = &mut pixels[dst_row..dst_row + max_x];
-
-        for (dst_pix, &src_px) in dst_slice.iter_mut().zip(src_slice.iter()) {
-            let alpha = (src_px >> 24) as u8;
-            if alpha == 0 {
-                continue;
-            }
-            if alpha == 255 {
-                *dst_pix = src_px;
-            } else {
-                let a = alpha as u32;
-                let inv_a = 255 - a;
-                let dst = *dst_pix;
-                let dst_rb = dst & 0x00FF00FF;
-                let src_rb = src_px & 0x00FF00FF;
-                let res_rb = ((src_rb * a + dst_rb * inv_a) >> 8) & 0x00FF00FF;
-                let dst_g = dst & 0x0000FF00;
-                let src_g = src_px & 0x0000FF00;
-                let res_g = ((src_g * a + dst_g * inv_a) >> 8) & 0x0000FF00;
-                *dst_pix = 0xFF000000 | res_rb | res_g;
-            }
-        }
-    }
+    blit_color_bitmap_slice::<true>(fb, px, py, color_pixels, glyph_w, glyph_h, 0, clip_w, clip_h);
 }
 
 #[cfg(test)]

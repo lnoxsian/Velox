@@ -147,6 +147,9 @@ pub enum PlatformEvent {
     MouseWheel {
         delta_y: f32,
     },
+    TouchpadScroll {
+        delta_px: f32,
+    },
     Focused(bool),
     ModifiersChanged(ModifiersState),
     FilesDropped {
