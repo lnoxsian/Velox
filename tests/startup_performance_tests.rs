@@ -172,3 +172,55 @@ fn test_ipc_timeout_bounds_stale_unresponsive_socket() {
         elapsed
     );
 }
+
+#[test]
+fn test_cli_flags_skip_gsettings_cursor_discovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shim_dir = dir.path().join("bin");
+    fs::create_dir_all(&shim_dir).unwrap();
+    let marker = dir.path().join("gsettings_called.log");
+    let shim_path = shim_dir.join("gsettings");
+    fs::write(
+        &shim_path,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nsleep 0.6\nexit 1\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&shim_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&shim_path, perms).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", shim_dir.display(), orig_path);
+    let bin = env!("CARGO_BIN_EXE_velox");
+
+    for flag in ["--version", "--help", "--banner"] {
+        let t0 = std::time::Instant::now();
+        let output = std::process::Command::new(bin)
+            .arg(flag)
+            .env("PATH", &new_path)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .env_remove("XCURSOR_THEME")
+            .env_remove("XCURSOR_SIZE")
+            .output()
+            .expect("velox binary must run");
+        let elapsed = t0.elapsed();
+
+        assert!(output.status.success(), "{flag} exited with {:?}", output.status);
+        assert!(
+            !marker.exists(),
+            "{flag} must not invoke gsettings (marker was created)"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "{flag} took too long: {:?}",
+            elapsed
+        );
+    }
+}

@@ -2,6 +2,8 @@ use crate::pty::master::PtyMaster;
 use nix::pty::{Winsize, openpty};
 use std::ffi::CString;
 use std::os::fd::IntoRawFd;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 pub enum PtyError {
@@ -50,25 +52,126 @@ pub fn configure_terminal_environment(command: &mut std::process::Command) {
     command.env("COLORTERM", VELOX_COLORTERM);
 }
 
-pub fn build_terminal_env_cstrings() -> (Vec<CString>, Vec<*const libc::c_char>) {
-    use std::os::unix::ffi::OsStrExt;
-    let mut env_map: std::collections::HashMap<std::ffi::OsString, std::ffi::OsString> =
-        std::env::vars_os().collect();
-    env_map.insert("TERM".into(), VELOX_TERM.into());
-    env_map.insert("COLORTERM".into(), VELOX_COLORTERM.into());
+/// Immutable, fork-safe environment snapshot for `libc::execve`.
+///
+/// `env_cstrings` is never mutated after construction, so each `CString`'s heap buffer
+/// address remains stable for the lifetime of the `Arc<TerminalEnvSnapshot>`, and
+/// `envp_ptrs` holds pointers strictly into `env_cstrings` plus a trailing null terminator.
+pub struct TerminalEnvSnapshot {
+    env_cstrings: Vec<CString>,
+    envp_ptrs: Vec<*const libc::c_char>,
+    epoch: u64,
+}
 
-    let mut env_cstrings = Vec::with_capacity(env_map.len());
-    for (k, v) in env_map {
-        let mut bytes = k.as_bytes().to_vec();
-        bytes.push(b'=');
-        bytes.extend_from_slice(v.as_bytes());
-        if let Ok(cs) = CString::new(bytes) {
+// SAFETY: `env_cstrings` is immutable after construction and `envp_ptrs` only references
+// heap buffers owned by `env_cstrings` (plus a trailing null pointer).
+unsafe impl Send for TerminalEnvSnapshot {}
+unsafe impl Sync for TerminalEnvSnapshot {}
+
+impl TerminalEnvSnapshot {
+    #[inline]
+    pub fn envp_ptr(&self) -> *const *const libc::c_char {
+        self.envp_ptrs.as_ptr()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.env_cstrings.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.env_cstrings.is_empty()
+    }
+
+    pub fn cstrings(&self) -> &[CString] {
+        &self.env_cstrings
+    }
+
+    pub fn envp_ptrs(&self) -> &[*const libc::c_char] {
+        &self.envp_ptrs
+    }
+}
+
+static TERMINAL_ENV_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TERMINAL_ENV_SNAPSHOT: Mutex<Option<Arc<TerminalEnvSnapshot>>> = Mutex::new(None);
+
+fn build_env_cstrings_no_map() -> (Vec<CString>, Vec<*const libc::c_char>) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut env_cstrings: Vec<CString> = Vec::new();
+    let mut scratch = Vec::with_capacity(256);
+
+    for (k, v) in std::env::vars_os() {
+        let kb = k.as_bytes();
+        if kb == b"TERM" || kb == b"COLORTERM" {
+            continue;
+        }
+        scratch.clear();
+        scratch.reserve(kb.len() + 1 + v.as_bytes().len());
+        scratch.extend_from_slice(kb);
+        scratch.push(b'=');
+        scratch.extend_from_slice(v.as_bytes());
+        if let Ok(cs) = CString::new(scratch.as_slice()) {
             env_cstrings.push(cs);
         }
     }
-    let mut envp_ptrs: Vec<*const libc::c_char> = env_cstrings.iter().map(|s| s.as_ptr()).collect();
+
+    let term_kv = format!("TERM={VELOX_TERM}");
+    let colorterm_kv = format!("COLORTERM={VELOX_COLORTERM}");
+    if let Ok(cs) = CString::new(term_kv) {
+        env_cstrings.push(cs);
+    }
+    if let Ok(cs) = CString::new(colorterm_kv) {
+        env_cstrings.push(cs);
+    }
+
+    let mut envp_ptrs: Vec<*const libc::c_char> = Vec::with_capacity(env_cstrings.len() + 1);
+    for cs in &env_cstrings {
+        envp_ptrs.push(cs.as_ptr());
+    }
     envp_ptrs.push(std::ptr::null());
     (env_cstrings, envp_ptrs)
+}
+
+/// Invalidates the cached PTY environment snapshot so the next spawn rebuilds it
+/// from the current process environment. Call after mutating env vars at runtime.
+pub fn invalidate_terminal_env_cache() {
+    TERMINAL_ENV_EPOCH.fetch_add(1, Ordering::Release);
+    if let Ok(mut guard) = TERMINAL_ENV_SNAPSHOT.lock() {
+        *guard = None;
+    }
+}
+
+/// Returns a shared immutable environment snapshot for `execve`, building or
+/// refreshing it only on first use or after `invalidate_terminal_env_cache()`.
+pub fn get_terminal_env_snapshot() -> Arc<TerminalEnvSnapshot> {
+    let epoch = TERMINAL_ENV_EPOCH.load(Ordering::Acquire);
+    if let Ok(guard) = TERMINAL_ENV_SNAPSHOT.lock()
+        && let Some(ref snap) = *guard
+        && snap.epoch == epoch
+    {
+        return Arc::clone(snap);
+    }
+
+    // Build outside the lock to minimize contention if two spawns race on refresh.
+    let (env_cstrings, envp_ptrs) = build_env_cstrings_no_map();
+    let snap = Arc::new(TerminalEnvSnapshot {
+        env_cstrings,
+        envp_ptrs,
+        epoch,
+    });
+
+    if let Ok(mut guard) = TERMINAL_ENV_SNAPSHOT.lock() {
+        // Only cache if no invalidation raced while we were building.
+        if TERMINAL_ENV_EPOCH.load(Ordering::Acquire) == epoch {
+            *guard = Some(Arc::clone(&snap));
+        }
+    }
+    snap
+}
+
+pub fn build_terminal_env_cstrings() -> (Vec<CString>, Vec<*const libc::c_char>) {
+    build_env_cstrings_no_map()
 }
 
 pub fn resolve_executable_in_path(program: &str) -> Option<String> {
@@ -160,8 +263,9 @@ pub fn spawn_process_with_size(
         argv_cstrings.iter().map(|s| s.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
 
-    // 2. Pre-build environment CStrings in parent before fork
-    let (_env_cstrings, envp_ptrs) = build_terminal_env_cstrings();
+    // 2. Reuse immutable environment snapshot in parent across fork (no per-spawn HashMap/CString rebuild)
+    let env_snapshot = get_terminal_env_snapshot();
+    let envp_ptr = env_snapshot.envp_ptr();
 
     // 3. Pre-resolve working directory in parent
     let c_dir = working_directory
@@ -294,7 +398,7 @@ pub fn spawn_process_with_size(
                 libc::execve(
                     prog_cstring.as_ptr(),
                     argv_ptrs.as_ptr(),
-                    envp_ptrs.as_ptr(),
+                    envp_ptr,
                 );
 
                 // If execve returned, write exact errno to sync pipe and exit
@@ -442,10 +546,26 @@ pub fn resolve_executable_shell(shell_path: &str) -> String {
     shell_path.to_string()
 }
 
-/// Spawns a terminal shell process with layered fallbacks:
-/// 1. Resolved executable shell + requested working directory
-/// 2. Resolved executable shell + inherited working directory
-/// 3. Standard /bin/sh + inherited working directory
+fn build_spawn_attempts<'a>(
+    resolved_shell: &'a str,
+    has_explicit_command: bool,
+    effective_dir: Option<&'a str>,
+) -> smallvec::SmallVec<[(&'a str, Option<&'a str>); 3]> {
+    let mut attempts = smallvec::SmallVec::<[(&str, Option<&str>); 3]>::new();
+    attempts.push((resolved_shell, effective_dir));
+    if effective_dir.is_some() {
+        attempts.push((resolved_shell, None));
+    }
+    if !has_explicit_command && resolved_shell != "/bin/sh" {
+        attempts.push(("/bin/sh", None));
+    }
+    attempts
+}
+
+/// Spawns a terminal shell process with layered fallbacks, skipping identical retries:
+/// 1. Resolved executable shell (or explicit command) + validated working directory
+/// 2. Same executable + inherited working directory (only when a working directory was applied)
+/// 3. Standard `/bin/sh` + inherited working directory (only for shell spawns when shell != `/bin/sh`)
 pub fn spawn_terminal_pty(
     shell_path: &str,
     command: Option<&[String]>,
@@ -454,20 +574,235 @@ pub fn spawn_terminal_pty(
     spawn_terminal_pty_with_size(shell_path, command, working_directory, None)
 }
 
-/// Spawns a terminal shell process with initial window size and layered fallbacks:
-/// 1. Resolved executable shell + validated working directory
-/// 2. Resolved executable shell + inherited working directory
-/// 3. Standard /bin/sh + inherited working directory
+/// Spawns a terminal shell process with initial window size and layered fallbacks, skipping
+/// identical retries (such as `/bin/sh` fallback when an explicit command is supplied, or
+/// retrying with `None` when no working directory was applied):
+/// 1. Resolved executable shell (or explicit command) + validated working directory
+/// 2. Same executable + inherited working directory (only when a working directory was applied)
+/// 3. Standard `/bin/sh` + inherited working directory (only for shell spawns when shell != `/bin/sh`)
 pub fn spawn_terminal_pty_with_size(
     shell_path: &str,
     command: Option<&[String]>,
     working_directory: Option<&str>,
     initial_size: Option<(u16, u16)>,
 ) -> Result<PtyMaster, PtyError> {
-    let resolved_shell = resolve_executable_shell(shell_path);
+    let has_explicit_command = command.is_some_and(|args| !args.is_empty());
+    let resolved_shell = if has_explicit_command {
+        std::borrow::Cow::Borrowed(shell_path)
+    } else {
+        std::borrow::Cow::Owned(resolve_executable_shell(shell_path))
+    };
     let effective_dir = working_directory.filter(|dir| std::path::Path::new(dir).is_dir());
 
-    spawn_process_with_size(&resolved_shell, command, effective_dir, initial_size)
-        .or_else(|_| spawn_process_with_size(&resolved_shell, command, None, initial_size))
-        .or_else(|_| spawn_process_with_size("/bin/sh", command, None, initial_size))
+    let attempts = build_spawn_attempts(&resolved_shell, has_explicit_command, effective_dir);
+    let mut last_err = None;
+    for (shell, dir) in attempts {
+        match spawn_process_with_size(shell, command, dir, initial_size) {
+            Ok(pty) => return Ok(pty),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| PtyError::Fork("no spawn attempts executed".to_string())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_env_snapshot_reuses_arc_without_invalidation() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let a = get_terminal_env_snapshot();
+        let b = get_terminal_env_snapshot();
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn test_env_snapshot_refreshes_on_invalidation() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const KEY: &str = "VELOX_SNAPSHOT_TEST_VAR";
+        unsafe {
+            std::env::remove_var(KEY);
+        }
+        invalidate_terminal_env_cache();
+        let before = get_terminal_env_snapshot();
+        assert!(
+            !before
+                .cstrings()
+                .iter()
+                .any(|cs| cs.to_bytes().starts_with(b"VELOX_SNAPSHOT_TEST_VAR="))
+        );
+
+        unsafe {
+            std::env::set_var(KEY, "refreshed");
+        }
+        invalidate_terminal_env_cache();
+        let after = get_terminal_env_snapshot();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(
+            after
+                .cstrings()
+                .iter()
+                .any(|cs| cs.to_bytes() == b"VELOX_SNAPSHOT_TEST_VAR=refreshed")
+        );
+        // Earlier Arc snapshot stays immutable and unaffected.
+        assert!(
+            !before
+                .cstrings()
+                .iter()
+                .any(|cs| cs.to_bytes().starts_with(b"VELOX_SNAPSHOT_TEST_VAR="))
+        );
+
+        unsafe {
+            std::env::remove_var(KEY);
+        }
+        invalidate_terminal_env_cache();
+    }
+
+    #[test]
+    fn test_env_snapshot_sets_term_and_colorterm_without_duplicates() {
+        let snap = get_terminal_env_snapshot();
+        let term_entries: Vec<_> = snap
+            .cstrings()
+            .iter()
+            .filter(|cs| cs.to_bytes().starts_with(b"TERM="))
+            .collect();
+        let colorterm_entries: Vec<_> = snap
+            .cstrings()
+            .iter()
+            .filter(|cs| cs.to_bytes().starts_with(b"COLORTERM="))
+            .collect();
+        assert_eq!(term_entries.len(), 1);
+        assert_eq!(
+            term_entries[0].to_bytes(),
+            format!("TERM={VELOX_TERM}").as_bytes()
+        );
+        assert_eq!(colorterm_entries.len(), 1);
+        assert_eq!(
+            colorterm_entries[0].to_bytes(),
+            format!("COLORTERM={VELOX_COLORTERM}").as_bytes()
+        );
+        assert_eq!(snap.envp_ptrs().len(), snap.len() + 1);
+        assert!(snap.envp_ptrs().last().unwrap().is_null());
+    }
+
+    #[test]
+    fn test_env_snapshot_amortizes_large_env_build() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Legacy HashMap implementation for direct before/after comparison.
+        fn build_legacy_hashmap() -> (Vec<CString>, Vec<*const libc::c_char>) {
+            use std::os::unix::ffi::OsStrExt;
+            let mut env_map: std::collections::HashMap<std::ffi::OsString, std::ffi::OsString> =
+                std::env::vars_os().collect();
+            env_map.insert("TERM".into(), VELOX_TERM.into());
+            env_map.insert("COLORTERM".into(), VELOX_COLORTERM.into());
+            let mut env_cstrings = Vec::with_capacity(env_map.len());
+            for (k, v) in env_map {
+                let mut bytes = k.as_bytes().to_vec();
+                bytes.push(b'=');
+                bytes.extend_from_slice(v.as_bytes());
+                if let Ok(cs) = CString::new(bytes) {
+                    env_cstrings.push(cs);
+                }
+            }
+            let mut envp_ptrs: Vec<*const libc::c_char> =
+                env_cstrings.iter().map(|s| s.as_ptr()).collect();
+            envp_ptrs.push(std::ptr::null());
+            (env_cstrings, envp_ptrs)
+        }
+
+        // Seed a large synthetic environment (500 extra vars).
+        let added_keys: Vec<String> = (0..500).map(|i| format!("VELOX_BENCH_ENV_{i}")).collect();
+        unsafe {
+            for (i, k) in added_keys.iter().enumerate() {
+                std::env::set_var(k, format!("value_payload_{i}_0123456789abcdef"));
+            }
+        }
+        invalidate_terminal_env_cache();
+        let _warm = get_terminal_env_snapshot();
+
+        let iters = 200u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let res = build_legacy_hashmap();
+            std::hint::black_box(&res);
+        }
+        let legacy_per = t0.elapsed() / iters;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let res = build_env_cstrings_no_map();
+            std::hint::black_box(&res);
+        }
+        let nomap_per = t1.elapsed() / iters;
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            let snap = get_terminal_env_snapshot();
+            std::hint::black_box(&snap);
+        }
+        let cached_per = t2.elapsed() / iters;
+
+        eprintln!(
+            "[pty-env] {} vars | legacy HashMap: {:?}/spawn | no-map build: {:?}/spawn | snapshot hit: {:?}/spawn",
+            _warm.len(),
+            legacy_per,
+            nomap_per,
+            cached_per
+        );
+
+        unsafe {
+            for k in &added_keys {
+                std::env::remove_var(k);
+            }
+        }
+        invalidate_terminal_env_cache();
+    }
+
+    #[test]
+    fn test_build_spawn_attempts_matrix() {
+        assert_eq!(
+            build_spawn_attempts("/bin/zsh", true, None).as_slice(),
+            &[("/bin/zsh", None)]
+        );
+        assert_eq!(
+            build_spawn_attempts("/bin/zsh", true, Some("/tmp")).as_slice(),
+            &[("/bin/zsh", Some("/tmp")), ("/bin/zsh", None)]
+        );
+        assert_eq!(
+            build_spawn_attempts("/bin/zsh", false, Some("/tmp")).as_slice(),
+            &[
+                ("/bin/zsh", Some("/tmp")),
+                ("/bin/zsh", None),
+                ("/bin/sh", None),
+            ]
+        );
+        assert_eq!(
+            build_spawn_attempts("/bin/zsh", false, None).as_slice(),
+            &[("/bin/zsh", None), ("/bin/sh", None)]
+        );
+        assert_eq!(
+            build_spawn_attempts("/bin/sh", false, Some("/tmp")).as_slice(),
+            &[("/bin/sh", Some("/tmp")), ("/bin/sh", None)]
+        );
+        assert_eq!(
+            build_spawn_attempts("/bin/sh", false, None).as_slice(),
+            &[("/bin/sh", None)]
+        );
+    }
+
+    #[test]
+    fn test_spawn_terminal_pty_explicit_missing_command_returns_error() {
+        let missing = vec!["/nonexistent_dir_velox_test/no_such_bin_99999".to_string()];
+        let err = spawn_terminal_pty("/nonexistent_shell_ignored", Some(&missing), None)
+            .expect_err("explicit missing command must fail without /bin/sh fallback")
+            .to_string();
+        assert!(
+            err.contains("errno 2") || err.contains("No such file or directory"),
+            "unexpected error: {err}"
+        );
+    }
 }

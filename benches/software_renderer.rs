@@ -817,5 +817,87 @@ fn main() {
         );
     }
 
+    // 10. 1080p Single-Row Copy Comparison: Reused Target (partial) vs Alternating Targets (full)
+    {
+        let width = renderer.viewport_width;
+        let height = renderer.viewport_height;
+        let mut alt_a = vec![0u32; (width * height) as usize];
+        let mut alt_b = vec![0u32; (width * height) as usize];
+        let cmp_iters = 500u32;
+
+        // Reused target buffer
+        grid.damage.mark_all();
+        renderer.render(
+            &grid.cells,
+            &grid,
+            &theme,
+            0.0,
+            0.0,
+            false,
+            velox::screen::cursor::CursorShape::Block,
+            0,
+            true,
+            1.0,
+            &mut alt_a,
+        );
+        let start = Instant::now();
+        for i in 0..cmp_iters {
+            grid.damage.clear();
+            grid.damage.mark_dirty(10);
+            grid.cells[10 * cols as usize].character = (b'A' + (i % 26) as u8) as char;
+            renderer.render(
+                &grid.cells,
+                &grid,
+                &theme,
+                0.0,
+                0.0,
+                false,
+                velox::screen::cursor::CursorShape::Block,
+                0,
+                true,
+                1.0,
+                &mut alt_a,
+            );
+        }
+        let reused_elapsed = start.elapsed();
+
+        // Alternating target buffers (forces full copy each frame)
+        let start = Instant::now();
+        for i in 0..cmp_iters {
+            grid.damage.clear();
+            grid.damage.mark_dirty(10);
+            grid.cells[10 * cols as usize].character = (b'A' + (i % 26) as u8) as char;
+            let dst = if i % 2 == 0 { &mut alt_a } else { &mut alt_b };
+            renderer.render(
+                &grid.cells,
+                &grid,
+                &theme,
+                0.0,
+                0.0,
+                false,
+                velox::screen::cursor::CursorShape::Block,
+                0,
+                true,
+                1.0,
+                dst,
+            );
+        }
+        let alt_elapsed = start.elapsed();
+        let row_bytes = (width * renderer.glyph_cache.cell_height * 4) as f64 / 1024.0;
+        let full_bytes = (width * height * 4) as f64 / 1024.0;
+        println!(
+            "10a. Single-Row 1080p Reused Target (partial ~{:.1} KiB): {:?} per frame ({:.2} fps)",
+            row_bytes,
+            reused_elapsed / cmp_iters,
+            (cmp_iters as f64) / reused_elapsed.as_secs_f64()
+        );
+        println!(
+            "10b. Single-Row 1080p Alternating Target (full {:.1} KiB): {:?} per frame ({:.2} fps)",
+            full_bytes,
+            alt_elapsed / cmp_iters,
+            (cmp_iters as f64) / alt_elapsed.as_secs_f64()
+        );
+    }
+
     println!("=== Benchmark Complete ===");
 }

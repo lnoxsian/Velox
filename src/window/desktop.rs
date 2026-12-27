@@ -2,14 +2,21 @@ use crate::window::csd::CsdButtonLayout;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 static STARTUP_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static CURSOR_WARMUP_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 /// Captures `DESKTOP_STARTUP_ID`, clears activation env vars, and seeds `XCURSOR_*` once
 /// during single-threaded process startup so runtime window creation never mutates env.
+///
+/// Uses only non-blocking local sources and `DesktopCache`. If desktop cursor settings are
+/// missing from flat files and not yet cached, a single background thread warms `DesktopCache`
+/// via `gsettings` without blocking the startup critical path.
 pub fn init_startup_env() {
+    let mut env_mutated = false;
     let _ = STARTUP_ID.get_or_init(|| {
         let val = std::env::var("DESKTOP_STARTUP_ID")
             .ok()
@@ -17,24 +24,41 @@ pub fn init_startup_env() {
         unsafe {
             if val.is_some() {
                 std::env::remove_var("DESKTOP_STARTUP_ID");
+                env_mutated = true;
             }
             if std::env::var("XDG_ACTIVATION_TOKEN").is_ok() {
                 std::env::remove_var("XDG_ACTIVATION_TOKEN");
+                env_mutated = true;
             }
         }
         Mutex::new(val)
     });
 
-    if std::env::var("XCURSOR_THEME").is_err() || std::env::var("XCURSOR_SIZE").is_err() {
-        let (theme, size) = detect_cursor_theme_and_size();
+    let missing_theme = std::env::var("XCURSOR_THEME").is_err();
+    let missing_size = std::env::var("XCURSOR_SIZE").is_err();
+    if missing_theme || missing_size {
+        let fast = detect_cursor_theme_and_size_fast();
+        let theme = fast.theme.unwrap_or_else(|| "default".to_string());
+        let size = fast.size.unwrap_or(24);
         unsafe {
-            if std::env::var("XCURSOR_THEME").is_err() {
+            if missing_theme {
                 std::env::set_var("XCURSOR_THEME", &theme);
+                env_mutated = true;
             }
-            if std::env::var("XCURSOR_SIZE").is_err() {
+            if missing_size {
                 std::env::set_var("XCURSOR_SIZE", size.to_string());
+                env_mutated = true;
             }
         }
+        let warm_theme = missing_theme && fast.needs_gsettings_theme;
+        let warm_size = missing_size && fast.needs_gsettings_size;
+        if warm_theme || warm_size {
+            spawn_cursor_cache_warmup(fast.desktop_lower, warm_theme, warm_size);
+        }
+    }
+
+    if env_mutated {
+        crate::pty::invalidate_terminal_env_cache();
     }
 }
 
@@ -714,7 +738,104 @@ pub fn read_system_default_icon_theme() -> Option<String> {
 /// Fast, comprehensive detection of desktop cursor theme and size.
 /// Checks user environment, user desktop files, desktop settings via gsettings/xfconf/kcminput,
 /// environment variables, and system fallbacks in prioritized order to match the host desktop accurately.
-pub fn detect_cursor_theme_and_size() -> (String, u32) {
+struct CursorFastResult {
+    theme: Option<String>,
+    size: Option<u32>,
+    desktop_lower: String,
+    needs_gsettings_theme: bool,
+    needs_gsettings_size: bool,
+}
+
+fn cursor_gsettings_schemas(desktop_lower: &str) -> &'static [&'static str] {
+    if desktop_lower.contains("cinnamon") {
+        &[
+            "org.cinnamon.desktop.interface",
+            "org.gnome.desktop.interface",
+        ]
+    } else if desktop_lower.contains("mate") {
+        &[
+            "org.mate.peripherals-mouse",
+            "org.gnome.desktop.interface",
+            "org.cinnamon.desktop.interface",
+        ]
+    } else {
+        &[
+            "org.gnome.desktop.interface",
+            "org.cinnamon.desktop.interface",
+        ]
+    }
+}
+
+fn query_gsettings_cursor_and_cache(
+    desktop_lower: &str,
+    need_theme: bool,
+    need_size: bool,
+) -> (Option<String>, Option<u32>) {
+    if !need_theme && !need_size {
+        return (None, None);
+    }
+
+    let mut queried_theme: Option<String> = None;
+    let mut queried_size: Option<u32> = None;
+
+    for schema in cursor_gsettings_schemas(desktop_lower) {
+        if need_theme && queried_theme.is_none() {
+            if let Some(s) = run_gsettings_with_timeout(&["get", schema, "cursor-theme"]) {
+                let cleaned = s.trim().trim_matches('\'').trim_matches('"').trim();
+                if !cleaned.is_empty() {
+                    queried_theme = Some(cleaned.to_string());
+                }
+            }
+        }
+
+        if need_size && queried_size.is_none() {
+            if let Some(s) = run_gsettings_with_timeout(&["get", schema, "cursor-size"]) {
+                if let Ok(sz) = s.trim().parse::<u32>() {
+                    if sz > 0 {
+                        queried_size = Some(sz);
+                    }
+                }
+            }
+        }
+
+        if (!need_theme || queried_theme.is_some()) && (!need_size || queried_size.is_some()) {
+            break;
+        }
+    }
+
+    // Always persist results including negative sentinels (`""` / `0`) so failed or missing
+    // gsettings lookups do not repeat 500 ms timeouts on subsequent launches.
+    DesktopCache::update(|entry| {
+        if need_theme {
+            entry.cursor_theme = Some(queried_theme.clone().unwrap_or_default());
+        }
+        if need_size {
+            entry.cursor_size = Some(queried_size.unwrap_or(0));
+        }
+    });
+
+    (queried_theme, queried_size)
+}
+
+fn spawn_cursor_cache_warmup(desktop_lower: String, need_theme: bool, need_size: bool) {
+    if CURSOR_WARMUP_SPAWNED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("velox-cursor-detect".to_string())
+        .spawn(move || {
+            let _ = query_gsettings_cursor_and_cache(&desktop_lower, need_theme, need_size);
+        });
+}
+
+/// Non-blocking cursor theme and size lookup that checks env overrides, flat config files,
+/// `DesktopCache` (including negative cache entries), `XCURSOR_*`, and system defaults.
+/// Never spawns `gsettings` or any other subprocess.
+fn detect_cursor_theme_and_size_fast() -> CursorFastResult {
     // 1. Explicit VELOX_CURSOR_THEME / VELOX_CURSOR_SIZE environment overrides
     let mut theme = std::env::var("VELOX_CURSOR_THEME")
         .ok()
@@ -724,8 +845,16 @@ pub fn detect_cursor_theme_and_size() -> (String, u32) {
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&sz| sz > 0);
 
+    let desktop = current_desktop_env().to_lowercase();
+
     if theme.is_some() && size.is_some() {
-        return (theme.unwrap(), size.unwrap());
+        return CursorFastResult {
+            theme,
+            size,
+            desktop_lower: desktop,
+            needs_gsettings_theme: false,
+            needs_gsettings_size: false,
+        };
     }
 
     // 2. User-specific icon theme configuration (~/.icons/default/index.theme, ~/.local/share/icons/default/index.theme)
@@ -745,11 +874,6 @@ pub fn detect_cursor_theme_and_size() -> (String, u32) {
     }
 
     // 4. Desktop environment flat configs (KDE Plasma, XFCE)
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
-        .or_else(|_| std::env::var("DESKTOP_SESSION"))
-        .unwrap_or_default()
-        .to_lowercase();
-
     if theme.is_none() || size.is_none() {
         if desktop.contains("kde") || desktop.contains("plasma") {
             if let Ok(home) = std::env::var("HOME") {
@@ -784,83 +908,23 @@ pub fn detect_cursor_theme_and_size() -> (String, u32) {
         }
     }
 
-    // 5. Desktop environment gsettings (Cinnamon, GNOME, MATE, etc.) via DesktopCache
+    // 5. Cached gsettings results via DesktopCache (distinguishing uncached `None` from negative sentinel)
+    let mut needs_gsettings_theme = false;
+    let mut needs_gsettings_size = false;
     if theme.is_none() || size.is_none() {
         let cached = DesktopCache::get_or_load();
         if theme.is_none() {
-            if let Some(ref ct) = cached.cursor_theme
-                && !ct.is_empty()
-            {
-                theme = Some(ct.clone());
+            match cached.cursor_theme {
+                Some(ref ct) if !ct.is_empty() => theme = Some(ct.clone()),
+                Some(_) => {} // Negative cache hit: already queried, no theme found.
+                None => needs_gsettings_theme = true,
             }
         }
         if size.is_none() {
-            if let Some(cs) = cached.cursor_size
-                && cs > 0
-            {
-                size = Some(cs);
-            }
-        }
-
-        if theme.is_none() || size.is_none() {
-            let schemas = if desktop.contains("cinnamon") {
-                vec![
-                    "org.cinnamon.desktop.interface",
-                    "org.gnome.desktop.interface",
-                ]
-            } else if desktop.contains("mate") {
-                vec![
-                    "org.mate.peripherals-mouse",
-                    "org.gnome.desktop.interface",
-                    "org.cinnamon.desktop.interface",
-                ]
-            } else {
-                vec![
-                    "org.gnome.desktop.interface",
-                    "org.cinnamon.desktop.interface",
-                ]
-            };
-
-            let mut queried_theme: Option<String> = None;
-            let mut queried_size: Option<u32> = None;
-
-            for schema in schemas {
-                if theme.is_none() {
-                    if let Some(s) = run_gsettings_with_timeout(&["get", schema, "cursor-theme"]) {
-                        let cleaned = s.trim().trim_matches('\'').trim_matches('"').trim();
-                        if !cleaned.is_empty() {
-                            let owned = cleaned.to_string();
-                            theme = Some(owned.clone());
-                            queried_theme = Some(owned);
-                        }
-                    }
-                }
-
-                if size.is_none() {
-                    if let Some(s) = run_gsettings_with_timeout(&["get", schema, "cursor-size"]) {
-                        if let Ok(sz) = s.trim().parse::<u32>() {
-                            if sz > 0 {
-                                size = Some(sz);
-                                queried_size = Some(sz);
-                            }
-                        }
-                    }
-                }
-
-                if theme.is_some() && size.is_some() {
-                    break;
-                }
-            }
-
-            if queried_theme.is_some() || queried_size.is_some() {
-                DesktopCache::update(|entry| {
-                    if let Some(t) = queried_theme {
-                        entry.cursor_theme = Some(t);
-                    }
-                    if let Some(s) = queried_size {
-                        entry.cursor_size = Some(s);
-                    }
-                });
+            match cached.cursor_size {
+                Some(cs) if cs > 0 => size = Some(cs),
+                Some(_) => {} // Negative cache hit: already queried, no size found.
+                None => needs_gsettings_size = true,
             }
         }
     }
@@ -878,9 +942,50 @@ pub fn detect_cursor_theme_and_size() -> (String, u32) {
             .filter(|&sz| sz > 0);
     }
 
-    // 7. System fallback (/usr/share/icons/default/index.theme)
+    // 7. System fallback (/usr/share/icons/default/index.theme, /usr/local/share/icons/default/index.theme)
     if theme.is_none() {
         theme = read_system_default_icon_theme();
+    }
+
+    CursorFastResult {
+        theme,
+        size,
+        desktop_lower: desktop,
+        needs_gsettings_theme,
+        needs_gsettings_size,
+    }
+}
+
+/// Non-blocking detection of desktop cursor theme and size using local files, `DesktopCache`,
+/// environment variables, and system defaults. Never blocks on `gsettings`.
+pub fn detect_cursor_theme_and_size_cached() -> (String, u32) {
+    let fast = detect_cursor_theme_and_size_fast();
+    (
+        fast.theme.unwrap_or_else(|| "default".to_string()),
+        fast.size.unwrap_or(24),
+    )
+}
+
+/// Fast, comprehensive detection of desktop cursor theme and size.
+/// Checks user environment, user desktop files, desktop settings via gsettings/xfconf/kcminput,
+/// environment variables, and system fallbacks in prioritized order to match the host desktop accurately.
+pub fn detect_cursor_theme_and_size() -> (String, u32) {
+    let fast = detect_cursor_theme_and_size_fast();
+    let mut theme = fast.theme;
+    let mut size = fast.size;
+
+    if fast.needs_gsettings_theme || fast.needs_gsettings_size {
+        let (queried_theme, queried_size) = query_gsettings_cursor_and_cache(
+            &fast.desktop_lower,
+            fast.needs_gsettings_theme,
+            fast.needs_gsettings_size,
+        );
+        if let Some(t) = queried_theme {
+            theme = Some(t);
+        }
+        if let Some(s) = queried_size {
+            size = Some(s);
+        }
     }
 
     (
@@ -967,5 +1072,50 @@ gtk-decoration-layout = ':minimize,maximize,close'
         );
         assert!(res.is_none());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_cursor_negative_cache_skips_gsettings_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("desktop_cache.bin");
+        let desktop_env = current_desktop_env();
+        let dconf_mtime = current_dconf_mtime();
+
+        let neg = CachedDesktopSettings {
+            cache_version: DESKTOP_CACHE_VERSION,
+            desktop_env: desktop_env.clone(),
+            dconf_mtime_secs: dconf_mtime.0,
+            dconf_mtime_nanos: dconf_mtime.1,
+            cursor_theme: Some(String::new()),
+            cursor_size: Some(0),
+            ..Default::default()
+        };
+        DesktopCache::store_to_path(&cache_path, &neg);
+
+        let loaded = DesktopCache::load_valid_from_path(&cache_path, &desktop_env, dconf_mtime)
+            .expect("negative cursor cache entry must deserialize as valid");
+        assert_eq!(loaded.cursor_theme.as_deref(), Some(""));
+        assert_eq!(loaded.cursor_size, Some(0));
+
+        if let Ok(mut guard) = IN_MEMORY_DESKTOP_CACHE.lock() {
+            *guard = Some(loaded);
+        }
+
+        let start = Instant::now();
+        let fast = detect_cursor_theme_and_size_fast();
+        assert!(!fast.needs_gsettings_theme);
+        assert!(!fast.needs_gsettings_size);
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        DesktopCache::reset_memory_cache();
+    }
+
+    #[test]
+    fn test_detect_cursor_theme_and_size_cached_is_non_blocking() {
+        let start = Instant::now();
+        let (theme, size) = detect_cursor_theme_and_size_cached();
+        assert!(!theme.is_empty());
+        assert!((12..=128).contains(&size));
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 }

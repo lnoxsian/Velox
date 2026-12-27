@@ -154,7 +154,7 @@ pub struct CursorImageData {
 
 #[inline]
 fn detect_cursor_theme_and_size() -> (String, u32) {
-    crate::window::desktop::detect_cursor_theme_and_size()
+    crate::window::desktop::detect_cursor_theme_and_size_cached()
 }
 
 fn find_cursor_file(theme: &str, aliases: &[&str]) -> Option<PathBuf> {

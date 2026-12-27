@@ -32,6 +32,89 @@ pub const MAX_PTY_READ_BYTES_PER_TURN: usize = 256 * 1024;
 pub const PTY_INFLIGHT_HIGH_WATER: usize = 2 * 1024 * 1024;
 pub const PTY_INFLIGHT_LOW_WATER: usize = 512 * 1024;
 pub const MAX_PTY_WRITE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const SMALL_WRITE_COALESCE_CAP: usize = 4096;
+
+/// Bounded queue of owned write chunks with read offsets and small-append coalescing.
+/// Avoids copying large paste payloads while preventing small-write bursts from exploding
+/// into excessive `libc::write` syscalls.
+#[derive(Default)]
+struct WriteQueue {
+    chunks: VecDeque<(Vec<u8>, usize)>, // (owned buffer, read offset)
+    total_bytes: usize,
+}
+
+impl WriteQueue {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.total_bytes == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[inline]
+    fn front_slice(&self) -> &[u8] {
+        self.chunks
+            .front()
+            .map(|(chunk, offset)| &chunk[*offset..])
+            .unwrap_or(&[])
+    }
+
+    /// Enqueues an owned chunk starting at `offset`, enforcing `MAX_PTY_WRITE_QUEUE_BYTES`.
+    /// Returns the number of bytes dropped due to the cap.
+    fn push_owned(&mut self, mut data: Vec<u8>, offset: usize) -> usize {
+        if offset >= data.len() {
+            return 0;
+        }
+        let rem_len = data.len() - offset;
+        let avail = MAX_PTY_WRITE_QUEUE_BYTES.saturating_sub(self.total_bytes);
+        let to_queue = rem_len.min(avail);
+        let dropped = rem_len - to_queue;
+        if to_queue > 0 {
+            if to_queue <= SMALL_WRITE_COALESCE_CAP
+                && let Some((back, _)) = self.chunks.back_mut()
+                && back.len() + to_queue <= SMALL_WRITE_COALESCE_CAP
+            {
+                back.extend_from_slice(&data[offset..offset + to_queue]);
+            } else {
+                if to_queue < rem_len {
+                    data.truncate(offset + to_queue);
+                }
+                self.chunks.push_back((data, offset));
+            }
+            self.total_bytes += to_queue;
+        }
+        dropped
+    }
+
+    /// Consumes `n` bytes from the front of the queue, releasing completed chunks immediately.
+    fn consume(&mut self, mut n: usize) {
+        n = n.min(self.total_bytes);
+        self.total_bytes -= n;
+        while n > 0 {
+            let Some((chunk, offset)) = self.chunks.front_mut() else {
+                break;
+            };
+            let avail = chunk.len() - *offset;
+            if n >= avail {
+                n -= avail;
+                self.chunks.pop_front();
+            } else {
+                *offset += n;
+                break;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PaneKey {
@@ -449,7 +532,7 @@ fn run_reactor_loop(
 
     let mut fds: HashMap<RawFd, Registration> = HashMap::new();
     let mut key_to_fd: HashMap<PaneKey, RawFd> = HashMap::new();
-    let mut write_buffers: HashMap<RawFd, VecDeque<u8>> = HashMap::new();
+    let mut write_buffers: HashMap<RawFd, WriteQueue> = HashMap::new();
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
 
     'reactor: loop {
@@ -634,8 +717,9 @@ fn run_reactor_loop(
                                 pane_id,
                             };
                             if let Some(&pty_fd) = key_to_fd.get(&key) {
-                                let queue = write_buffers.entry(pty_fd).or_default();
-                                if queue.is_empty() {
+                                let has_pending =
+                                    write_buffers.get(&pty_fd).is_some_and(|q| !q.is_empty());
+                                if !has_pending {
                                     let mut written = 0;
                                     let mut closed = false;
                                     while written < data.len() {
@@ -689,19 +773,16 @@ fn run_reactor_loop(
                                             pane_id: key.pane_id,
                                         });
                                     } else if written < data.len() {
-                                        let rem = &data[written..];
-                                        let avail =
-                                            MAX_PTY_WRITE_QUEUE_BYTES.saturating_sub(queue.len());
-                                        let to_queue = rem.len().min(avail);
-                                        if to_queue < rem.len() {
+                                        let queue = write_buffers.entry(pty_fd).or_default();
+                                        let dropped = queue.push_owned(data, written);
+                                        if dropped > 0 {
                                             log::warn!(
                                                 "Dropping {} bytes exceeding MAX_PTY_WRITE_QUEUE_BYTES on fd {}",
-                                                rem.len() - to_queue,
+                                                dropped,
                                                 pty_fd
                                             );
                                         }
-                                        if to_queue > 0 {
-                                            queue.extend(&rem[..to_queue]);
+                                        if !queue.is_empty() {
                                             has_buffered_writes.store(true, Ordering::Release);
                                             if let Some(reg) = fds.get_mut(&pty_fd) {
                                                 let read_enabled = !reg.read_paused;
@@ -713,21 +794,20 @@ fn run_reactor_loop(
                                                     true,
                                                 );
                                             }
+                                        } else {
+                                            write_buffers.remove(&pty_fd);
                                         }
                                     }
-                                } else {
-                                    let avail =
-                                        MAX_PTY_WRITE_QUEUE_BYTES.saturating_sub(queue.len());
-                                    let to_queue = data.len().min(avail);
-                                    if to_queue < data.len() {
+                                } else if let Some(queue) = write_buffers.get_mut(&pty_fd) {
+                                    let dropped = queue.push_owned(data, 0);
+                                    if dropped > 0 {
                                         log::warn!(
                                             "Dropping {} bytes exceeding MAX_PTY_WRITE_QUEUE_BYTES on fd {}",
-                                            data.len() - to_queue,
+                                            dropped,
                                             pty_fd
                                         );
                                     }
-                                    if to_queue > 0 {
-                                        queue.extend(&data[..to_queue]);
+                                    if !queue.is_empty() {
                                         has_buffered_writes.store(true, Ordering::Release);
                                         if let Some(reg) = fds.get_mut(&pty_fd) {
                                             let read_enabled = !reg.read_paused;
@@ -786,13 +866,13 @@ fn run_reactor_loop(
                     let mut closed = false;
                     if let Some(queue) = write_buffers.get_mut(&fd) {
                         while !queue.is_empty() {
-                            let (first, _) = queue.as_slices();
+                            let first = queue.front_slice();
                             let chunk_len = first.len().min(32768);
                             let res = unsafe {
                                 libc::write(fd, first.as_ptr() as *const libc::c_void, chunk_len)
                             };
                             if res > 0 {
-                                queue.drain(..res as usize);
+                                queue.consume(res as usize);
                             } else if res < 0 {
                                 let err = std::io::Error::last_os_error();
                                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -1307,6 +1387,90 @@ mod tests {
             !handle.has_buffered_writes(),
             "Initially no buffered writes"
         );
+    }
+
+    #[test]
+    fn test_write_queue_preserves_order_across_short_writes() {
+        let mut q = WriteQueue::default();
+        let mut expected = Vec::new();
+
+        let c1: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
+        let offset1 = 1234;
+        expected.extend_from_slice(&c1[offset1..]);
+        assert_eq!(q.push_owned(c1, offset1), 0);
+
+        let c2: Vec<u8> = (0..20_000).map(|i| ((i + 17) % 251) as u8).collect();
+        expected.extend_from_slice(&c2);
+        assert_eq!(q.push_owned(c2, 0), 0);
+
+        let c3 = b"tail-bytes".to_vec();
+        expected.extend_from_slice(&c3);
+        assert_eq!(q.push_owned(c3, 0), 0);
+
+        let pattern = [1usize, 7, 13_337, 32_768];
+        let mut out = Vec::with_capacity(expected.len());
+        let mut idx = 0usize;
+        while !q.is_empty() {
+            let first = q.front_slice();
+            let take = first.len().min(pattern[idx % pattern.len()]);
+            idx += 1;
+            out.extend_from_slice(&first[..take]);
+            q.consume(take);
+        }
+
+        assert_eq!(out, expected);
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.chunk_count(), 0);
+    }
+
+    #[test]
+    fn test_write_queue_enforces_16mib_cap_and_drops_excess() {
+        let mut q = WriteQueue::default();
+        let chunk_size = 5 * 1024 * 1024;
+        let offset = 1024;
+        let mut expected = Vec::new();
+        let mut total_dropped = 0usize;
+
+        for i in 0..4u8 {
+            let chunk = vec![i.wrapping_add(1); chunk_size + offset];
+            let rem = chunk.len() - offset;
+            let avail = MAX_PTY_WRITE_QUEUE_BYTES.saturating_sub(expected.len());
+            let keep = rem.min(avail);
+            expected.extend_from_slice(&chunk[offset..offset + keep]);
+            total_dropped += q.push_owned(chunk, offset);
+        }
+
+        assert_eq!(q.len(), MAX_PTY_WRITE_QUEUE_BYTES);
+        assert_eq!(total_dropped, 4 * chunk_size - MAX_PTY_WRITE_QUEUE_BYTES);
+
+        let mut out = Vec::with_capacity(MAX_PTY_WRITE_QUEUE_BYTES);
+        while !q.is_empty() {
+            let first = q.front_slice();
+            let len = first.len();
+            out.extend_from_slice(first);
+            q.consume(len);
+        }
+        assert_eq!(out, expected);
+        assert_eq!(q.chunk_count(), 0);
+    }
+
+    #[test]
+    fn test_write_queue_releases_completed_chunks_and_coalesces_small_appends() {
+        let mut q = WriteQueue::default();
+        // Large chunk is stored separately
+        assert_eq!(q.push_owned(vec![b'A'; 8192], 0), 0);
+        assert_eq!(q.chunk_count(), 1);
+        // Drain it completely -> immediately released
+        q.consume(8192);
+        assert_eq!(q.chunk_count(), 0);
+        assert!(q.is_empty());
+
+        // Small appends coalesce into a single tail chunk up to SMALL_WRITE_COALESCE_CAP
+        for _ in 0..100 {
+            assert_eq!(q.push_owned(vec![b'x'; 16], 0), 0);
+        }
+        assert_eq!(q.len(), 1600);
+        assert_eq!(q.chunk_count(), 1);
     }
 
     #[test]

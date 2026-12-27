@@ -243,12 +243,15 @@ pub struct WindowState {
     pub visual_bell_until: Option<std::time::Instant>,
     pub last_bell_sound_at: Option<std::time::Instant>,
     pub last_bell_notify_at: Option<std::time::Instant>,
+    pub last_osc_notify_at: Option<std::time::Instant>,
 }
 
 static ACTIVE_BELL_SOUND_THREADS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 const MAX_BELL_SOUND_THREADS: usize = 2;
 const BELL_SOUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const BELL_NOTIFY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
+const OSC_BELL_SUPPRESSION_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn find_in_path(bin: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -473,6 +476,7 @@ impl WindowState {
             visual_bell_until: None,
             last_bell_sound_at: None,
             last_bell_notify_at: None,
+            last_osc_notify_at: None,
         }
     }
 
@@ -484,9 +488,23 @@ impl WindowState {
             && (!self.config.bell_notify_only_when_unfocused() || !self.is_focused)
     }
 
+    /// Returns whether the generic `"Bell in ..."` desktop notification should be suppressed
+    /// because an OSC 9/777 notification arrived in the same batch or within `OSC_BELL_SUPPRESSION_WINDOW`.
+    #[inline]
+    fn should_suppress_bell_notification(
+        &self,
+        same_batch_has_osc: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        same_batch_has_osc
+            || self
+                .last_osc_notify_at
+                .is_some_and(|t| now.duration_since(t) < OSC_BELL_SUPPRESSION_WINDOW)
+    }
+
     /// Sends queued OSC desktop notifications (OSC 9 / OSC 777), respecting
     /// `bell_notification`, `bell_notify_only_when_unfocused`, and current window focus state.
-    pub fn dispatch_pending_notifications(&self, notifications: Vec<(String, String)>) {
+    pub fn dispatch_pending_notifications(&mut self, notifications: Vec<(String, String)>) {
         if notifications.is_empty() {
             return;
         }
@@ -500,6 +518,7 @@ impl WindowState {
             );
             return;
         }
+        self.last_osc_notify_at = Some(std::time::Instant::now());
         for (title, body) in notifications {
             log::debug!(
                 "Dispatching OSC notification '{}' (bell_notification={}, only_unfocused={}, is_focused={})",
@@ -515,6 +534,12 @@ impl WindowState {
     /// Triggers terminal bell alerts (audible sound, desktop notification,
     /// visual flash, and window urgency hint) according to configuration.
     pub fn trigger_bell_alert(&mut self, tab_title: &str) {
+        self.trigger_bell_alert_with_options(tab_title, false);
+    }
+
+    /// Triggers terminal bell alerts, optionally suppressing only the generic desktop
+    /// notification (for example, when an OSC 9/777 notification was emitted in the same batch).
+    pub fn trigger_bell_alert_with_options(&mut self, tab_title: &str, suppress_notification: bool) {
         let now = std::time::Instant::now();
 
         if self.config.audible_bell() {
@@ -530,10 +555,15 @@ impl WindowState {
             }
         }
 
-        if self.should_send_desktop_notification() {
+        if self.should_suppress_bell_notification(suppress_notification, now) {
+            log::debug!(
+                "Suppressing generic bell notification due to OSC notification (same_batch={})",
+                suppress_notification,
+            );
+        } else if self.should_send_desktop_notification() {
             let notify_cooldown_ok = self
                 .last_bell_notify_at
-                .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(1));
+                .is_none_or(|t| now.duration_since(t) >= BELL_NOTIFY_COOLDOWN);
             if notify_cooldown_ok {
                 self.last_bell_notify_at = Some(now);
                 let body = if tab_title.trim().is_empty() {
@@ -2608,6 +2638,9 @@ impl App {
         let mut window = window_res?;
         let assets = assets_res?;
         crate::diagnostics::StartupProfiler::mark("window_and_fonts_ready");
+        // Primary font is resolved; index system fallback fonts asynchronously so
+        // first CJK/emoji/symbol PTY output does not stall rendering on cold load.
+        crate::font::fallback::warm_system_font_db_in_background();
 
         if config.repeat_delay().is_some() || config.repeat_rate().is_some() {
             window.set_key_repeat(config.repeat_delay(), config.repeat_rate());
@@ -2825,6 +2858,7 @@ impl App {
             visual_bell_until: None,
             last_bell_sound_at: None,
             last_bell_notify_at: None,
+            last_osc_notify_at: None,
         };
 
         window_state.window.set_opacity(window_state.opacity);
@@ -3149,11 +3183,12 @@ impl App {
         bell_tab_title: Option<&str>,
         pending_notifications: Vec<(String, String)>,
     ) {
-        if let Some(tab_title) = bell_tab_title {
-            ws.trigger_bell_alert(tab_title);
-        }
-        if !pending_notifications.is_empty() {
+        let has_osc_notifications = !pending_notifications.is_empty();
+        if has_osc_notifications {
             ws.dispatch_pending_notifications(pending_notifications);
+        }
+        if let Some(tab_title) = bell_tab_title {
+            ws.trigger_bell_alert_with_options(tab_title, has_osc_notifications);
         }
     }
 
@@ -4741,5 +4776,57 @@ mod tests {
         assert!(ws.visual_bell_until.is_none());
         assert!(ws.needs_redraw);
         assert!(!ws.should_send_desktop_notification());
+    }
+
+    #[test]
+    fn test_bell_notification_suppressed_with_same_batch_osc_keeps_visual_bell() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws.config.window.audible_bell = Some(false);
+        ws.config.window.bell_notification = Some(true);
+        ws.config.window.bell_notify_only_when_unfocused = Some(false);
+        ws.config.window.visible_bell = Some(true);
+        ws.is_focused = false;
+
+        ws.trigger_bell_alert_with_options("bash", true);
+        assert!(ws.last_bell_notify_at.is_none());
+        assert!(ws.visual_bell_until.is_some());
+        assert!(ws.needs_redraw);
+    }
+
+    #[test]
+    fn test_bell_notification_suppressed_within_osc_window_and_resumes_after() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws.config.window.audible_bell = Some(false);
+        ws.config.window.bell_notification = Some(true);
+        ws.config.window.bell_notify_only_when_unfocused = Some(false);
+        ws.config.window.visible_bell = Some(true);
+        let now = std::time::Instant::now();
+
+        ws.last_osc_notify_at = Some(now);
+        assert!(ws.should_suppress_bell_notification(false, now));
+        ws.trigger_bell_alert("bash");
+        assert!(ws.last_bell_notify_at.is_none());
+        assert!(ws.visual_bell_until.is_some());
+        assert!(ws.needs_redraw);
+
+        ws.last_osc_notify_at = now.checked_sub(std::time::Duration::from_secs(2));
+        assert!(!ws.should_suppress_bell_notification(false, now));
+    }
+
+    #[test]
+    fn test_dispatch_terminal_side_effects_suppresses_bell_notify_with_pending_osc() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws.config.window.audible_bell = Some(false);
+        ws.config.window.bell_notification = Some(false);
+        ws.config.window.visible_bell = Some(true);
+
+        App::dispatch_terminal_side_effects(
+            &mut ws,
+            Some("bash"),
+            vec![("Done".to_string(), "ok".to_string())],
+        );
+        assert!(ws.last_bell_notify_at.is_none());
+        assert!(ws.visual_bell_until.is_some());
+        assert!(ws.needs_redraw);
     }
 }

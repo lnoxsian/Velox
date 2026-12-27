@@ -374,6 +374,7 @@ pub struct CpuRenderer {
     prev_tab_bar_hash: u64,
     prev_separators_hash: u64,
     last_target_ptr: usize,
+    last_target_len: usize,
     pub csd_height: u32,
     pub prev_csd_hash: u64,
     pub active_search_matches: Vec<crate::screen::search::SearchMatch>,
@@ -560,6 +561,7 @@ impl CpuRenderer {
             prev_tab_bar_hash: 0,
             prev_separators_hash: 0,
             last_target_ptr: 0,
+            last_target_len: 0,
             csd_height: 0,
             prev_csd_hash: 0,
             active_search_matches: Vec::new(),
@@ -711,6 +713,12 @@ impl CpuRenderer {
         .expect("Failed to initialize CpuRenderer")
     }
 
+    #[inline]
+    fn invalidate_target_buffer(&mut self) {
+        self.last_target_ptr = 0;
+        self.last_target_len = 0;
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         let width = width.max(1);
         let height = height.max(1);
@@ -719,7 +727,7 @@ impl CpuRenderer {
         }
         self.viewport_width = width;
         self.viewport_height = height;
-        self.last_target_ptr = 0;
+        self.invalidate_target_buffer();
         self.prev_csd_hash = 0;
         if self.framebuffer.resize(width, height) {
             let rows = (height / self.glyph_cache.cell_height.max(1)).max(1) as usize;
@@ -773,7 +781,7 @@ impl CpuRenderer {
         self.damage.mark_all();
         crate::diagnostics::ResizeStats::record_pane_state_clear();
         self.pane_states.clear();
-        self.last_target_ptr = 0;
+        self.invalidate_target_buffer();
     }
 
     pub fn set_tab_font_size(&mut self, font_size: f32) {
@@ -788,7 +796,7 @@ impl CpuRenderer {
         self.damage.mark_all();
         crate::diagnostics::ResizeStats::record_pane_state_clear();
         self.pane_states.clear();
-        self.last_target_ptr = 0;
+        self.invalidate_target_buffer();
     }
 
     pub fn set_nerd_font_scale(&mut self, scale: f32) {
@@ -799,7 +807,7 @@ impl CpuRenderer {
         self.damage.mark_all();
         crate::diagnostics::ResizeStats::record_pane_state_clear();
         self.pane_states.clear();
-        self.last_target_ptr = 0;
+        self.invalidate_target_buffer();
     }
 
     /// Dynamically hot-replaces the font family, font size, line height, and tab font size,
@@ -828,7 +836,7 @@ impl CpuRenderer {
         let rows = (self.viewport_height / self.glyph_cache.cell_height.max(1)).max(1) as usize;
         self.damage.resize(rows);
         self.damage.mark_all();
-        self.last_target_ptr = 0;
+        self.invalidate_target_buffer();
         Ok(())
     }
 
@@ -840,7 +848,7 @@ impl CpuRenderer {
         self.prev_separators_hash = 0;
         self.prev_csd_hash = 0;
         self.pane_states.clear();
-        self.last_target_ptr = 0;
+        self.invalidate_target_buffer();
         self.damage.mark_all();
     }
 
@@ -862,7 +870,7 @@ impl CpuRenderer {
         self.prev_separators_hash = 0;
         self.prev_csd_hash = 0;
         self.pane_states.clear();
-        self.last_target_ptr = 0;
+        self.invalidate_target_buffer();
         self.damage.mark_all();
     }
 
@@ -886,7 +894,7 @@ impl CpuRenderer {
         self.primitive_clip_fb.resize(1, 1);
         self.primitive_clip_fb.release_memory();
         self.prev_csd_hash = 0;
-        self.last_target_ptr = 0;
+        self.invalidate_target_buffer();
     }
 
     /// Prune fallback fonts that haven't been accessed for at least `max_idle`.
@@ -3463,10 +3471,13 @@ impl CpuRenderer {
         if !force_redraw && !self.damage.has_damage() {
             if let Some(buf) = target_buffer {
                 let current_ptr = buf.as_ptr() as usize;
-                if current_ptr != self.last_target_ptr && buf.len() == self.framebuffer.pixels.len()
+                let target_len = buf.len();
+                if (current_ptr != self.last_target_ptr || target_len != self.last_target_len)
+                    && target_len == self.framebuffer.pixels.len()
                 {
                     buf.copy_from_slice(self.framebuffer.as_slice());
                     self.last_target_ptr = current_ptr;
+                    self.last_target_len = target_len;
                 }
             }
             return None;
@@ -3526,11 +3537,31 @@ impl CpuRenderer {
         self.prev_tab_bar_hash = new_tab_bar_hash;
 
         // 9. Present to target buffer (if provided)
-        if let Some(buf) = target_buffer
-            && buf.len() == self.framebuffer.pixels.len()
-        {
-            buf.copy_from_slice(self.framebuffer.as_slice());
-            self.last_target_ptr = buf.as_ptr() as usize;
+        match target_buffer {
+            Some(buf) if buf.len() == self.framebuffer.pixels.len() => {
+                let current_ptr = buf.as_ptr() as usize;
+                let target_len = buf.len();
+                let same_target =
+                    current_ptr == self.last_target_ptr && target_len == self.last_target_len;
+                let full_copy = self.damage.full_redraw
+                    || (min_damaged_y == 0 && max_damaged_y >= self.viewport_height);
+                let _ = copy_framebuffer_to_target(
+                    self.framebuffer.as_slice(),
+                    self.viewport_width,
+                    self.viewport_height,
+                    buf,
+                    same_target,
+                    full_copy,
+                    min_damaged_y,
+                    max_damaged_y,
+                );
+                self.last_target_ptr = current_ptr;
+                self.last_target_len = target_len;
+            }
+            _ => {
+                // Framebuffer may have diverged from any previously-targeted buffer.
+                self.invalidate_target_buffer();
+            }
         }
 
         self.damage.clear();
@@ -3546,6 +3577,40 @@ impl CpuRenderer {
             None
         }
     }
+}
+
+/// Copies either the full framebuffer or only the damaged vertical row band `[min_y, max_y)`
+/// into `target`. Returns the number of `u32` pixels copied.
+#[allow(clippy::too_many_arguments)]
+fn copy_framebuffer_to_target(
+    fb: &[u32],
+    width: u32,
+    height: u32,
+    target: &mut [u32],
+    same_target: bool,
+    full_copy: bool,
+    min_y: u32,
+    max_y: u32,
+) -> usize {
+    if fb.len() != target.len() {
+        return 0;
+    }
+    if !same_target || full_copy {
+        target.copy_from_slice(fb);
+        return fb.len();
+    }
+    if min_y < max_y {
+        let stride = width as usize;
+        let y0 = min_y.min(height) as usize;
+        let y1 = max_y.min(height) as usize;
+        let start = y0.saturating_mul(stride);
+        let end = y1.saturating_mul(stride).min(target.len());
+        if start < end {
+            target[start..end].copy_from_slice(&fb[start..end]);
+            return end - start;
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -3770,5 +3835,204 @@ mod tests {
             &layout,
             &palette,
         );
+    }
+
+    fn make_single_pane_data<'a>(
+        grid: &'a Grid,
+        theme: &'a Theme,
+        cw: f32,
+        ch: f32,
+    ) -> CpuPaneRenderData<'a> {
+        CpuPaneRenderData {
+            pane_id: 1,
+            rect: PaneRect {
+                pane_id: 1,
+                x: 0.0,
+                y: 0.0,
+                width: grid.width as f32 * cw,
+                height: grid.height as f32 * ch,
+                padding_x: 0.0,
+                padding_y: 0.0,
+                cols: grid.width,
+                rows: grid.height,
+                cell_width: cw,
+                cell_height: ch,
+            },
+            cells: &grid.cells,
+            grid,
+            font_size: 14.0,
+            theme,
+            bold_is_bright: true,
+            cursor_visible: false,
+            cursor_shape: CursorShape::Block,
+            display_cursor_x: 0,
+            is_active: true,
+        }
+    }
+
+    #[test]
+    fn test_copy_framebuffer_to_target_partial_full_empty_and_clamped() {
+        let width = 10u32;
+        let height = 8u32;
+        let fb: Vec<u32> = (0..(width * height)).collect();
+
+        // Full copy when target changed
+        let mut dst = vec![0xDEAD_BEEFu32; (width * height) as usize];
+        let copied = copy_framebuffer_to_target(&fb, width, height, &mut dst, false, false, 2, 4);
+        assert_eq!(copied, (width * height) as usize);
+        assert_eq!(dst, fb);
+
+        // Partial copy on same target copies only [2..4)
+        let mut dst = vec![0xCAFE_BABEu32; (width * height) as usize];
+        let copied = copy_framebuffer_to_target(&fb, width, height, &mut dst, true, false, 2, 4);
+        assert_eq!(copied, 20);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let idx = y * width as usize + x;
+                if (2..4).contains(&y) {
+                    assert_eq!(dst[idx], fb[idx]);
+                } else {
+                    assert_eq!(dst[idx], 0xCAFE_BABEu32);
+                }
+            }
+        }
+
+        // Empty damage copies 0 pixels
+        let copied = copy_framebuffer_to_target(&fb, width, height, &mut dst, true, false, 5, 5);
+        assert_eq!(copied, 0);
+
+        // Out-of-bounds max_y clamps cleanly to height
+        let copied = copy_framebuffer_to_target(&fb, width, height, &mut dst, true, false, 6, 999);
+        assert_eq!(copied, 20);
+        assert_eq!(&dst[60..80], &fb[60..80]);
+
+        // Mismatched lengths safely copy 0
+        let mut short = vec![0u32; 4];
+        assert_eq!(
+            copy_framebuffer_to_target(&fb, width, height, &mut short, false, true, 0, 8),
+            0
+        );
+    }
+
+    #[test]
+    fn test_render_splits_partial_copy_updates_only_damaged_rows_on_same_target() {
+        let theme = Theme::default();
+        let w = 200u32;
+        let h = 160u32;
+        let mut renderer = CpuRenderer::new("monospace", 12.0, 1.0, &theme, w, h, true, 1.0);
+        let cw = renderer.glyph_cache.cell_width as f32;
+        let ch = renderer.glyph_cache.cell_height as f32;
+        let cols = (w as f32 / cw) as usize;
+        let rows = (h as f32 / ch) as usize;
+        assert!(rows >= 4);
+
+        let mut grid = Grid::new(cols, rows, theme.default_fg, theme.default_bg, 0, false);
+        let mut target = vec![0u32; (w * h) as usize];
+
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], 1.0, 0.0, true, Some(&mut target), None, None, None);
+        assert_eq!(target, renderer.framebuffer.pixels);
+
+        // Write sentinel into undamaged rows (row 0 and last row)
+        let sentinel = 0x1122_3344u32;
+        let ch_px = ch as usize;
+        let w_px = w as usize;
+        for x in 0..w_px {
+            target[x] = sentinel;
+            target[(h as usize - 1) * w_px + x] = sentinel;
+        }
+
+        // Dirty only middle row
+        let dirty_row = rows / 2;
+        grid.damage.clear();
+        grid.cells[dirty_row * cols].character = 'Z';
+        grid.damage.mark_dirty(dirty_row);
+
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        let dmg = renderer
+            .render_splits(&[pane], &[], 1.0, 0.0, true, Some(&mut target), None, None, None)
+            .expect("dirty row must emit damage");
+
+        let y0 = dmg.y as usize;
+        let y1 = (dmg.y + dmg.height) as usize;
+        assert_eq!(&target[y0 * w_px..y1 * w_px], &renderer.framebuffer.pixels[y0 * w_px..y1 * w_px]);
+        assert!(y0 >= ch_px || y1 < (h as usize - 1));
+        assert_eq!(target[0], sentinel, "undamaged top row must not be overwritten");
+        assert_eq!(
+            target[(h as usize - 1) * w_px],
+            sentinel,
+            "undamaged bottom row must not be overwritten"
+        );
+    }
+
+    #[test]
+    fn test_render_splits_full_copy_when_target_buffer_changes() {
+        let theme = Theme::default();
+        let w = 200u32;
+        let h = 160u32;
+        let mut renderer = CpuRenderer::new("monospace", 12.0, 1.0, &theme, w, h, true, 1.0);
+        let cw = renderer.glyph_cache.cell_width as f32;
+        let ch = renderer.glyph_cache.cell_height as f32;
+        let cols = (w as f32 / cw) as usize;
+        let rows = (h as f32 / ch) as usize;
+
+        let mut grid = Grid::new(cols, rows, theme.default_fg, theme.default_bg, 0, false);
+        grid.cells[0].character = 'A';
+        let mut target_a = vec![0u32; (w * h) as usize];
+        let mut target_b = vec![0xDEAD_BEEFu32; (w * h) as usize];
+
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], 1.0, 0.0, true, Some(&mut target_a), None, None, None);
+
+        // Dirty only row 1 and switch to target_b
+        grid.damage.clear();
+        grid.cells[cols].character = 'B';
+        grid.damage.mark_dirty(1);
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], 1.0, 0.0, true, Some(&mut target_b), None, None, None);
+        assert_eq!(target_b, renderer.framebuffer.pixels);
+
+        // No-damage frame into target_a must also perform a full copy because target changed from target_b
+        target_a.fill(0xCAFE_BABEu32);
+        grid.damage.clear();
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        assert!(
+            renderer
+                .render_splits(&[pane], &[], 1.0, 0.0, true, Some(&mut target_a), None, None, None)
+                .is_none()
+        );
+        assert_eq!(target_a, renderer.framebuffer.pixels);
+    }
+
+    #[test]
+    fn test_render_splits_invalidates_target_on_none_dirty_render() {
+        let theme = Theme::default();
+        let w = 200u32;
+        let h = 160u32;
+        let mut renderer = CpuRenderer::new("monospace", 12.0, 1.0, &theme, w, h, true, 1.0);
+        let cw = renderer.glyph_cache.cell_width as f32;
+        let ch = renderer.glyph_cache.cell_height as f32;
+        let cols = (w as f32 / cw) as usize;
+        let rows = (h as f32 / ch) as usize;
+
+        let mut grid = Grid::new(cols, rows, theme.default_fg, theme.default_bg, 0, false);
+        let mut target = vec![0u32; (w * h) as usize];
+
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], 1.0, 0.0, true, Some(&mut target), None, None, None);
+
+        // Dirty render with target_buffer: None updates framebuffer but not `target`
+        grid.damage.clear();
+        grid.cells[0].character = 'X';
+        grid.damage.mark_dirty(0);
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], 1.0, 0.0, true, None, None, None, None);
+        assert_ne!(target, renderer.framebuffer.pixels);
+
+        // Next call with Some(&mut target) and no new damage must still sync the updated framebuffer
+        grid.damage.clear();
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], 1.0, 0.0, true, Some(&mut target), None, None, None);
+        assert_eq!(target, renderer.framebuffer.pixels);
     }
 }

@@ -4,6 +4,7 @@ use ahash::AHashSet;
 use fontdb::Database;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub const MAX_FALLBACK_FONTS: usize = 4;
@@ -11,6 +12,13 @@ pub const MAX_FALLBACK_BYTES: usize = 16 * 1024 * 1024; // 16 MB resident fallba
 pub const MAX_MISSING_CHARS: usize = 4096;
 
 static SYSTEM_FONT_DB: OnceLock<Arc<Database>> = OnceLock::new();
+static FONT_DB_WARMUP_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if the shared system font database has finished initializing.
+#[inline]
+pub fn is_system_font_db_ready() -> bool {
+    SYSTEM_FONT_DB.get().is_some()
+}
 
 /// Returns the shared, lazily-initialized system font database.
 /// Avoids loading and parsing font directories multiple times across loaders and fallback managers.
@@ -19,6 +27,7 @@ pub fn get_system_font_db() -> &'static Arc<Database> {
         let mut db = Database::new();
         db.load_system_fonts();
         crate::memory::trim_allocator_memory();
+        crate::diagnostics::StartupProfiler::mark("fontdb_ready");
         Arc::new(db)
     })
 }
@@ -28,6 +37,12 @@ pub fn get_system_font_db() -> &'static Arc<Database> {
 /// fallback fonts (emojis, CJK, symbols) index in parallel.
 pub fn warm_system_font_db_in_background() {
     if SYSTEM_FONT_DB.get().is_some() {
+        return;
+    }
+    if FONT_DB_WARMUP_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
         return;
     }
     let _ = std::thread::Builder::new()
@@ -641,5 +656,18 @@ mod tests {
         assert_eq!(manager.missing_chars.len(), MAX_MISSING_CHARS);
         let newest = char::from_u32(0x10_0000 + (MAX_MISSING_CHARS as u32 + 49)).unwrap();
         assert!(manager.missing_chars.contains(&newest));
+    }
+
+    #[test]
+    fn test_warm_system_font_db_in_background_is_idempotent() {
+        warm_system_font_db_in_background();
+        warm_system_font_db_in_background();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !is_system_font_db_ready() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(is_system_font_db_ready());
+        let db = get_system_font_db();
+        assert!(db.len() > 0 || !std::path::Path::new("/usr/share/fonts").exists());
     }
 }

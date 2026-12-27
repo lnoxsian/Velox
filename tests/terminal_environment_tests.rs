@@ -182,6 +182,7 @@ fn test_spawn_process_interactive_shell_preserves_environment() {
     unsafe {
         std::env::set_var("VELOX_TEST_INHERITED", "value-from-parent");
     }
+    velox::pty::invalidate_terminal_env_cache();
 
     let pty = spawn_process("/bin/sh", None, None).expect("spawn_process failed");
     std::thread::sleep(std::time::Duration::from_millis(50));

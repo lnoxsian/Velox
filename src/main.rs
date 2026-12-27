@@ -15,8 +15,6 @@ fn main() {
             std::env::set_var("VELOX_BACKEND", b);
         }
     }
-    // Capture/clear startup env vars and seed XCURSOR_* once while single-threaded.
-    velox::window::desktop::init_startup_env();
 
     if cli_opts.banner {
         CliOptions::print_banner();
@@ -90,6 +88,11 @@ fn main() {
     }
 
     cli_opts.single_instance = single_instance;
+
+    // Capture/clear startup env vars and seed XCURSOR_* once while single-threaded,
+    // only when this invocation is actually launching a GUI window.
+    velox::window::desktop::init_startup_env();
+    velox::diagnostics::StartupProfiler::mark("startup_env_ready");
 
     log::info!(
         "Initialized Velox with native pure-Rust zero-C-libraries display backend and CPU software renderer."
