@@ -1,23 +1,119 @@
 #!/usr/bin/env bash
 
-SCROLLBACK_ONLY=false
-GRID_ONLY=false
-BOX_ONLY=false
-STYLES_ONLY=false
+RUN_ALL=true
+RUN_ASCII=false
+RUN_STYLES=false
+RUN_CURSOR=false
+RUN_BOX=false
+RUN_BLOCKS=false
+RUN_POWERLINE=false
+RUN_LINKS=false
+RUN_EMOJI=false
+RUN_I18N=false
+RUN_COLORS=false
+RUN_CLIPBOARD=false
+RUN_PROGRESS=false
+RUN_GRID=false
+RUN_SCROLLBACK=false
+RUN_NOTIFY=false
+
+print_help() {
+    cat << 'EOF'
+Usage: testren.bash [OPTIONS]
+
+Velox Terminal & Font Compatibility Benchmark.
+When called with no section flags, runs the full benchmark suite (sections 1-14).
+One or more section flags may be combined to run only those specific sections.
+
+General Options:
+  -h, --help                         Show this help message and exit
+  --all                              Run all benchmark sections (default)
+
+Section Options:
+  --ascii                            1.  ASCII & base printable characters
+  --styles, --style, --bold-italic   2.  Text attributes, ANSI SGR & font style variants
+  --cursor                           3.  DECSCUSR cursor shapes (block, underline, beam)
+  --box, --box-only, --box-draw      4.  Unicode box drawing benchmark (U+2500 - U+257F)
+  --blocks, --braille                5.  Block elements & Braille patterns
+  --powerline, --nerd, --icons       6.  Powerline symbols & Nerd Font dev icons
+  --links, --hyperlinks, --osc8      7.  OSC 8 hyperlinks & auto-detected URLs
+  --emoji, --emojis                  8.  Emojis, flags & mixed-width CJK characters
+  --i18n, --unicode, --combining     9.  Combining characters & international alphabets
+  --colors, --color, --truecolor     10. 256-color ramp & 24-bit Truecolor RGB gradients
+  --clipboard, --osc52, --colons     11. SGR colon sub-parameters & OSC 52 clipboard
+  --progress, --spinners             12. Progress bars & animated spinners
+  --grid, --full-grid                13. Corner-to-corner matrix grid & alternate buffer test
+  --notify, --notification, --bell   14. Terminal bell (BEL) & OSC 9 / OSC 777 notifications
+  --scrollback, --scroll-back        15. Scrollback buffer 1,500-line stress test
+
+Examples:
+  ./testren.bash --help
+  ./testren.bash --bell
+  ./testren.bash --styles --box
+  ./testren.bash --progress --notify
+EOF
+}
 
 for arg in "$@"; do
-    if [ "$arg" = "--scroll-back" ] || [ "$arg" = "--scrollback" ]; then
-        SCROLLBACK_ONLY=true
-    fi
-    if [ "$arg" = "--grid" ] || [ "$arg" = "--full-grid" ]; then
-        GRID_ONLY=true
-    fi
-    if [ "$arg" = "--box" ] || [ "$arg" = "--box-only" ] || [ "$arg" = "--box-draw" ]; then
-        BOX_ONLY=true
-    fi
-    if [ "$arg" = "--styles" ] || [ "$arg" = "--style" ] || [ "$arg" = "--bold-italic" ]; then
-        STYLES_ONLY=true
-    fi
+    case "$arg" in
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        --all)
+            RUN_ALL=true
+            ;;
+        --ascii)
+            RUN_ASCII=true; RUN_ALL=false
+            ;;
+        --styles|--style|--bold-italic)
+            RUN_STYLES=true; RUN_ALL=false
+            ;;
+        --cursor)
+            RUN_CURSOR=true; RUN_ALL=false
+            ;;
+        --box|--box-only|--box-draw)
+            RUN_BOX=true; RUN_ALL=false
+            ;;
+        --blocks|--braille)
+            RUN_BLOCKS=true; RUN_ALL=false
+            ;;
+        --powerline|--nerd|--icons)
+            RUN_POWERLINE=true; RUN_ALL=false
+            ;;
+        --links|--hyperlinks|--osc8)
+            RUN_LINKS=true; RUN_ALL=false
+            ;;
+        --emoji|--emojis)
+            RUN_EMOJI=true; RUN_ALL=false
+            ;;
+        --i18n|--unicode|--combining)
+            RUN_I18N=true; RUN_ALL=false
+            ;;
+        --colors|--color|--truecolor)
+            RUN_COLORS=true; RUN_ALL=false
+            ;;
+        --clipboard|--osc52|--colons)
+            RUN_CLIPBOARD=true; RUN_ALL=false
+            ;;
+        --progress|--spinners)
+            RUN_PROGRESS=true; RUN_ALL=false
+            ;;
+        --grid|--full-grid)
+            RUN_GRID=true; RUN_ALL=false
+            ;;
+        --scrollback|--scroll-back)
+            RUN_SCROLLBACK=true; RUN_ALL=false
+            ;;
+        --notify|--notification|--bell)
+            RUN_NOTIFY=true; RUN_ALL=false
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            echo "Run '$0 --help' for available options." >&2
+            exit 1
+            ;;
+    esac
 done
 
 clear
@@ -369,35 +465,307 @@ EOF
     echo
 }
 
-if [ "$STYLES_ONLY" = true ]; then
-    echo "==========================================="
-    echo "VELOX FONT STYLE VARIANTS TEST"
-    echo "==========================================="
+run_notification_bell_tests() {
+    echo "================================================================================"
+    echo "14. TERMINAL BELL & DESKTOP NOTIFICATIONS (BEL, OSC 9, OSC 777)"
+    echo "================================================================================"
+    echo
+
+    echo "--- 14.1: C0 TERMINAL BELL (BEL / 0x07) ---"
+    printf '  [1/2] Sending standalone C0 BEL (\\a) -> expect audible/visual bell + notification... '
+    printf "\a"
+    printf "\e[1;32mSENT\e[0m\n"
+    sleep 1.1
+
+    printf "  [2/2] Sending rapid 3x BEL burst -> expect cooldown throttling (350ms sound / 1s notify)... "
+    printf "\a\a\a"
+    printf "\e[1;32mSENT\e[0m\n"
+    sleep 1.1
+
+    echo
+    echo "--- 14.2: OSC 9 DESKTOP NOTIFICATIONS (iTerm2) ---"
+    printf "  [1/2] OSC 9 (BEL-terminated): 'Hello from Velox benchmark!'... "
+    printf "\e]9;OSC 9 (BEL): Hello from Velox benchmark!\a"
+    printf "\e[1;32mSENT\e[0m\n"
+    sleep 0.5
+
+    printf "  [2/2] OSC 9 (ST-terminated):  'ST-terminated notification'... "
+    printf "\e]9;OSC 9 (ST): ST-terminated notification\e\\"
+    printf "\e[1;32mSENT\e[0m\n"
+    sleep 0.5
+
+    echo
+    echo "--- 14.3: OSC 777 DESKTOP NOTIFICATIONS (urxvt / foot / kitty) ---"
+    printf "  [1/2] OSC 777 (BEL-terminated) with custom title... "
+    printf "\e]777;notify;Velox OSC 777;Notification with custom title (BEL)\a"
+    printf "\e[1;32mSENT\e[0m\n"
+    sleep 0.5
+
+    printf "  [2/2] OSC 777 (ST-terminated) with custom title...  "
+    printf "\e]777;notify;Velox OSC 777 ST;Notification with custom title (ST)\e\\"
+    printf "\e[1;32mSENT\e[0m\n"
+    sleep 0.5
+
+    echo
+    echo "--- 14.4: NON-ALERT GUARD CHECKS (SHOULD NOT TRIGGER BELL/NOTIFY) ---"
+    printf "  [1/2] OSC 0 title terminated with BEL (must NOT ring bell)... "
+    printf "\e]0;Velox Benchmark\a"
+    printf "\e[1;32mSENT\e[0m\n"
+
+    printf "  [2/2] OSC 9;4 progress bar subcommand (must NOT notify)...  "
+    printf "\e]9;4;1;50\a"
+    sleep 0.2
+    printf "\e]9;4;0\a"
+    printf "\e[1;32mSENT\e[0m\n"
+    echo
+}
+
+run_ascii_tests() {
+    echo "1. ASCII & BASE PRINTABLE CHARS"
+    echo
+
+    for i in {32..126}; do
+        printf "\\$(printf '%03o' "$i") "
+    done
+
+    echo
+    echo
+}
+
+run_styles_section() {
+    echo "2. TEXT ATTRIBUTES & ANSI SGR STYLES"
+    echo
+
+    printf "Normal:          Hello Velox Terminal\n"
+    printf "\e[1mBold:\e[0m            Hello Velox Terminal\n"
+    printf "\e[2mDim:\e[0m             Hello Velox Terminal\n"
+    printf "\e[3mItalic:\e[0m          Hello Velox Terminal\n"
+    printf "\e[4mUnderline:\e[0m       Hello Velox Terminal\n"
+    printf "\e[21mDouble Under:\e[0m   Hello Velox Terminal\n"
+    printf "\e[4:3mCurly Under:\e[0m    Hello Velox Terminal\n"
+    printf "\e[5mBlink:\e[0m           Hello Velox Terminal\n"
+    printf "\e[7mReverse:\e[0m         Hello Velox Terminal\n"
+    printf "\e[8mHidden (Invisible):\e[0m [ \e[8mHIDDEN TEXT\e[0m ]\n"
+    printf "\e[9mStrikethrough:\e[0m   Hello Velox Terminal\n"
+    printf "\e[1;3;4;9mCombined (Bold+Italic+Underline+Strikethrough):\e[0m Hello Velox\n"
     echo
     run_style_variant_tests
-    echo "==========================================="
-    echo "STYLE VARIANTS TEST COMPLETE"
-    echo "==========================================="
-    echo
-    exit 0
-fi
+}
 
-if [ "$BOX_ONLY" = true ]; then
-    run_box_drawing_tests
-    echo "==========================================="
-    echo "BOX DRAWING TEST COMPLETE"
-    echo "==========================================="
-    echo
-    exit 0
-fi
-
-
-if [ "$GRID_ONLY" = true ]; then
-    echo "==========================================="
-    echo "VELOX TERMINAL GRID LAYOUT TEST"
-    echo "==========================================="
+run_cursor_tests() {
+    echo "3. DECSCUSR CURSOR SHAPES (BLOCK, UNDERLINE, BEAM)"
     echo
 
+    printf "Testing Cursor Shape: Blinking Block (CSI 1 q)... "
+    printf "\e[1 q"
+    sleep 0.4
+    printf "\e[2 q"
+    printf "Steady Block (CSI 2 q)... "
+    sleep 0.4
+    printf "\e[3 q"
+    printf "Blinking Underline (CSI 3 q)... "
+    sleep 0.4
+    printf "\e[4 q"
+    printf "Steady Underline (CSI 4 q)... "
+    sleep 0.4
+    printf "\e[5 q"
+    printf "Blinking Beam (CSI 5 q)... "
+    sleep 0.4
+    printf "\e[6 q"
+    printf "Steady Beam (CSI 6 q)... "
+    sleep 0.4
+    printf "\e[0 q"
+    printf "Default Block restored.\n"
+    echo
+}
+
+run_blocks_tests() {
+    echo "5. BLOCK ELEMENTS & BRAILLE PATTERNS"
+    echo
+
+    echo "Blocks:  █ ▓ ▒ ░   ░ ▒ ▓ █"
+    echo "Ramp:    ▁ ▂ ▃ ▄ ▅ ▆ ▇ █"
+    echo "Braille: ⠁ ⠃ ⠇ ⠏ ⠟ ⠿ ⡿ ⣿   ⣿ ⡿ ⠿ ⠟ ⠏ ⠇ ⠃ ⠁"
+    echo
+}
+
+run_powerline_tests() {
+    echo "================================================================================"
+    echo "6. POWERLINE SYMBOLS, COMPONENTS, EXAMPLE BARS & NERD FONTS"
+    echo "================================================================================"
+    echo
+
+    echo "--- 6.1: QUICK OVERVIEW ---"
+    echo "Powerline Separators:                "
+    echo "Powerline Core Icons:  Branch   Line   Lock   Column"
+    echo "Nerd Dev Icons:       󰣇 Arch  󰆍 Term  󰙯 Discord  󰈔 File  󰘚 Rust  󰊠 Git  󰊢 Commit  󰏗 Pkg  󰀵 Docker  󰌠 Python"
+    echo
+
+    # Truecolor helper sequences
+    local rst="\e[0m"
+    local c_dark_bg="\e[48;2;30;30;46m"
+    local c_blue_fg="\e[38;2;137;180;250m"
+    local c_blue_bg="\e[48;2;137;180;250m"
+    local c_teal_fg="\e[38;2;49;50;68m"
+    local c_teal_bg="\e[48;2;49;50;68m"
+    local c_green_fg="\e[38;2;166;227;161m"
+    local c_green_bg="\e[48;2;166;227;161m"
+    local c_peach_fg="\e[38;2;250;179;135m"
+    local c_peach_bg="\e[48;2;250;179;135m"
+    local c_mauve_fg="\e[38;2;203;166;247m"
+    local c_mauve_bg="\e[48;2;203;166;247m"
+    local c_ink_fg="\e[38;2;17;17;27m"
+    local c_text_fg="\e[38;2;205;214;244m"
+    local c_dim_fg="\e[38;2;147;153;178m"
+    local c_surf_fg="\e[38;2;69;71;90m"
+    local c_surf_bg="\e[48;2;69;71;90m"
+
+    echo "--- 6.2: INDIVIDUAL POWERLINE COMPONENTS (SEAM & ALIGNMENT CHECK) ---"
+    printf "  \e[1;36mU+E0B0\e[0m    Right Filled Triangle    %b%b A %b%b%b%b B %b\n" "$c_blue_bg" "$c_ink_fg" "$c_blue_fg" "$c_teal_bg" "$c_teal_bg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0B1\e[0m    Right Thin Divider       %b%b A %b%b B %b\n" "$c_teal_bg" "$c_text_fg" "$c_dim_fg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0B2\e[0m    Left Filled Triangle     %b%b A %b%b%b%b B %b\n" "$c_teal_bg" "$c_text_fg" "$c_teal_bg" "$c_blue_fg" "$c_blue_bg" "$c_ink_fg" "$rst"
+    printf "  \e[1;36mU+E0B3\e[0m    Left Thin Divider        %b%b A %b%b B %b\n" "$c_teal_bg" "$c_text_fg" "$c_dim_fg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0B4\e[0m    Right Half Circle (Cap)  %b%b A %b%b%b\n" "$c_mauve_bg" "$c_ink_fg" "$rst" "$c_mauve_fg" "$rst"
+    printf "  \e[1;36mU+E0B5\e[0m    Right Thin Circle        %b%b A %b%b B %b\n" "$c_teal_bg" "$c_text_fg" "$c_dim_fg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0B6\e[0m    Left Half Circle (Cap)   %b%b%b A %b\n" "$c_mauve_fg" "$c_mauve_bg" "$c_ink_fg" "$rst"
+    printf "  \e[1;36mU+E0B7\e[0m    Left Thin Circle         %b%b A %b%b B %b\n" "$c_teal_bg" "$c_text_fg" "$c_dim_fg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0B8\e[0m    Lower-Left Triangle      %b%b A %b%b%b%b B %b\n" "$c_green_bg" "$c_ink_fg" "$c_green_fg" "$c_surf_bg" "$c_surf_bg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0B9\e[0m    Backslash Thin Divider   %b%b A %b%b B %b\n" "$c_surf_bg" "$c_text_fg" "$c_dim_fg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0BA\e[0m    Lower-Right Triangle     %b%b A %b%b%b%b B %b\n" "$c_surf_bg" "$c_text_fg" "$c_surf_bg" "$c_green_fg" "$c_green_bg" "$c_ink_fg" "$rst"
+    printf "  \e[1;36mU+E0BB\e[0m    Slash Thin Divider       %b%b A %b%b B %b\n" "$c_surf_bg" "$c_text_fg" "$c_dim_fg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0BC\e[0m    Upper-Left Triangle      %b%b A %b%b%b%b B %b\n" "$c_peach_bg" "$c_ink_fg" "$c_peach_fg" "$c_surf_bg" "$c_surf_bg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0BD\e[0m    Upper Slash Thin         %b%b A %b%b B %b\n" "$c_surf_bg" "$c_text_fg" "$c_dim_fg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0BE\e[0m    Upper-Right Triangle     %b%b A %b%b%b%b B %b\n" "$c_surf_bg" "$c_text_fg" "$c_surf_bg" "$c_peach_fg" "$c_peach_bg" "$c_ink_fg" "$rst"
+    printf "  \e[1;36mU+E0BF\e[0m    Upper Backslash Thin     %b%b A %b%b B %b\n" "$c_surf_bg" "$c_text_fg" "$c_dim_fg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0A0\e[0m    Git Branch               %b%b  main %b\n" "$c_green_bg" "$c_ink_fg" "$rst"
+    printf "  \e[1;36mU+E0A1\e[0m    Line Number              %b%b  42 %b\n" "$c_surf_bg" "$c_text_fg" "$rst"
+    printf "  \e[1;36mU+E0A2\e[0m    Read-Only / Lock         %b%b  RO %b\n" "$c_peach_bg" "$c_ink_fg" "$rst"
+    printf "  \e[1;36mU+E0A3\e[0m    Column Number            %b%b  12 %b\n" "$c_surf_bg" "$c_text_fg" "$rst"
+    echo
+
+    echo "--- 6.3: EXAMPLE POWERLINE BARS ---"
+    # Classic triangle powerline bar (left + right segments)
+    printf "  [Classic Triangles]\n  "
+    printf "%b%b \e[1m󰣇\e[22m %b" "$c_blue_bg" "$c_ink_fg" "$rst"
+    printf "%b%b%b" "$c_blue_fg" "$c_teal_bg" "$rst"
+    printf "%b%b dev@velox %b" "$c_teal_bg" "$c_text_fg" "$rst"
+    printf "%b%b%b" "$c_teal_fg" "$c_surf_bg" "$rst"
+    printf "%b%b ~/projects/Velox %b" "$c_surf_bg" "$c_text_fg" "$rst"
+    printf "%b%b%b" "$c_surf_fg" "$c_green_bg" "$rst"
+    printf "%b%b  main \e[1m*\e[22m +2 %b" "$c_green_bg" "$c_ink_fg" "$rst"
+    printf "%b%b%b" "$c_green_fg" "$c_peach_bg" "$rst"
+    printf "%b%b 󰘚 1.85 %b" "$c_peach_bg" "$c_ink_fg" "$rst"
+    printf "%b%b%b  " "$c_peach_fg" "$c_dark_bg" "$rst"
+    printf "%b%b%b%b 142ms %b%b%b%b%b 15:30 %b\n" \
+        "$c_dark_bg" "$c_surf_fg" "$c_surf_bg" "$c_text_fg" "$rst" \
+        "$c_surf_bg" "$c_mauve_fg" "$c_mauve_bg" "$c_ink_fg" "$rst"
+    echo
+
+    # Rounded pill powerline bar
+    printf "  [Rounded Pills]\n  "
+    printf "%b%b%b\e[1m NORMAL %b%b%b " "$c_blue_fg" "$c_blue_bg" "$c_ink_fg" "$rst" "$c_blue_fg" "$rst"
+    printf "%b%b%b src/main.rs %b%b utf-8 %b%b " "$c_teal_fg" "$c_teal_bg" "$c_text_fg" "$c_dim_fg" "$c_text_fg" "$c_teal_fg" "$rst"
+    printf "%b%b%b  feat/ui %b%b " "$c_green_fg" "$c_green_bg" "$c_ink_fg" "$c_green_fg" "$rst"
+    printf "%b%b%b  42:12 %b%b\n" "$c_mauve_fg" "$c_mauve_bg" "$c_ink_fg" "$c_mauve_fg" "$rst"
+    echo
+
+    # Slanted diagonal powerline bar
+    printf "  [Slanted / Diagonal]\n  "
+    printf "%b%b 󰆍 velox %b%b%b%b ~/code %b%b%b%b  main %b%b%b  %b%b%b 󰌠 3.12 %b%b%b%b%b 15:30 %b\n" \
+        "$c_mauve_bg" "$c_ink_fg" "$c_mauve_fg" "$c_teal_bg" "$rst" \
+        "$c_teal_bg" "$c_text_fg" "$c_teal_fg" "$c_green_bg" "$rst" \
+        "$c_green_bg" "$c_ink_fg" "$c_green_fg" \
+        "$c_surf_fg" "$c_surf_bg" "$c_text_fg" "$rst" \
+        "$c_surf_bg" "$c_peach_fg" "$c_peach_bg" "$c_ink_fg" "$rst"
+    echo
+
+    # Two-line interactive prompt preview
+    printf "  [Two-Line Prompt Preview]\n"
+    printf "  ╭─%b%b%b 󰣇 %b%b%b%b ~/Velox %b%b%b%b  main  %b%b%b%b 󰘚 rust %b%b%b\n" \
+        "$c_blue_fg" "$c_blue_bg" "$c_ink_fg" "$c_blue_fg" "$c_surf_bg" \
+        "$c_surf_bg" "$c_text_fg" "$c_surf_fg" "$c_green_bg" \
+        "$c_green_bg" "$c_ink_fg" "$c_green_fg" "$c_peach_bg" \
+        "$c_peach_bg" "$c_ink_fg" "$rst" "$c_peach_fg" "$rst"
+    printf "  ╰─%b❯%b cargo test --lib\n" "$c_green_fg" "$rst"
+    echo
+}
+
+run_links_tests() {
+    echo "7. OSC 8 HYPERLINKS & AUTO DETECTED URLS"
+    echo
+
+    printf "Explicit OSC 8 Link: \e]8;;https://github.com/lnoxsian/Velox\a[Velox GitHub Repository]\e]8;;\a\n"
+    echo "Auto-detected URL:   https://github.com/lnoxsian/Velox"
+    echo
+}
+
+run_emoji_tests() {
+    echo "8. EMOJIS, FLAGS & MIXED WIDTH CHARACTERS"
+    echo
+
+    echo "Emojis: 😀 😁 😂 🤣 😃 😄 😅 😆 😉 😊 😍 🥳 🤖 🚀 🎈 🎉 🦄 🦊"
+    echo "Flags:  🇺🇸 🇯🇵 🇮🇳 🇫🇷 🇬🇧 🇩🇪 🇨🇦 🇦🇺 🇧🇷 🇪🇸 🇮🇹 🇨🇳"
+    echo "Mixed Width: A中B文C国D語E (Double width CJK spacing check)"
+    echo "Mixed Emojis: Hello 🚀 World! 🤖 Hello 🇨🇳 CJK: 日本語"
+    echo
+}
+
+run_i18n_tests() {
+    echo "9. COMBINING CHARACTERS & INTERNATIONAL ALPHABETS"
+    echo
+
+    echo "Accents:   á é í ó ú"
+    echo "Zalgotext: Z͑̄͆ͭ̒̅"
+    echo "CJK:       日本語 漢字 한국어 中文"
+    echo "Cyrillic:  Привет, как дела? (Russian)"
+    echo "Greek:     Καλημέρα, τι κάνετε; (Greek)"
+    echo "Hindi:     नमस्ते दुनिया (Devanagari)"
+    echo "Arabic:    السلام عليكم (Arabic)"
+    echo
+}
+
+run_colors_tests() {
+    echo "10. TRUECOLOR GRADIENTS & ANSI PALETTES"
+    echo
+    echo "256 Color Ramp:"
+
+    for i in {0..255}; do
+        printf "\e[48;5;%sm " "$i"
+    done
+    printf "\e[0m\n\n"
+
+    echo "24-bit True Color RGB Gradient:"
+    for r in {0..255..16}; do
+        for g in {0..255..16}; do
+            printf "\e[48;2;%s;%s;64m " "$r" "$g"
+        done
+        printf "\e[0m\n"
+    done
+    printf "\e[0m\n"
+}
+
+run_clipboard_tests() {
+    echo "11. SGR COLON SUB-PARAMETERS & OSC 52 CLIPBOARD"
+    echo
+
+    printf "\e[4:1mUnderline Style 1 (Single) via Colons\e[0m\n"
+    printf "\e[4:2mUnderline Style 2 (Double) via Colons\e[0m\n"
+    printf "\e[4:3mUnderline Style 3 (Curly/Underline) via Colons\e[0m\n"
+    printf "\e[38:2::255:128:0mTruecolor Foreground (Orange) via Colons\e[0m\n"
+    printf "\e[48:2::0:128:255mTruecolor Background (Blue) via Colons\e[0m\n"
+
+    # Test OSC 52 Clipboard payload write
+    printf "\e]52;c;VmVsb3ggVGVybWluYWwgT1NDIDUyIENsaXBib2FyZCBUZXN0\a"
+    printf "OSC 52 Payload sent ('Velox Terminal OSC 52 Clipboard Test' copied to clipboard)\n"
+    echo
+}
+
+run_grid_tests() {
+    local run_fullscreen=${1:-true}
+    echo "13. CORNER-TO-CORNER FULL GRID LAYOUT TEST"
+    echo
+
+    local cols lines
     cols=$(tput cols 2>/dev/null || echo 80)
     lines=$(tput lines 2>/dev/null || echo 24)
 
@@ -405,13 +773,13 @@ if [ "$GRID_ONLY" = true ]; then
     echo "Rendering explicit column numbers (1..${cols}) and row numbers (1..${lines}) matrix grid..."
     echo
 
-    grid_width=$((cols - 8))
+    local grid_width=$((cols - 8))
     if [ $grid_width -lt 10 ]; then grid_width=10; fi
 
-    # 1. Column Tens & Units Header Rulers
-    hundreds_line="       "
-    tens_line="Col:   "
-    units_line="       "
+    local hundreds_line="       "
+    local tens_line="Col:   "
+    local units_line="       "
+    local c unit ten_digit
     for ((c=1; c<=grid_width; c++)); do
         unit=$((c % 10))
         if [ $((c % 100)) -eq 0 ]; then
@@ -434,24 +802,23 @@ if [ "$GRID_ONLY" = true ]; then
     printf "\e[1;33m%s\e[0m\n" "$tens_line"
     printf "\e[1;36m%s\e[0m\n" "$units_line"
 
-    # 2. Top Box Line
-    border_h=""
+    local border_h="" k
     for ((k=0; k<grid_width; k++)); do border_h="${border_h}─"; done
 
     printf "\e[1;35m┌─────┬%s┐\e[0m\n" "$border_h"
 
-    letters="abcdefghijklmnopqrstuvwxyz"
-    num_pattern=""
-    alpha_pattern=""
+    local letters="abcdefghijklmnopqrstuvwxyz"
+    local num_pattern="" alpha_pattern="" char_idx
     for ((c=1; c<=grid_width; c++)); do
         num_pattern="${num_pattern}$((c % 10))"
         char_idx=$(( (c - 1) % 26 ))
         alpha_pattern="${alpha_pattern}${letters:char_idx:1}"
     done
 
-    max_rows=$((lines - 10))
+    local max_rows=$((lines - 10))
     if [ $max_rows -lt 4 ]; then max_rows=4; fi
 
+    local r row_tag row_content
     for ((r=1; r<=max_rows; r++)); do
         row_tag=$(printf "R%02d" "$r")
         if [ $((r % 2)) -eq 1 ]; then
@@ -465,83 +832,113 @@ if [ "$GRID_ONLY" = true ]; then
     printf "\e[1;35m└─────┴%s┘\e[0m\n" "$border_h"
     echo
 
-    echo "Launching Full-Screen Alternate Buffer Corner-to-Corner Sweep..."
-    sleep 0.5
+    if [ "$run_fullscreen" = true ]; then
+        echo "Launching Full-Screen Alternate Buffer Corner-to-Corner Sweep..."
+        sleep 0.5
 
-    printf "\e[?1049h\e[?25l\e[2J\e[H"
+        local grid_resized=0 grid_exit=0
+        local prev_cols=0 prev_lines=0
 
-    # Row 1: Column Header Ruler
-    printf "\e[1;1H\e[1;44;37m"
-    for ((c=1; c<=cols; c++)); do
-        printf "%d" "$((c % 10))"
-    done
-    printf "\e[0m"
+        _draw_fullscreen_grid() {
+            local cur_cols cur_lines
+            cur_cols=$(tput cols 2>/dev/null)
+            cur_lines=$(tput lines 2>/dev/null)
+            [[ "$cur_cols" =~ ^[0-9]+$ ]] || cur_cols=80
+            [[ "$cur_lines" =~ ^[0-9]+$ ]] || cur_lines=24
+            prev_cols=$cur_cols
+            prev_lines=$cur_lines
 
-    # Middle Rows: Row Index + Matrix Grid Cells
-    for ((r=2; r<lines; r++)); do
-        printf "\e[%d;1H\e[1;33m%02d:\e[0m" "$r" "$r"
-        grid_fill=""
-        for ((c=4; c<=cols; c++)); do
-            if [ $c -eq 4 ] || [ $c -eq $cols ]; then
-                grid_fill="${grid_fill}│"
-            elif [ $((c % 10)) -eq 0 ]; then
-                grid_fill="${grid_fill}┼"
-            elif [ $((r % 2)) -eq 0 ]; then
-                grid_fill="${grid_fill}$((c % 10))"
-            else
-                char_idx=$(( (c - 5) % 26 ))
-                grid_fill="${grid_fill}${letters:char_idx:1}"
+            printf "\e[2J\e[H"
+
+            printf "\e[1;1H\e[1;44;37m"
+            for ((c=1; c<=cur_cols; c++)); do
+                printf "%d" "$((c % 10))"
+            done
+            printf "\e[0m"
+
+            local grid_fill
+            for ((r=2; r<cur_lines; r++)); do
+                printf "\e[%d;1H\e[1;33m%02d:\e[0m" "$r" "$r"
+                grid_fill=""
+                for ((c=4; c<=cur_cols; c++)); do
+                    if [ $c -eq 4 ] || [ $c -eq $cur_cols ]; then
+                        grid_fill="${grid_fill}│"
+                    elif [ $((c % 10)) -eq 0 ]; then
+                        grid_fill="${grid_fill}┼"
+                    elif [ $((r % 2)) -eq 0 ]; then
+                        grid_fill="${grid_fill}$((c % 10))"
+                    else
+                        char_idx=$(( (c - 5) % 26 ))
+                        grid_fill="${grid_fill}${letters:char_idx:1}"
+                    fi
+                done
+                printf "%s" "$grid_fill"
+            done
+
+            printf "\e[%d;1H\e[1;44;37m" "$cur_lines"
+            for ((c=1; c<=cur_cols; c++)); do
+                printf "%d" "$((c % 10))"
+            done
+            printf "\e[0m"
+
+            local top_right_msg top_right_c
+            printf -v top_right_msg " (1,%d) TOP-RIGHT ↗ " "$cur_cols"
+            top_right_c=$((cur_cols - ${#top_right_msg} + 1))
+            if [ $top_right_c -lt 1 ]; then top_right_c=1; fi
+            printf "\e[2;5H\e[1;101;37m ↖ (1,1) TOP-LEFT \e[0m"
+            printf "\e[2;%dH\e[1;101;37m%s\e[0m" "$top_right_c" "$top_right_msg"
+
+            local mid_r=$((cur_lines / 2)) mid_msg_str mid_c
+            printf -v mid_msg_str " VELOX FULL MATRIX GRID [ %d ROWS x %d COLS ] " "$cur_lines" "$cur_cols"
+            mid_c=$(( (cur_cols - ${#mid_msg_str}) / 2 ))
+            if [ $mid_c -lt 1 ]; then mid_c=1; fi
+            printf "\e[%d;%dH\e[1;42;30m%s\e[0m" "$mid_r" "$mid_c" "$mid_msg_str"
+
+            local hint_r=$((cur_lines - 2)) hint_msg=" Press [Ctrl+C] to exit grid test " hint_c
+            if [ $hint_r -lt 1 ]; then hint_r=1; fi
+            hint_c=$(( (cur_cols - ${#hint_msg}) / 2 ))
+            if [ $hint_c -lt 1 ]; then hint_c=1; fi
+            printf "\e[%d;%dH\e[1;43;30m%s\e[0m" "$hint_r" "$hint_c" "$hint_msg"
+
+            local bot_r=$((cur_lines - 1)) bot_right_msg bot_right_c
+            if [ $bot_r -lt 1 ]; then bot_r=1; fi
+            printf -v bot_right_msg " (%d,%d) BOTTOM-RIGHT ↘ " "$cur_lines" "$cur_cols"
+            bot_right_c=$((cur_cols - ${#bot_right_msg} + 1))
+            if [ $bot_right_c -lt 1 ]; then bot_right_c=1; fi
+            printf "\e[%d;5H\e[1;101;37m ↙ (%d,1) BOTTOM-LEFT \e[0m" "$bot_r" "$cur_lines"
+            printf "\e[%d;%dH\e[1;40;37m%s\e[0m" "$bot_r" "$bot_right_c" "$bot_right_msg"
+        }
+
+        trap 'grid_resized=1' WINCH
+        trap 'grid_exit=1' INT TERM
+
+        printf "\e[?1049h\e[?25l"
+        _draw_fullscreen_grid
+
+        local now_cols now_lines
+        while [ "$grid_exit" -eq 0 ]; do
+            sleep 0.1
+            if [ "$grid_exit" -ne 0 ]; then
+                break
+            fi
+            now_cols=$(tput cols 2>/dev/null)
+            now_lines=$(tput lines 2>/dev/null)
+            [[ "$now_cols" =~ ^[0-9]+$ ]] || now_cols=$prev_cols
+            [[ "$now_lines" =~ ^[0-9]+$ ]] || now_lines=$prev_lines
+            if [ "$grid_resized" -eq 1 ] || [ "$now_cols" -ne "$prev_cols" ] || [ "$now_lines" -ne "$prev_lines" ]; then
+                grid_resized=0
+                _draw_fullscreen_grid
             fi
         done
-        printf "%s" "$grid_fill"
-    done
 
-    # Bottom Row: Corner Markers & Dimension Summary
-    printf "\e[%d;1H\e[1;44;37m" "$lines"
-    for ((c=1; c<=cols; c++)); do
-        printf "%d" "$((c % 10))"
-    done
-    printf "\e[0m"
-
-    # Overlay ESC Cancellation Hint & Corner Badges
-    printf "\e[2;5H\e[1;101;37m ↖ (1,1) TOP-LEFT \e[0m"
-    printf "\e[2;%dH\e[1;101;37m (1,%d) TOP-RIGHT ↗ \e[0m" "$((cols - 20))" "$cols"
-
-    mid_r=$((lines / 2))
-    printf -v mid_msg_str " VELOX FULL MATRIX GRID [ %d ROWS x %d COLS ] " "$lines" "$cols"
-    mid_c=$(( (cols - ${#mid_msg_str}) / 2 ))
-    if [ $mid_c -lt 1 ]; then mid_c=1; fi
-    printf "\e[%d;%dH\e[1;42;30m%s\e[0m" "$mid_r" "$mid_c" "$mid_msg_str"
-
-    hint_r=$((lines - 2))
-    hint_msg=" Press [ESC] or [q] to exit grid test "
-    hint_c=$(( (cols - ${#hint_msg}) / 2 ))
-    if [ $hint_c -lt 1 ]; then hint_c=1; fi
-    printf "\e[%d;%dH\e[1;43;30m%s\e[0m" "$hint_r" "$hint_c" "$hint_msg"
-
-    bot_r=$((lines - 1))
-    printf "\e[%d;5H\e[1;101;37m ↙ (%d,1) BOTTOM-LEFT \e[0m" "$bot_r" "$lines"
-    printf "\e[%d;%dH\e[1;40;37m (%d,%d) BOTTOM-RIGHT ↘ \e[0m" "$bot_r" "$((cols - 24))" "$lines" "$cols"
-
-    read -t 5 -n 1 -r -s key
-    if [[ "$key" == $'\e' ]] || [[ "$key" == "q" ]] || [[ "$key" == "Q" ]]; then
-        :
+        trap - WINCH INT TERM
+        unset -f _draw_fullscreen_grid
+        printf "\e[?1049l\e[?25h"
     fi
+}
 
-    printf "\e[?1049l\e[?25h"
-    echo
-    echo "==========================================="
-    echo "GRID TEST COMPLETE"
-    echo "==========================================="
-    echo
-    exit 0
-fi
-
-if [ "$SCROLLBACK_ONLY" = true ]; then
-    echo "==========================================="
-    echo "VELOX SCROLLBACK BUFFER STRESS TEST"
-    echo "==========================================="
-    echo
+run_scrollback_tests() {
+    echo "15. SCROLLBACK BUFFER STRESS TEST"
     echo "Generating 1,500 lines to stress test scrollback buffer..."
     sleep 0.5
 
@@ -552,183 +949,73 @@ if [ "$SCROLLBACK_ONLY" = true ]; then
     echo
     echo "Scrollback buffer populated! You can scroll up to view the history."
     echo
-    echo "==========================================="
-    echo "SCROLLBACK TEST COMPLETE"
-    echo "==========================================="
-    echo
-    exit 0
+}
+
+echo "==========================================="
+if [ "$RUN_ALL" = true ]; then
+    echo "VELOX TERMINAL & FONT COMPATIBILITY BENCHMARK"
+else
+    echo "VELOX TERMINAL SELECTED SECTION BENCHMARK"
+fi
+echo "==========================================="
+echo
+
+if [ "$RUN_ALL" = true ] || [ "$RUN_ASCII" = true ]; then
+    run_ascii_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
 fi
 
-echo "==========================================="
-echo "VELOX TERMINAL & FONT COMPATIBILITY BENCHMARK"
-echo "==========================================="
+if [ "$RUN_ALL" = true ] || [ "$RUN_STYLES" = true ]; then
+    run_styles_section
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-sleep 1
+if [ "$RUN_ALL" = true ] || [ "$RUN_CURSOR" = true ]; then
+    run_cursor_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-#################################################
-echo
-echo "1. ASCII & BASE PRINTABLE CHARS"
-echo
+if [ "$RUN_ALL" = true ] || [ "$RUN_BOX" = true ]; then
+    run_box_drawing_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-for i in {32..126}; do
-    printf "\\$(printf '%03o' "$i") "
-done
+if [ "$RUN_ALL" = true ] || [ "$RUN_BLOCKS" = true ]; then
+    run_blocks_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-echo
-sleep 0.5
+if [ "$RUN_ALL" = true ] || [ "$RUN_POWERLINE" = true ]; then
+    run_powerline_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-#################################################
-echo
-echo "2. TEXT ATTRIBUTES & ANSI SGR STYLES"
-echo
+if [ "$RUN_ALL" = true ] || [ "$RUN_LINKS" = true ]; then
+    run_links_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-printf "Normal:          Hello Velox Terminal\n"
-printf "\e[1mBold:\e[0m            Hello Velox Terminal\n"
-printf "\e[2mDim:\e[0m             Hello Velox Terminal\n"
-printf "\e[3mItalic:\e[0m          Hello Velox Terminal\n"
-printf "\e[4mUnderline:\e[0m       Hello Velox Terminal\n"
-printf "\e[21mDouble Under:\e[0m   Hello Velox Terminal\n"
-printf "\e[4:3mCurly Under:\e[0m    Hello Velox Terminal\n"
-printf "\e[5mBlink:\e[0m           Hello Velox Terminal\n"
-printf "\e[7mReverse:\e[0m         Hello Velox Terminal\n"
-printf "\e[8mHidden (Invisible):\e[0m [ \e[8mHIDDEN TEXT\e[0m ]\n"
-printf "\e[9mStrikethrough:\e[0m   Hello Velox Terminal\n"
-printf "\e[1;3;4;9mCombined (Bold+Italic+Underline+Strikethrough):\e[0m Hello Velox\n"
-echo
-run_style_variant_tests
+if [ "$RUN_ALL" = true ] || [ "$RUN_EMOJI" = true ]; then
+    run_emoji_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-sleep 0.5
+if [ "$RUN_ALL" = true ] || [ "$RUN_I18N" = true ]; then
+    run_i18n_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-#################################################
-echo
-echo "3. DECSCUSR CURSOR SHAPES (BLOCK, UNDERLINE, BEAM)"
-echo
+if [ "$RUN_ALL" = true ] || [ "$RUN_COLORS" = true ]; then
+    run_colors_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-printf "Testing Cursor Shape: Blinking Block (CSI 1 q)... "
-printf "\e[1 q"
-sleep 0.4
-printf "\e[2 q"
-printf "Steady Block (CSI 2 q)... "
-sleep 0.4
-printf "\e[3 q"
-printf "Blinking Underline (CSI 3 q)... "
-sleep 0.4
-printf "\e[4 q"
-printf "Steady Underline (CSI 4 q)... "
-sleep 0.4
-printf "\e[5 q"
-printf "Blinking Beam (CSI 5 q)... "
-sleep 0.4
-printf "\e[6 q"
-printf "Steady Beam (CSI 6 q)... "
-sleep 0.4
-printf "\e[0 q"
-printf "Default Block restored.\n"
+if [ "$RUN_ALL" = true ] || [ "$RUN_CLIPBOARD" = true ]; then
+    run_clipboard_tests
+    [ "$RUN_ALL" = true ] && sleep 0.5
+fi
 
-sleep 0.5
-
-#################################################
-echo
-run_box_drawing_tests
-sleep 0.5
-
-#################################################
-echo
-echo "5. BLOCK ELEMENTS & BRAILLE PATTERNS"
-echo
-
-echo "Blocks:  █ ▓ ▒ ░   ░ ▒ ▓ █"
-echo "Ramp:    ▁ ▂ ▃ ▄ ▅ ▆ ▇ █"
-echo "Braille: ⠁ ⠃ ⠇ ⠏ ⠟ ⠿ ⡿ ⣿   ⣿ ⡿ ⠿ ⠟ ⠏ ⠇ ⠃ ⠁"
-
-sleep 0.5
-
-#################################################
-echo
-echo "6. POWERLINE SYMBOLS & NERD FONTS"
-echo
-
-echo "Powerline Separators:               "
-echo "Nerd Dev Icons:       󰣇 Arch  󰆍 Term  󰙯 Discord  󰈔 File  󰘚 Rust  󰊠 Git  󰊢 Commit  󰏗 Pkg  󰀵 Docker  󰌠 Python"
-
-sleep 0.5
-
-#################################################
-echo
-echo "7. OSC 8 HYPERLINKS & AUTO DETECTED URLS"
-echo
-
-printf "Explicit OSC 8 Link: \e]8;;https://github.com/lnoxsian/Velox\a[Velox GitHub Repository]\e]8;;\a\n"
-echo "Auto-detected URL:   https://github.com/lnoxsian/Velox"
-
-sleep 0.5
-
-#################################################
-echo
-echo "8. EMOJIS, FLAGS & MIXED WIDTH CHARACTERS"
-echo
-
-echo "Emojis: 😀 😁 😂 🤣 😃 😄 😅 😆 😉 😊 😍 🥳 🤖 🚀 🎈 🎉 🦄 🦊"
-echo "Flags:  🇺🇸 🇯🇵 🇮🇳 🇫🇷 🇬🇧 🇩🇪 🇨🇦 🇦🇺 🇧🇷 🇪🇸 🇮🇹 🇨🇳"
-echo "Mixed Width: A中B文C国D語E (Double width CJK spacing check)"
-echo "Mixed Emojis: Hello 🚀 World! 🤖 Hello 🇨🇳 CJK: 日本語"
-
-sleep 0.5
-
-#################################################
-echo
-echo "9. COMBINING CHARACTERS & INTERNATIONAL ALPHABETS"
-echo
-
-echo "Accents:   á é í ó ú"
-echo "Zalgotext: Z͑̄͆ͭ̒̅"
-echo "CJK:       日本語 漢字 한국어 中文"
-echo "Cyrillic:  Привет, как дела? (Russian)"
-echo "Greek:     Καλημέρα, τι κάνετε; (Greek)"
-echo "Hindi:     नमस्ते दुनिया (Devanagari)"
-echo "Arabic:    السلام عليكم (Arabic)"
-
-sleep 0.5
-
-#################################################
-echo
-echo "10. TRUECOLOR GRADIENTS & ANSI PALETTES"
-echo
-echo "256 Color Ramp:"
-
-for i in {0..255}; do
-    printf "\e[48;5;%sm " "$i"
-done
-printf "\e[0m\n\n"
-
-echo "24-bit True Color RGB Gradient:"
-for r in {0..255..16}; do
-    for g in {0..255..16}; do
-        printf "\e[48;2;%s;%s;64m " "$r" "$g"
-    done
-    printf "\e[0m\n"
-done
-printf "\e[0m\n"
-
-sleep 0.5
-
-#################################################
-echo
-echo "11. SGR COLON SUB-PARAMETERS & OSC 52 CLIPBOARD"
-echo
-
-printf "\e[4:1mUnderline Style 1 (Single) via Colons\e[0m\n"
-printf "\e[4:2mUnderline Style 2 (Double) via Colons\e[0m\n"
-printf "\e[4:3mUnderline Style 3 (Curly/Underline) via Colons\e[0m\n"
-printf "\e[38:2::255:128:0mTruecolor Foreground (Orange) via Colons\e[0m\n"
-printf "\e[48:2::0:128:255mTruecolor Background (Blue) via Colons\e[0m\n"
-
-# Test OSC 52 Clipboard payload write
-printf "\e]52;c;VmVsb3ggVGVybWluYWwgT1NDIDUyIENsaXBib2FyZCBUZXN0\a"
-printf "OSC 52 Payload sent ('Velox Terminal OSC 52 Clipboard Test' copied to clipboard)\n"
-
-sleep 0.5
-
+if [ "$RUN_ALL" = true ] || [ "$RUN_PROGRESS" = true ]; then
 #################################################
 echo
 echo "12. PROGRESS BARS & ANIMATED SPINNERS"
@@ -903,158 +1190,20 @@ echo -e "\n"
 tput cnorm
 echo
 echo
-
-#################################################
-echo "13. CORNER-TO-CORNER FULL GRID LAYOUT TEST"
-echo
-
-cols=$(tput cols 2>/dev/null || echo 80)
-lines=$(tput lines 2>/dev/null || echo 24)
-
-echo "Detected Terminal Dimensions: ${cols} columns × ${lines} rows"
-echo "Rendering explicit column numbers (1..${cols}) and row numbers (1..${lines}) matrix grid..."
-echo
-
-grid_width=$((cols - 8))
-if [ $grid_width -lt 10 ]; then grid_width=10; fi
-
-# 1. Column Tens & Units Header Rulers
-hundreds_line="       "
-tens_line="Col:   "
-units_line="       "
-for ((c=1; c<=grid_width; c++)); do
-    unit=$((c % 10))
-    if [ $((c % 100)) -eq 0 ]; then
-        hundreds_line="${hundreds_line}$((c / 100))"
-    else
-        hundreds_line="${hundreds_line} "
-    fi
-    if [ $((c % 10)) -eq 0 ]; then
-        ten_digit=$(( (c / 10) % 10 ))
-        tens_line="${tens_line}${ten_digit}"
-    else
-        tens_line="${tens_line} "
-    fi
-    units_line="${units_line}${unit}"
-done
-
-if [ $grid_width -ge 100 ]; then
-    printf "\e[1;30m%s\e[0m\n" "$hundreds_line"
-fi
-printf "\e[1;33m%s\e[0m\n" "$tens_line"
-printf "\e[1;36m%s\e[0m\n" "$units_line"
-
-# 2. Top Box Line
-border_h=""
-for ((k=0; k<grid_width; k++)); do border_h="${border_h}─"; done
-
-printf "\e[1;35m┌─────┬%s┐\e[0m\n" "$border_h"
-
-# 3. Data Rows with Row Index & Column Unit Patterns
-max_rows=8
-if [ $((lines / 2)) -gt 8 ]; then max_rows=$((lines / 2)); fi
-
-letters="abcdefghijklmnopqrstuvwxyz"
-num_pattern=""
-alpha_pattern=""
-for ((c=1; c<=grid_width; c++)); do
-    num_pattern="${num_pattern}$((c % 10))"
-    char_idx=$(( (c - 1) % 26 ))
-    alpha_pattern="${alpha_pattern}${letters:char_idx:1}"
-done
-
-for ((r=1; r<=max_rows; r++)); do
-    row_tag=$(printf "R%02d" "$r")
-    if [ $((r % 2)) -eq 1 ]; then
-        row_content="$num_pattern"
-    else
-        row_content="$alpha_pattern"
-    fi
-    printf "\e[1;35m│\e[1;32m %s \e[1;35m│\e[0m%s\e[1;35m│\e[0m\n" "$row_tag" "$row_content"
-done
-
-printf "\e[1;35m└─────┴%s┘\e[0m\n" "$border_h"
-echo
-
-if [ "$FULL_GRID_TEST" = true ]; then
-    echo "Launching Full-Screen Alternate Buffer Corner-to-Corner Sweep..."
-    sleep 0.8
-
-    printf "\e[?1049h\e[?25l\e[2J\e[H"
-
-    # Row 1: Column Header Ruler
-    printf "\e[1;1H\e[1;44;37m"
-    for ((c=1; c<=cols; c++)); do
-        printf "%d" "$((c % 10))"
-    done
-    printf "\e[0m"
-
-    # Middle Rows: Row Index + Matrix Grid Cells
-    for ((r=2; r<lines; r++)); do
-        printf "\e[%d;1H\e[1;33m%02d:\e[0m" "$r" "$r"
-        grid_fill=""
-        for ((c=4; c<=cols; c++)); do
-            if [ $c -eq 4 ] || [ $c -eq $cols ]; then
-                grid_fill="${grid_fill}│"
-            elif [ $((c % 10)) -eq 0 ]; then
-                grid_fill="${grid_fill}┼"
-            elif [ $((r % 2)) -eq 0 ]; then
-                grid_fill="${grid_fill}$((c % 10))"
-            else
-                char_idx=$(( (c - 5) % 26 ))
-                grid_fill="${grid_fill}${letters:char_idx:1}"
-            fi
-        done
-        printf "%s" "$grid_fill"
-    done
-
-    # Bottom Row: Corner Markers & Dimension Summary
-    printf "\e[%d;1H\e[1;44;37m" "$lines"
-    for ((c=1; c<=cols; c++)); do
-        printf "%d" "$((c % 10))"
-    done
-    printf "\e[0m"
-
-    # Overlay ESC Cancellation Hint & Corner Badges
-    printf "\e[2;5H\e[1;101;37m ↖ (1,1) TOP-LEFT \e[0m"
-    printf "\e[2;%dH\e[1;101;37m (1,%d) TOP-RIGHT ↗ \e[0m" "$((cols - 20))" "$cols"
-
-    mid_r=$((lines / 2))
-    printf -v mid_msg_str " VELOX FULL MATRIX GRID [ %d ROWS x %d COLS ] " "$lines" "$cols"
-    mid_c=$(( (cols - ${#mid_msg_str}) / 2 ))
-    if [ $mid_c -lt 1 ]; then mid_c=1; fi
-    printf "\e[%d;%dH\e[1;42;30m%s\e[0m" "$mid_r" "$mid_c" "$mid_msg_str"
-
-    hint_r=$((lines - 2))
-    hint_msg=" Press [ESC] or [q] to exit grid test "
-    hint_c=$(( (cols - ${#hint_msg}) / 2 ))
-    if [ $hint_c -lt 1 ]; then hint_c=1; fi
-    printf "\e[%d;%dH\e[1;43;30m%s\e[0m" "$hint_r" "$hint_c" "$hint_msg"
-
-    bot_r=$((lines - 1))
-    printf "\e[%d;5H\e[1;101;37m ↙ (%d,1) BOTTOM-LEFT \e[0m" "$bot_r" "$lines"
-    printf "\e[%d;%dH\e[1;40;37m (%d,%d) BOTTOM-RIGHT ↘ \e[0m" "$bot_r" "$((cols - 24))" "$lines" "$cols"
-
-    # Wait up to 5 seconds or exit immediately if ESC ('\e') or 'q' is pressed
-    read -t 5 -n 1 -r -s key
-    if [[ "$key" == $'\e' ]] || [[ "$key" == "q" ]] || [[ "$key" == "Q" ]]; then
-        : # ESC pressed, cancel immediately
-    fi
-
-    printf "\e[?1049l\e[?25h"
 fi
 
-if [ "$SCROLLBACK_TEST" = true ]; then
-    echo "14. SCROLLBACK BUFFER STRESS TEST"
-    echo "Generating 1,500 lines to stress test scrollback buffer..."
-    sleep 0.5
+if [ "$RUN_ALL" = true ]; then
+    run_grid_tests "${FULL_GRID_TEST:-false}"
+elif [ "$RUN_GRID" = true ]; then
+    run_grid_tests true
+fi
 
-    for i in {1..1500}; do
-        echo "Scrollback line #$i - testing scrollback memory and limits"
-    done
+if [ "$RUN_SCROLLBACK" = true ]; then
+    run_scrollback_tests
+fi
 
-    echo "Scrollback buffer populated! You can scroll up to view the history."
-    sleep 1
+if [ "$RUN_ALL" = true ] || [ "$RUN_NOTIFY" = true ]; then
+    run_notification_bell_tests
 fi
 
 echo

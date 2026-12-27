@@ -738,6 +738,7 @@ impl GlyphCache {
         let resolved_font = self.font_set.get(key.bold, key.italic);
         let mut char_font = &resolved_font.font;
         let mut is_synthetic_italic = resolved_font.synthetic_italic;
+        let mut is_synthetic_bold = resolved_font.synthetic_bold;
 
         let font_scale = (self.font_size * self.font_scale_multiplier)
             .round()
@@ -755,6 +756,9 @@ impl GlyphCache {
                     char_glyph_id = id;
                     if key.italic {
                         is_synthetic_italic = true;
+                    }
+                    if key.bold {
+                        is_synthetic_bold = true;
                     }
                 }
             }
@@ -933,6 +937,18 @@ impl GlyphCache {
             has_outline = true;
         }
 
+        let bold_extra_px: u32 = if is_synthetic_bold
+            && !is_nerd_or_pua
+            && !key.wide
+            && !is_pw_sep
+            && !is_box
+            && !is_braille
+        {
+            (font_scale / 14.0).round().clamp(1.0, 2.0) as u32
+        } else {
+            0
+        };
+
         let italic_bleed: u32 = if is_synthetic_italic && !is_nerd_or_pua && !key.wide && !is_pw_sep && !is_box && !is_braille {
             ((self.baseline_y * crate::font::resolved::SYNTHETIC_ITALIC_SHEAR)
                 .ceil()
@@ -1009,7 +1025,7 @@ impl GlyphCache {
         };
 
         let mut max_needed_w = if the_outlined.is_some() {
-            x_offset + glyph_w.ceil().max(0.0)
+            x_offset + glyph_w.ceil().max(0.0) + bold_extra_px as f32
         } else {
             base_target_width as f32 + left_bleed as f32
         };
@@ -1048,7 +1064,7 @@ impl GlyphCache {
         } else if is_std_text {
             needed_w.min(base_target_width * 2 + italic_bleed)
         } else {
-            base_target_width + italic_bleed
+            base_target_width + italic_bleed + bold_extra_px
         };
 
         if let Some((w, h)) = color_extract {
@@ -1065,6 +1081,7 @@ impl GlyphCache {
                 width_mult,
                 left_bleed,
                 is_std_text,
+                bold_extra_px,
             ))
         }
     }
@@ -1212,6 +1229,7 @@ impl GlyphCache {
         width_mult: u8,
         left_bleed: u8,
         allow_overhang: bool,
+        bold_extra_px: u32,
     ) -> GlyphRef {
         let Some(needed_alpha) = (target_width as usize).checked_mul(self.cell_height as usize)
         else {
@@ -1256,18 +1274,39 @@ impl GlyphCache {
 
         if let Some(outlined) = outlined {
             let alpha_slice = &mut self.scratch.alpha_pixels;
-            outlined.draw(|gx, gy, alpha| {
-                let px = (x_offset + gx as f32).round() as i32;
-                let py = (y_offset + gy as f32).round() as i32;
-
-                if px >= 0 && px < tw && py >= 0 && py < cell_h {
-                    let idx = py as usize * target_width as usize + px as usize;
-                    let a_u8 = (alpha * 255.0).round() as u8;
-                    if a_u8 > alpha_slice[idx] {
-                        alpha_slice[idx] = a_u8;
+            let stride = target_width as usize;
+            if bold_extra_px == 0 {
+                outlined.draw(|gx, gy, alpha| {
+                    let px = (x_offset + gx as f32).round() as i32;
+                    let py = (y_offset + gy as f32).round() as i32;
+                    if px >= 0 && px < tw && py >= 0 && py < cell_h {
+                        let a_u8 = (alpha * 255.0).round() as u8;
+                        let idx = py as usize * stride + px as usize;
+                        if a_u8 > alpha_slice[idx] {
+                            alpha_slice[idx] = a_u8;
+                        }
                     }
-                }
-            });
+                });
+            } else {
+                let bold_px = bold_extra_px as i32;
+                outlined.draw(|gx, gy, alpha| {
+                    let base_px = (x_offset + gx as f32).round() as i32;
+                    let py = (y_offset + gy as f32).round() as i32;
+                    if py >= 0 && py < cell_h {
+                        let a_u8 = (alpha * 255.0).round() as u8;
+                        let row_off = py as usize * stride;
+                        for dx in 0..=bold_px {
+                            let px = base_px + dx;
+                            if px >= 0 && px < tw {
+                                let idx = row_off + px as usize;
+                                if a_u8 > alpha_slice[idx] {
+                                    alpha_slice[idx] = a_u8;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
 
         let mut ceiling_y = base_top;

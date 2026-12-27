@@ -305,6 +305,55 @@ fn read_key() -> Key {
     }
 }
 
+const MENU_HEADER_PREFIX: &str = "@@HEADER@@";
+
+fn menu_header(title: &str) -> String {
+    format!("{MENU_HEADER_PREFIX}{title}")
+}
+
+fn header_title(item: &str) -> Option<&str> {
+    item.strip_prefix(MENU_HEADER_PREFIX)
+}
+
+fn is_header(item: &str) -> bool {
+    item.starts_with(MENU_HEADER_PREFIX)
+}
+
+fn first_selectable(items: &[String], start: usize) -> usize {
+    let clamped = start.min(items.len().saturating_sub(1));
+    if let Some(idx) = (clamped..items.len()).find(|&i| !is_header(&items[i])) {
+        return idx;
+    }
+    (0..clamped)
+        .rev()
+        .find(|&i| !is_header(&items[i]))
+        .unwrap_or(clamped)
+}
+
+fn prev_selectable(items: &[String], current: usize) -> Option<usize> {
+    (0..current).rev().find(|&i| !is_header(&items[i]))
+}
+
+fn next_selectable(items: &[String], current: usize) -> Option<usize> {
+    ((current + 1)..items.len()).find(|&i| !is_header(&items[i]))
+}
+
+fn last_selectable(items: &[String]) -> usize {
+    (0..items.len())
+        .rev()
+        .find(|&i| !is_header(&items[i]))
+        .unwrap_or(0)
+}
+
+fn selectable_by_digit(items: &[String], digit_idx: usize) -> Option<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !is_header(item))
+        .nth(digit_idx)
+        .map(|(i, _)| i)
+}
+
 fn truncate_menu_item(item: &str, max_chars: usize) -> String {
     if item.chars().count() > max_chars {
         let keep = max_chars.saturating_sub(3);
@@ -320,7 +369,7 @@ fn select_menu(prompt: &str, items: &[String], default_idx: usize) -> usize {
     if items.is_empty() {
         return 0;
     }
-    let mut selected = default_idx.min(items.len().saturating_sub(1));
+    let mut selected = first_selectable(items, default_idx);
 
     print!(
         "\x1b[2K\r\x1b[1;36m?\x1b[0m \x1b[1m{}\x1b[0m \x1b[2m(Arrows to navigate, Enter to confirm)\x1b[0m\n",
@@ -352,12 +401,16 @@ fn select_menu(prompt: &str, items: &[String], default_idx: usize) -> usize {
         }
 
         for (i, item) in items.iter().enumerate().take(end).skip(start) {
-            let trimmed_item = truncate_menu_item(item, max_item_w);
-
-            if i == sel {
-                print!("\x1b[2K\r  \x1b[1;36m> [~] {}\x1b[0m\n", trimmed_item);
+            if let Some(title) = header_title(item) {
+                let trimmed_title = truncate_menu_item(title, max_item_w);
+                print!("\x1b[2K\r  \x1b[1;33m── {} ──\x1b[0m\n", trimmed_title);
             } else {
-                print!("\x1b[2K\r    \x1b[2m[~]\x1b[0m {}\n", trimmed_item);
+                let trimmed_item = truncate_menu_item(item, max_item_w);
+                if i == sel {
+                    print!("\x1b[2K\r  \x1b[1;36m> [~] {}\x1b[0m\n", trimmed_item);
+                } else {
+                    print!("\x1b[2K\r    \x1b[2m[~]\x1b[0m {}\n", trimmed_item);
+                }
             }
             lines += 1;
         }
@@ -385,29 +438,29 @@ fn select_menu(prompt: &str, items: &[String], default_idx: usize) -> usize {
     loop {
         match read_key() {
             Key::Up => {
-                if selected > 0 {
-                    selected -= 1;
+                if let Some(prev) = prev_selectable(items, selected) {
+                    selected = prev;
                     print!("\x1b[{}A\r", lines_drawn);
                     lines_drawn = render_items(selected);
                 }
             }
             Key::Down => {
-                if selected + 1 < items.len() {
-                    selected += 1;
+                if let Some(next) = next_selectable(items, selected) {
+                    selected = next;
                     print!("\x1b[{}A\r", lines_drawn);
                     lines_drawn = render_items(selected);
                 }
             }
             Key::Char(c) if c.is_ascii_digit() && c != '0' => {
                 let digit_idx = (c as usize) - ('1' as usize);
-                if digit_idx < items.len() {
-                    selected = digit_idx;
+                if let Some(target) = selectable_by_digit(items, digit_idx) {
+                    selected = target;
                     break;
                 }
             }
             Key::Enter => break,
             Key::Escape | Key::Eof | Key::Char('q') | Key::Char('Q') => {
-                selected = items.len().saturating_sub(1);
+                selected = last_selectable(items);
                 break;
             }
             Key::Resize => {
@@ -770,6 +823,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Font & Typography".to_string(),
         "Window & Cursor".to_string(),
         "Tabs & Panes".to_string(),
+        "Bell & Notifications".to_string(),
         "General & Shell".to_string(),
         "Reset to Factory Defaults".to_string(),
         "Save & Exit".to_string(),
@@ -787,17 +841,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             1 => menu_font(&mut config)?,
             2 => menu_window(&mut config)?,
             3 => menu_tabs_panes(&mut config)?,
-            4 => menu_general(&mut config)?,
-            5 => {
+            4 => menu_bell_notifications(&mut config)?,
+            5 => menu_general(&mut config)?,
+            6 => {
                 if prompt_bool("Reset all settings to factory defaults?", false) {
                     config = default_config();
                 }
             }
-            6 => {
+            7 => {
                 save_and_exit(&config)?;
                 break;
             }
-            7 => {
+            8 => {
                 if config != original_config {
                     if prompt_bool("You have unsaved changes. Discard and exit?", false) {
                         break;
@@ -1043,10 +1098,12 @@ fn choose_font_family(current_font: &mut String, filter_mono_only: &mut bool) {
 
 fn menu_font(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut filter_mono_only = false; // Default to showing all fonts, with a toggle
+    let mut cursor = 1;
 
     loop {
         let f = &mut config.font;
         let options = vec![
+            menu_header("Font Family & Size"),
             format!("Font Family:                  {}", f.font_family),
             format!(
                 "Filter Monospace Fonts Only:  {}",
@@ -1057,6 +1114,7 @@ fn menu_font(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                 }
             ),
             format!("Font Size:                    {:.1} pt", f.font_size),
+            menu_header("Rendering & Typography"),
             format!(
                 "Scale Multiplier:             {:.2}x",
                 f.font_scale_multiplier.unwrap_or(1.5)
@@ -1084,19 +1142,20 @@ fn menu_font(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
             "<- Return to Main Menu".to_string(),
         ];
 
-        let sel = select_menu("Font & Typography Settings:", &options, 0);
+        let sel = select_menu("Font & Typography Settings:", &options, cursor);
+        cursor = sel;
 
         match sel {
-            0 => {
+            1 => {
                 choose_font_family(&mut f.font_family, &mut filter_mono_only);
             }
-            1 => {
+            2 => {
                 filter_mono_only = !filter_mono_only;
             }
-            2 => {
+            3 => {
                 f.font_size = prompt_stepper_f32("Font Size (pt)", f.font_size, 0.5, 6.0, 72.0);
             }
-            3 => {
+            5 => {
                 let cur = f.font_scale_multiplier.unwrap_or(1.5);
                 f.font_scale_multiplier = Some(prompt_stepper_f32(
                     "Font Scale Multiplier",
@@ -1106,14 +1165,11 @@ fn menu_font(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                     3.0,
                 ));
             }
-            4 => {
+            6 => {
                 let cur = f.bold_is_bright.unwrap_or(true);
-                f.bold_is_bright = Some(prompt_bool(
-                    "Render bold text with bright ANSI colors?",
-                    cur,
-                ));
+                f.bold_is_bright = Some(!cur);
             }
-            5 => {
+            7 => {
                 if prompt_bool(
                     "Configure custom line height multiplier?",
                     f.line_height.is_some(),
@@ -1130,7 +1186,7 @@ fn menu_font(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                     f.line_height = None;
                 }
             }
-            6 => {
+            8 => {
                 if prompt_bool(
                     "Configure custom Nerd Font glyph size multiplier?",
                     f.nerd_font_scale.is_some(),
@@ -1155,10 +1211,22 @@ fn menu_font(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
 
 fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
     let is_wayland = is_wayland_session();
+    let mut cursor = 1;
 
     loop {
+        let cursor_text_default = if config.window.cursor_color.is_some() {
+            let bg = config
+                .colors
+                .as_ref()
+                .and_then(|c| c.default_bg.as_deref())
+                .unwrap_or("#181818");
+            format!("Default (Inherits bg: {bg})")
+        } else {
+            "Default (Inverted)".to_string()
+        };
         let w = &mut config.window;
         let mut options = vec![
+            menu_header("Cursor"),
             format!(
                 "Cursor Shape:          {}",
                 w.cursor_shape.as_deref().unwrap_or("block")
@@ -1177,8 +1245,11 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
             ),
             format!(
                 "Cursor Text Color:     {}",
-                w.cursor_text_color.as_deref().unwrap_or("Default")
+                w.cursor_text_color
+                    .as_deref()
+                    .unwrap_or(&cursor_text_default)
             ),
+            menu_header("Scrolling & Performance"),
             format!(
                 "Scroll Multiplier:     {:.1}x",
                 w.scroll_multiplier.unwrap_or(5.0)
@@ -1188,16 +1259,6 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                 w.fps_limit
                     .map(|v| format!("{v} FPS"))
                     .unwrap_or_else(|| "Uncapped (None)".to_string())
-            ),
-            format!("Window Opacity:        {:.2}", w.opacity.unwrap_or(1.0)),
-            format!("Window Dimming:        {:.2}", w.window_dim.unwrap_or(0.0)),
-            format!(
-                "Padding X (Horiz):     {:.1} px",
-                w.padding_x.unwrap_or(4.0)
-            ),
-            format!(
-                "Padding Y (Vert):      {:.1} px",
-                w.padding_y.unwrap_or(4.0)
             ),
             format!(
                 "Scrollback Limit:      {}",
@@ -1222,6 +1283,17 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     "OFF"
                 }
+            ),
+            menu_header("Appearance & Behavior"),
+            format!("Window Opacity:        {:.2}", w.opacity.unwrap_or(1.0)),
+            format!("Window Dimming:        {:.2}", w.window_dim.unwrap_or(0.0)),
+            format!(
+                "Padding X (Horiz):     {:.1} px",
+                w.padding_x.unwrap_or(4.0)
+            ),
+            format!(
+                "Padding Y (Vert):      {:.1} px",
+                w.padding_y.unwrap_or(4.0)
             ),
             format!(
                 "Hide Mouse on Typing:  {}",
@@ -1251,10 +1323,11 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
         }
         options.push("<- Return to Main Menu".to_string());
 
-        let sel = select_menu("Window & Cursor Settings:", &options, 0);
+        let sel = select_menu("Window & Cursor Settings:", &options, cursor);
+        cursor = sel;
 
         match sel {
-            0 => {
+            1 => {
                 let shapes = vec![
                     "Block".to_string(),
                     "Beam".to_string(),
@@ -1264,32 +1337,29 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                 let shape_sel = select_menu("Choose Cursor Shape:", &shapes, 0);
                 w.cursor_shape = Some(shapes[shape_sel].to_lowercase());
             }
-            1 => {
-                w.cursor_blink = Some(prompt_bool(
-                    "Enable blinking cursor?",
-                    w.cursor_blink.unwrap_or(false),
-                ));
-            }
             2 => {
+                w.cursor_blink = Some(!w.cursor_blink.unwrap_or(false));
+            }
+            3 => {
                 w.cursor_color = prompt_hex(
                     "Cursor color (hex or leave blank for default)",
                     w.cursor_color.as_deref(),
                     true,
                 );
             }
-            3 => {
+            4 => {
                 w.cursor_text_color = prompt_hex(
                     "Cursor text color (hex or leave blank for default)",
                     w.cursor_text_color.as_deref(),
                     true,
                 );
             }
-            4 => {
+            6 => {
                 let cur = w.scroll_multiplier.unwrap_or(5.0) as f32;
                 w.scroll_multiplier =
                     Some(prompt_stepper_f32("Mouse Scroll Multiplier", cur, 1.0, 1.0, 20.0) as f64);
             }
-            5 => {
+            7 => {
                 let fps_opts = vec![
                     "Uncapped (None)".to_string(),
                     "60 FPS".to_string(),
@@ -1313,41 +1383,7 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                     _ => None,
                 };
             }
-            6 => {
-                let cur = w.opacity.unwrap_or(1.0);
-                w.opacity = Some(prompt_stepper_f32("Window Opacity", cur, 0.05, 0.10, 1.0));
-            }
-            7 => {
-                let cur = w.window_dim.unwrap_or(0.0);
-                w.window_dim = Some(prompt_stepper_f32(
-                    "Unfocused Window Dimming",
-                    cur,
-                    0.05,
-                    0.0,
-                    1.0,
-                ));
-            }
             8 => {
-                let cur = w.padding_x.unwrap_or(4.0);
-                w.padding_x = Some(prompt_stepper_f32(
-                    "Horizontal Padding (px)",
-                    cur,
-                    2.0,
-                    0.0,
-                    64.0,
-                ));
-            }
-            9 => {
-                let cur = w.padding_y.unwrap_or(4.0);
-                w.padding_y = Some(prompt_stepper_f32(
-                    "Vertical Padding (px)",
-                    cur,
-                    2.0,
-                    0.0,
-                    64.0,
-                ));
-            }
-            10 => {
                 let infinite = prompt_bool(
                     "Enable infinite scrollback history?",
                     w.infinite_scrollback.unwrap_or(false),
@@ -1364,31 +1400,53 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                     ));
                 }
             }
-            11 => {
-                w.scroll_on_output = Some(prompt_bool(
-                    "Scroll to bottom on new output?",
-                    w.scroll_on_output.unwrap_or(true),
-                ));
+            9 => {
+                w.scroll_on_output = Some(!w.scroll_on_output.unwrap_or(true));
+            }
+            10 => {
+                w.scroll_on_keystroke = Some(!w.scroll_on_keystroke.unwrap_or(true));
             }
             12 => {
-                w.scroll_on_keystroke = Some(prompt_bool(
-                    "Scroll to bottom on key press?",
-                    w.scroll_on_keystroke.unwrap_or(true),
-                ));
+                let cur = w.opacity.unwrap_or(1.0);
+                w.opacity = Some(prompt_stepper_f32("Window Opacity", cur, 0.05, 0.10, 1.0));
             }
             13 => {
-                w.hide_mouse_on_typing = Some(prompt_bool(
-                    "Hide mouse cursor while typing?",
-                    w.hide_mouse_on_typing.unwrap_or(false),
+                let cur = w.window_dim.unwrap_or(0.0);
+                w.window_dim = Some(prompt_stepper_f32(
+                    "Unfocused Window Dimming",
+                    cur,
+                    0.05,
+                    0.0,
+                    1.0,
                 ));
             }
             14 => {
-                w.confirm_on_exit = Some(prompt_bool(
-                    "Confirm before closing window when a program is running?",
-                    w.confirm_on_exit.unwrap_or(true),
+                let cur = w.padding_x.unwrap_or(4.0);
+                w.padding_x = Some(prompt_stepper_f32(
+                    "Horizontal Padding (px)",
+                    cur,
+                    2.0,
+                    0.0,
+                    64.0,
                 ));
             }
-            15 if is_wayland => {
+            15 => {
+                let cur = w.padding_y.unwrap_or(4.0);
+                w.padding_y = Some(prompt_stepper_f32(
+                    "Vertical Padding (px)",
+                    cur,
+                    2.0,
+                    0.0,
+                    64.0,
+                ));
+            }
+            16 => {
+                w.hide_mouse_on_typing = Some(!w.hide_mouse_on_typing.unwrap_or(false));
+            }
+            17 => {
+                w.confirm_on_exit = Some(!w.confirm_on_exit.unwrap_or(true));
+            }
+            18 if is_wayland => {
                 let csd_opts = vec![
                     "Dark Preset".to_string(),
                     "Light Preset".to_string(),
@@ -1448,11 +1506,39 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
+    let mut cursor = 1;
+
     loop {
+        let win_pad_x = config.window.padding_x.unwrap_or(4.0);
+        let win_pad_y = config.window.padding_y.unwrap_or(4.0);
+        let term_font_size = config.font.font_size;
+        let default_tab_accent = if let Some(cur) = config.window.cursor_color.as_deref() {
+            format!("cursor: {cur}")
+        } else {
+            let blue = config
+                .colors
+                .as_ref()
+                .and_then(|c| c.blue.as_deref())
+                .unwrap_or("#2472c8");
+            format!("blue: {blue}")
+        };
+        let default_sep_color = config
+            .colors
+            .as_ref()
+            .and_then(|c| c.bright_black.as_deref())
+            .unwrap_or("#666666");
+        let resolved_tab_accent_label = config
+            .tabs
+            .tab_accent_color
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or_else(|| default_tab_accent.clone());
+
         let t = &mut config.tabs;
         let p = &mut config.panes;
 
         let options = vec![
+            menu_header("Tabs"),
             format!("Tab Bar Visibility:       {:?}", t.show_tab_bar),
             format!(
                 "Tab Bar Height:           {}",
@@ -1464,7 +1550,7 @@ fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>
                 "Tab Font Size:            {}",
                 t.font_size
                     .map(|v| format!("{v:.1} pt"))
-                    .unwrap_or_else(|| "Default (Inherit terminal font)".to_string())
+                    .unwrap_or_else(|| format!("Default (Inherits font: {term_font_size:.1} pt)"))
             ),
             format!(
                 "Tab Close Button:         {}",
@@ -1476,8 +1562,12 @@ fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>
             ),
             format!(
                 "Tab Accent Color:         {}",
-                t.tab_accent_color.as_deref().unwrap_or("Default")
+                t.tab_accent_color
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Default (Inherits {default_tab_accent})"))
             ),
+            menu_header("Panes"),
             format!(
                 "Panes / Splits Enabled:   {}",
                 if p.enabled { "ON" } else { "OFF" }
@@ -1487,31 +1577,38 @@ fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>
             format!("Pane Min Rows:            {}", p.minimum_rows),
             format!(
                 "Pane Separator Color:     {}",
-                p.separator_color.as_deref().unwrap_or("Default")
+                p.separator_color
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Default (Inherits bright_black: {default_sep_color})"))
             ),
             format!(
                 "Pane Active Sep Color:    {}",
-                p.active_separator_color.as_deref().unwrap_or("Default")
+                p.active_separator_color
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Default (Inherits tab accent: {resolved_tab_accent_label})"))
             ),
             format!(
                 "Pane Horizontal Padding:  {}",
                 p.padding_x
                     .map(|v| format!("{v:.1} px"))
-                    .unwrap_or_else(|| "Default (Inherit window)".to_string())
+                    .unwrap_or_else(|| format!("Default (Inherits window: {win_pad_x:.1} px)"))
             ),
             format!(
                 "Pane Vertical Padding:    {}",
                 p.padding_y
                     .map(|v| format!("{v:.1} px"))
-                    .unwrap_or_else(|| "Default (Inherit window)".to_string())
+                    .unwrap_or_else(|| format!("Default (Inherits window: {win_pad_y:.1} px)"))
             ),
             "<- Return to Main Menu".to_string(),
         ];
 
-        let sel = select_menu("Tabs & Panes Configuration:", &options, 0);
+        let sel = select_menu("Tabs & Panes Configuration:", &options, cursor);
+        cursor = sel;
 
         match sel {
-            0 => {
+            1 => {
                 let vis = vec![
                     "Auto".to_string(),
                     "Always".to_string(),
@@ -1524,7 +1621,7 @@ fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>
                     _ => TabBarVisibility::Auto,
                 };
             }
-            1 => {
+            2 => {
                 if prompt_bool("Set custom tab bar height?", t.tab_bar_height.is_some()) {
                     let cur = t.tab_bar_height.unwrap_or(28.0);
                     t.tab_bar_height = Some(prompt_stepper_f32(
@@ -1538,7 +1635,7 @@ fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>
                     t.tab_bar_height = None;
                 }
             }
-            2 => {
+            3 => {
                 if prompt_bool(
                     "Configure custom tab font size (independent from terminal)?",
                     t.font_size.is_some(),
@@ -1555,25 +1652,23 @@ fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>
                     t.font_size = None;
                 }
             }
-            3 => {
-                t.show_close_button =
-                    prompt_bool("Show close button on tabs?", t.show_close_button);
-            }
             4 => {
-                t.show_new_tab_button =
-                    prompt_bool("Show '+' button to spawn new tabs?", t.show_new_tab_button);
+                t.show_close_button = !t.show_close_button;
             }
             5 => {
+                t.show_new_tab_button = !t.show_new_tab_button;
+            }
+            6 => {
                 t.tab_accent_color = prompt_color_spec(
                     "Tab accent color (theme name e.g. blue/purple, #RRGGBB, or blank for default)",
                     t.tab_accent_color.as_deref(),
                     false,
                 );
             }
-            6 => {
-                p.enabled = prompt_bool("Enable multi-pane window splits?", p.enabled);
+            8 => {
+                p.enabled = !p.enabled;
             }
-            7 => {
+            9 => {
                 p.separator_size = prompt_stepper_f32(
                     "Split Separator Thickness (px)",
                     p.separator_size,
@@ -1582,29 +1677,29 @@ fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>
                     10.0,
                 );
             }
-            8 => {
+            10 => {
                 p.minimum_columns =
                     prompt_stepper_usize("Minimum columns per pane", p.minimum_columns, 5, 10, 80);
             }
-            9 => {
+            11 => {
                 p.minimum_rows =
                     prompt_stepper_usize("Minimum rows per pane", p.minimum_rows, 1, 2, 40);
             }
-            10 => {
+            12 => {
                 p.separator_color = prompt_color_spec(
                     "Inactive separator color (theme name e.g. gray/blue/tab_accent, #RRGGBB, or blank)",
                     p.separator_color.as_deref(),
                     true,
                 );
             }
-            11 => {
+            13 => {
                 p.active_separator_color = prompt_color_spec(
                     "Active separator color (theme name e.g. blue/purple/tab_accent, #RRGGBB, or blank)",
                     p.active_separator_color.as_deref(),
                     true,
                 );
             }
-            12 => {
+            14 => {
                 if prompt_bool(
                     "Set custom per-pane horizontal padding?",
                     p.padding_x.is_some(),
@@ -1623,7 +1718,7 @@ fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>
                     p.padding_x = None;
                 }
             }
-            13 => {
+            15 => {
                 if prompt_bool(
                     "Set custom per-pane vertical padding?",
                     p.padding_y.is_some(),
@@ -1648,21 +1743,139 @@ fn menu_tabs_panes(config: &mut Config) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+fn normalize_bell_sound(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn menu_bell_notifications(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
+    let mut cursor = 1;
+
+    loop {
+        let bell_sound_label = config
+            .bell_sound()
+            .unwrap_or("Default (System Bell)")
+            .to_string();
+        let w = &mut config.window;
+        let options = vec![
+            menu_header("Bell"),
+            format!(
+                "Audible Bell:              {}",
+                if w.audible_bell.unwrap_or(true) {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            ),
+            format!(
+                "Visible Bell (Flash):      {}",
+                if w.visible_bell.unwrap_or(true) {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            ),
+            format!("Custom Bell Sound:         {bell_sound_label}"),
+            menu_header("Notifications"),
+            format!(
+                "Bell Desktop Notification: {}",
+                if w.bell_notification.unwrap_or(true) {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            ),
+            format!(
+                "Urgent Hint on Bell:       {}",
+                if w.urgent_bell.unwrap_or(true) {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            ),
+            format!(
+                "Notify Only Unfocused:     {}",
+                if w.bell_notify_only_when_unfocused.unwrap_or(false) {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            ),
+            "<- Return to Main Menu".to_string(),
+        ];
+
+        let sel = select_menu("Bell & Notifications Settings:", &options, cursor);
+        cursor = sel;
+
+        match sel {
+            1 => {
+                w.audible_bell = Some(!w.audible_bell.unwrap_or(true));
+            }
+            2 => {
+                w.visible_bell = Some(!w.visible_bell.unwrap_or(true));
+            }
+            3 => {
+                if prompt_bool("Use a custom bell sound file?", w.bell_sound.is_some()) {
+                    let raw = prompt_text(
+                        "Path to custom bell sound file (.oga, .ogg, .wav; or 'none' for default)",
+                        w.bell_sound.as_deref(),
+                    );
+                    let normalized = normalize_bell_sound(&raw);
+                    if let Some(ref path) = normalized
+                        && !std::path::Path::new(path).is_file()
+                    {
+                        println!(
+                            "\x1b[33m  [!] File not found: {path} (saved anyway; Velox will fall back to system bell until it exists)\x1b[0m"
+                        );
+                    }
+                    w.bell_sound = normalized;
+                } else {
+                    w.bell_sound = None;
+                }
+            }
+            5 => {
+                w.bell_notification = Some(!w.bell_notification.unwrap_or(true));
+            }
+            6 => {
+                w.urgent_bell = Some(!w.urgent_bell.unwrap_or(true));
+            }
+            7 => {
+                w.bell_notify_only_when_unfocused =
+                    Some(!w.bell_notify_only_when_unfocused.unwrap_or(false));
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
 fn menu_general(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
     let default_shell_env = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+    let cwd_display = std::env::current_dir()
+        .map(|p| format!("Inherited ({})", p.display()))
+        .unwrap_or_else(|_| "Inherited (Current Working Directory)".to_string());
+    let mut cursor = 0;
 
     loop {
         let options = vec![
             format!(
                 "Default Shell:       {}",
-                config.shell.as_deref().unwrap_or(&default_shell_env)
+                config
+                    .shell
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{default_shell_env} (Default from $SHELL)"))
             ),
             format!(
                 "Working Directory:   {}",
-                config
-                    .working_directory
-                    .as_deref()
-                    .unwrap_or("Inherited (Current Working Directory)")
+                config.working_directory.as_deref().unwrap_or(&cwd_display)
             ),
             format!(
                 "Application Title:   {}",
@@ -1679,7 +1892,8 @@ fn menu_general(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
             "<- Return to Main Menu".to_string(),
         ];
 
-        let sel = select_menu("General & System Settings:", &options, 0);
+        let sel = select_menu("General & System Settings:", &options, cursor);
+        cursor = sel;
 
         match sel {
             0 => {
@@ -1702,10 +1916,7 @@ fn menu_general(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
             }
             3 => {
                 let cur = config.single_instance.unwrap_or(true);
-                config.single_instance = Some(prompt_bool(
-                    "Route new window/tab requests through running single instance?",
-                    cur,
-                ));
+                config.single_instance = Some(!cur);
             }
             _ => break,
         }
@@ -1794,5 +2005,75 @@ mod tests {
 
         // Verify saturating_add math at usize::MAX does not overflow
         assert_eq!(usize::MAX.saturating_add(1000).min(100_000), 100_000);
+    }
+
+    #[test]
+    fn test_normalize_bell_sound() {
+        assert_eq!(normalize_bell_sound(""), None);
+        assert_eq!(normalize_bell_sound("   "), None);
+        assert_eq!(normalize_bell_sound("none"), None);
+        assert_eq!(normalize_bell_sound("NONE"), None);
+        assert_eq!(normalize_bell_sound("default"), None);
+        assert_eq!(normalize_bell_sound(" Default "), None);
+        assert_eq!(
+            normalize_bell_sound("  /tmp/custom-bell.oga  "),
+            Some("/tmp/custom-bell.oga".to_string())
+        );
+    }
+
+    #[test]
+    fn test_bell_config_toml_roundtrip() {
+        let mut cfg = default_config();
+        assert!(cfg.audible_bell());
+        assert!(cfg.visible_bell());
+        assert!(cfg.bell_notification());
+        assert!(cfg.urgent_bell());
+        assert!(!cfg.bell_notify_only_when_unfocused());
+        assert_eq!(cfg.bell_sound(), None);
+
+        cfg.window.audible_bell = Some(false);
+        cfg.window.visible_bell = Some(false);
+        cfg.window.bell_notification = Some(false);
+        cfg.window.urgent_bell = Some(false);
+        cfg.window.bell_notify_only_when_unfocused = Some(true);
+        cfg.window.bell_sound = Some("/usr/share/sounds/freedesktop/stereo/bell.oga".to_string());
+
+        let toml_str = toml::to_string_pretty(&cfg).expect("serialize config");
+        let (reloaded, diags) = load_from_str(&toml_str);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+
+        assert!(!reloaded.audible_bell());
+        assert!(!reloaded.visible_bell());
+        assert!(!reloaded.bell_notification());
+        assert!(!reloaded.urgent_bell());
+        assert!(reloaded.bell_notify_only_when_unfocused());
+        assert_eq!(
+            reloaded.bell_sound(),
+            Some("/usr/share/sounds/freedesktop/stereo/bell.oga")
+        );
+    }
+
+    #[test]
+    fn test_menu_header_navigation_helpers() {
+        let items = vec![
+            menu_header("Tabs"),
+            "Tab Bar Visibility".to_string(),
+            "Tab Bar Height".to_string(),
+            menu_header("Panes"),
+            "Panes / Splits Enabled".to_string(),
+            "<- Return".to_string(),
+        ];
+
+        assert_eq!(header_title(&items[0]), Some("Tabs"));
+        assert_eq!(header_title(&items[1]), None);
+        assert_eq!(first_selectable(&items, 0), 1);
+        assert_eq!(first_selectable(&items, 3), 4);
+        assert_eq!(next_selectable(&items, 2), Some(4));
+        assert_eq!(prev_selectable(&items, 4), Some(2));
+        assert_eq!(prev_selectable(&items, 1), None);
+        assert_eq!(last_selectable(&items), 5);
+        assert_eq!(selectable_by_digit(&items, 0), Some(1));
+        assert_eq!(selectable_by_digit(&items, 2), Some(4));
+        assert_eq!(selectable_by_digit(&items, 4), None);
     }
 }

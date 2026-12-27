@@ -217,26 +217,34 @@ impl CachedFontSet {
             (regular_font.clone(), true)
         };
 
-        let (bold_italic_font, bi_synthetic_italic, bi_synthetic_bold) = if self.bold_italic_synthetic {
-            let f = if italic_synthetic {
-                regular_font.clone()
-            } else {
+        let resolve_synth_bi = || {
+            let (si, sb) =
+                crate::font::resolved::synthetic_bi_fallback_flags(bold_synthetic, italic_synthetic);
+            let f = if !bold_synthetic {
+                bold_font.clone()
+            } else if !italic_synthetic {
                 italic_font.clone()
-            };
-            (f, true, true)
-        } else if let Some(ref bi) = self.bold_italic {
-            if !bi.is_valid() {
-                return None;
-            }
-            (bi.load_font().unwrap_or_else(|| regular_font.clone()), false, false)
-        } else {
-            let f = if italic_synthetic {
-                regular_font.clone()
             } else {
-                italic_font.clone()
+                regular_font.clone()
             };
-            (f, true, true)
+            (f, si, sb)
         };
+
+        let (bold_italic_font, bi_synthetic_italic, bi_synthetic_bold) =
+            if self.bold_italic_synthetic {
+                resolve_synth_bi()
+            } else if let Some(ref bi) = self.bold_italic {
+                if !bi.is_valid() {
+                    return None;
+                }
+                (
+                    bi.load_font().unwrap_or_else(|| regular_font.clone()),
+                    false,
+                    false,
+                )
+            } else {
+                resolve_synth_bi()
+            };
 
         Some(ResolvedFontSet {
             regular: ResolvedFont {

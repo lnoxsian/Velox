@@ -27,12 +27,15 @@ DURATION ?=
 WORKLOAD ?=
 ARGS ?=
 
-.PHONY: all build debug release build-all release-all cfg-debug cfg-release \
-	run run-release run-config run-config-release check test clean update lint \
+.PHONY: all build debug release build-all release-all debug-trm release-trm debug-cfg release-cfg \
+	term-debug term-release cfg-debug cfg-release \
+	debug-trm-run release-trm-run debug-cfg-run release-cfg-run \
+	term-debug-run term-release-run config-debug-run config-release-run check test clean update lint \
 	build-velox release-velox build-config release-config \
 	bootstrap update-version bump-version update-banner banner-update bench bench-grid bench-scrollback ram ram-usage ram-release \
 	ram-debug cpu cpu-usage single-cpu test-single-cpu bench-cpu cpu-release cpu-debug cpu-compare cpu-benchmark \
-	palette generate-icons install install-deb install-rpm install-tarball install-desktop install-icons install-completions uninstall deb rpm arch-pkg tarball list help
+	palette generate-icons install install-deb install-rpm install-tarball install-desktop install-icons install-completions uninstall \
+	pkg-deb pkg-arch pkg-rpm deb rpm arch-pkg tarball list help
 
 # Default target
 all: build
@@ -45,56 +48,70 @@ bootstrap:
 generate-icons:
 	python3 scripts/generate_icons.py
 
-# Build only the Velox terminal in debug mode
+# Build both binaries (velox & veloxcfg) in debug mode
 debug:
-	cargo build --bin velox
+	cargo build
 
 # Build alias for debug
 build: debug
 
-# Build only the Velox terminal in release mode (fat LTO, codegen-units=1, stripped)
+# Build both binaries (velox & veloxcfg) in release mode (fat LTO, codegen-units=1, stripped)
 release:
+	cargo build --release
+
+# Build only the Velox terminal in debug mode
+debug-trm:
+	cargo build --bin velox
+
+# Build only the Velox terminal in release mode (fat LTO, codegen-units=1, stripped)
+release-trm:
 	cargo build --release --bin velox
 
 # Build only the veloxcfg CLI tool in debug mode
-cfg-debug:
+debug-cfg:
 	cargo build --bin veloxcfg
 
-# Build only the veloxcfg CLI tool in release mode
-cfg-release:
+# Build only the veloxcfg CLI tool in release mode (fat LTO, codegen-units=1, stripped)
+release-cfg:
 	cargo build --release --bin veloxcfg
 
 # Backward-compatible aliases for Velox terminal builds
-build-velox: debug
-release-velox: release
+term-debug: debug-trm
+term-release: release-trm
+build-velox: debug-trm
+release-velox: release-trm
 
 # Backward-compatible aliases for veloxcfg CLI builds
-build-config: cfg-debug
-release-config: cfg-release
+cfg-debug: debug-cfg
+cfg-release: release-cfg
+build-config: debug-cfg
+release-config: release-cfg
 
-# Build both binaries (velox & veloxcfg) in debug mode
-build-all:
-	cargo build
+# Aliases for building both binaries (velox & veloxcfg)
+build-all: debug
+release-all: release
 
-# Build both binaries (velox & veloxcfg) in release mode
-release-all:
-	cargo build --release
-
-# Run the project (debug mode)
-run:
+# Run the Velox terminal in debug mode
+debug-trm-run:
 	cargo run --bin velox
 
-# Run the project in release mode
-run-release:
+# Run the Velox terminal in release mode
+release-trm-run:
 	cargo run --release --bin velox
 
 # Run veloxcfg in debug mode
-run-config:
+debug-cfg-run:
 	cargo run --bin veloxcfg
 
 # Run veloxcfg in release mode
-run-config-release:
+release-cfg-run:
 	cargo run --release --bin veloxcfg
+
+# Backward-compatible run aliases
+term-debug-run: debug-trm-run
+term-release-run: release-trm-run
+config-debug-run: debug-cfg-run
+config-release-run: release-cfg-run
 
 # Check the project for compilation errors
 check:
@@ -269,7 +286,7 @@ banner-update: update-banner
 
 
 # Package as Debian / Ubuntu (.deb) package
-deb:
+pkg-deb:
 	bash scripts/packaging/debian/build-deb.sh
 
 # Install latest Debian / Ubuntu (.deb) package from dist/
@@ -277,12 +294,17 @@ install-deb:
 	bash scripts/autoinstdist/install_apt.sh
 
 # Package for Arch Linux (.pkg.tar.zst)
-arch-pkg:
+pkg-arch:
 	bash scripts/packaging/arch/build-arch.sh
 
 # Package as Fedora / RHEL (.rpm) package
-rpm:
+pkg-rpm:
 	bash scripts/packaging/fedora/build-rpm.sh
+
+# Backward-compatible packaging aliases
+deb: pkg-deb
+arch-pkg: pkg-arch
+rpm: pkg-rpm
 
 # Install latest Fedora / RHEL (.rpm) package from dist/
 install-rpm:
@@ -302,28 +324,31 @@ list:
 	@printf "\033[1mUsage:\033[0m make \033[36m<target>\033[0m [\033[33mVARIABLE=value\033[0m...]\n\n"
 	@printf "\033[1;32mBuilding & Compilation:\033[0m\n"
 	@printf "  \033[36m%-25s\033[0m %s\n" "bootstrap" "Install dev tools, libraries, compilers, and packaging utilities"
-	@printf "  \033[36m%-25s\033[0m %s\n" "build / debug" "Build only Velox terminal in debug mode"
-	@printf "  \033[36m%-25s\033[0m %s\n" "release" "Build only Velox terminal in release mode (fat LTO, stripped)"
-	@printf "  \033[36m%-25s\033[0m %s\n" "cfg-debug" "Build only veloxcfg CLI in debug mode"
-	@printf "  \033[36m%-25s\033[0m %s\n" "cfg-release" "Build only veloxcfg CLI in release mode"
-	@printf "  \033[36m%-25s\033[0m %s\n" "build-all" "Build both velox and veloxcfg binaries in debug mode"
-	@printf "  \033[36m%-25s\033[0m %s\n" "release-all" "Build both velox and veloxcfg binaries in release mode"
+	@printf "  \033[36m%-25s\033[0m %s\n" "build / debug" "Build both velox and veloxcfg binaries in debug mode"
+	@printf "  \033[36m%-25s\033[0m %s\n" "release" "Build both velox and veloxcfg binaries in release mode (fat LTO, stripped)"
+	@printf "  \033[36m%-25s\033[0m %s\n" "debug-trm" "Build only Velox terminal in debug mode"
+	@printf "  \033[36m%-25s\033[0m %s\n" "release-trm" "Build only Velox terminal in release mode (fat LTO, stripped)"
+	@printf "  \033[36m%-25s\033[0m %s\n" "debug-cfg" "Build only veloxcfg CLI in debug mode"
+	@printf "  \033[36m%-25s\033[0m %s\n" "release-cfg" "Build only veloxcfg CLI in release mode (fat LTO, stripped)"
+	@printf "  \033[36m%-25s\033[0m %s\n" "build-all" "Alias for debug (both binaries)"
+	@printf "  \033[36m%-25s\033[0m %s\n" "release-all" "Alias for release (both binaries)"
 	@printf "  \033[36m%-25s\033[0m %s\n" "generate-icons" "Generate multi-resolution icon assets"
 	@printf "  \033[36m%-25s\033[0m %s\n" "clean" "Remove target/ and dist/ artifacts"
 	@printf "\n\033[1;32mRunning:\033[0m\n"
-	@printf "  \033[36m%-25s\033[0m %s\n" "run" "Run Velox in debug mode"
-	@printf "  \033[36m%-25s\033[0m %s\n" "run-release" "Run Velox in release mode"
-	@printf "  \033[36m%-25s\033[0m %s\n" "run-config" "Run veloxcfg in debug mode"
-	@printf "  \033[36m%-25s\033[0m %s\n" "run-config-release" "Run veloxcfg in release mode"
+	@printf "  \033[36m%-25s\033[0m %s\n" "debug-trm-run" "Run Velox terminal in debug mode"
+	@printf "  \033[36m%-25s\033[0m %s\n" "release-trm-run" "Run Velox terminal in release mode"
+	@printf "  \033[36m%-25s\033[0m %s\n" "debug-cfg-run" "Run veloxcfg in debug mode"
+	@printf "  \033[36m%-25s\033[0m %s\n" "release-cfg-run" "Run veloxcfg in release mode"
 	@printf "\n\033[1;32mTesting & Quality:\033[0m\n"
 	@printf "  \033[36m%-25s\033[0m %s\n" "check" "Type-check code without compiling binary"
 	@printf "  \033[36m%-25s\033[0m %s\n" "test" "Run full test suite (unit + integration tests)"
 	@printf "  \033[36m%-25s\033[0m %s\n" "lint" "Run clippy (-D warnings) and cargo fmt checks"
 	@printf "  \033[36m%-25s\033[0m %s\n" "palette" "Display ANSI 256 and truecolor terminal test"
 	@printf "\n\033[1;32mPackaging & Distribution:\033[0m\n"
-	@printf "  \033[36m%-25s\033[0m %s\n" "deb" "Build Debian / Ubuntu package in dist/ (*.deb)"
-	@printf "  \033[36m%-25s\033[0m %s\n" "arch-pkg" "Build Arch Linux package in dist/ (*.pkg.tar.zst)"
-	@printf "  \033[36m%-25s\033[0m %s\n" "rpm" "Build Fedora / RHEL RPM package in dist/ (*.rpm)"
+	@printf "  \033[36m%-25s\033[0m %s\n" "pkg-deb" "Build Debian / Ubuntu package in dist/ (*.deb)"
+	@printf "  \033[36m%-25s\033[0m %s\n" "pkg-arch" "Build Arch Linux package in dist/ (*.pkg.tar.zst)"
+	@printf "  \033[36m%-25s\033[0m %s\n" "pkg-rpm" "Build Fedora / RHEL RPM package in dist/ (*.rpm)"
+	@printf "  \033[36m%-25s\033[0m %s\n" "tarball" "Build standalone binary tarball in dist/ (*.tar.gz)"
 	@printf "\n\033[1;32mInstallation & Desktop:\033[0m\n"
 	@printf "  \033[36m%-25s\033[0m %s\n" "install" "Install binary, desktop file, icons, and completions (PREFIX=/usr/local)"
 	@printf "  \033[36m%-25s\033[0m %s\n" "install-deb" "Install latest built .deb package from dist/ via APT"

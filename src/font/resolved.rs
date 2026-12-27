@@ -3,6 +3,23 @@ use fontdb::Database;
 
 pub const SYNTHETIC_ITALIC_SHEAR: f32 = 0.20;
 
+/// Determines `(synthetic_italic, synthetic_bold)` flags for bold-italic fallback,
+/// preferring a real bold face with synthetic shear over a real italic face with
+/// synthetic bold, falling back to synthesizing both from the regular face.
+#[inline]
+pub(crate) fn synthetic_bi_fallback_flags(
+    bold_synthetic: bool,
+    italic_synthetic: bool,
+) -> (bool, bool) {
+    if !bold_synthetic {
+        (true, false)
+    } else if !italic_synthetic {
+        (false, true)
+    } else {
+        (true, true)
+    }
+}
+
 /// Error encountered when attempting to resolve font families.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FontError {
@@ -472,6 +489,25 @@ impl ResolvedFontSet {
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Italic,
         };
+        let fallback_bold_italic = || {
+            let (synthetic_italic, synthetic_bold) = synthetic_bi_fallback_flags(
+                bold_resolved.synthetic_bold,
+                italic_resolved.synthetic_italic,
+            );
+            let font = if !bold_resolved.synthetic_bold {
+                bold_resolved.font.clone()
+            } else if !italic_resolved.synthetic_italic {
+                italic_resolved.font.clone()
+            } else {
+                regular_font.clone()
+            };
+            ResolvedFont {
+                font,
+                synthetic_italic,
+                synthetic_bold,
+            }
+        };
+
         let bold_italic_id = db.query(&query_bold_italic);
         let bold_italic_resolved = if bold_italic_id.is_some()
             && bold_italic_id != Some(regular_id)
@@ -484,31 +520,11 @@ impl ResolvedFontSet {
                     synthetic_italic: false,
                     synthetic_bold: false,
                 }
-            } else if !bold_resolved.synthetic_bold {
-                ResolvedFont {
-                    font: bold_resolved.font.clone(),
-                    synthetic_italic: true,
-                    synthetic_bold: false,
-                }
             } else {
-                ResolvedFont {
-                    font: regular_font,
-                    synthetic_italic: true,
-                    synthetic_bold: true,
-                }
-            }
-        } else if !bold_resolved.synthetic_bold {
-            ResolvedFont {
-                font: bold_resolved.font.clone(),
-                synthetic_italic: true,
-                synthetic_bold: false,
+                fallback_bold_italic()
             }
         } else {
-            ResolvedFont {
-                font: regular_font,
-                synthetic_italic: true,
-                synthetic_bold: true,
-            }
+            fallback_bold_italic()
         };
 
         let get_source = |id: fontdb::ID| -> Option<(&std::path::Path, u32)> {

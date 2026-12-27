@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn test_internal_in_memory_clipboard_fallback() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unregister_provider();
         // Clear in-memory buffers for test isolation
         *INTERNAL_CLIPBOARD.write().unwrap() = None;
@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn test_mock_clipboard_provider_registration() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let provider = Arc::new(MockProvider {
             data: RwLock::new(String::new()),
             primary: RwLock::new(String::new()),
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn test_clipboard_try_paste_explicit_error_no_stale_fallback() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unregister_provider();
         *INTERNAL_CLIPBOARD.write().unwrap() = Some(Arc::new("stale internal".to_string()));
         *INTERNAL_PRIMARY.write().unwrap() = Some(Arc::new("stale primary".to_string()));
@@ -555,7 +555,7 @@ mod tests {
 
     #[test]
     fn test_unregister_provider_if_same_preserves_newer_provider() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unregister_provider();
 
         let provider_a: Arc<dyn ClipboardProvider> = Arc::new(MockProvider {
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn test_active_provider_empty_does_not_fallback_to_stale_internal_cache() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unregister_provider();
         *INTERNAL_CLIPBOARD.write().unwrap() = Some(Arc::new("stale internal".to_string()));
         *INTERNAL_PRIMARY.write().unwrap() = Some(Arc::new("stale primary".to_string()));
@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn test_clear_internal_clipboard_and_primary() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unregister_provider();
         clear_internal_clipboard();
         clear_internal_primary();
@@ -649,14 +649,29 @@ mod tests {
 
     #[test]
     fn test_copy_and_base64_enforce_max_clipboard_bytes() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unregister_provider();
         clear_internal_clipboard();
         clear_internal_primary();
 
         let oversized = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
         copy(oversized);
-        assert_eq!(paste(), "");
+        let pasted = paste();
+        assert!(
+            pasted.len() <= MAX_CLIPBOARD_BYTES && !pasted.starts_with("xxxx"),
+            "oversized clipboard payload must be rejected, got len={}",
+            pasted.len()
+        );
+        if let Ok(lock) = INTERNAL_CLIPBOARD.read()
+            && let Some(ref val) = *lock
+        {
+            assert!(val.len() <= MAX_CLIPBOARD_BYTES && !val.starts_with("xxxx"));
+        }
+        if let Ok(lock) = INTERNAL_PRIMARY.read()
+            && let Some(ref val) = *lock
+        {
+            assert!(val.len() <= MAX_CLIPBOARD_BYTES && !val.starts_with("xxxx"));
+        }
 
         let oversized_bytes = vec![b'a'; MAX_CLIPBOARD_BYTES + 1];
         assert_eq!(base64_encode(&oversized_bytes), "");

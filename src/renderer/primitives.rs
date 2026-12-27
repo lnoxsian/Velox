@@ -15,7 +15,7 @@ pub fn try_render_primitive(
 ) -> bool {
     let cp = c as u32;
     // Fast-exit for common ASCII: ordinary ASCII (< 0x7c or 0x7d..0x2500 or > 0x259f) exit immediately
-    if (cp < 0x2500 || cp > 0x259f) && cp != 0x7c {
+    if (cp < 0x2500 || cp > 0x259f) && cp != 0x7c && !(0xE0B0..=0xE0BF).contains(&cp) {
         return false;
     }
 
@@ -198,6 +198,9 @@ pub fn try_render_primitive(
 
         // Box Drawing Characters (U+2500 ..= U+257F) + ASCII vertical pipe
         '\u{2500}'..='\u{257f}' | '|' => render_box_drawing(c, px, py, cell_w, cell_h, fg, fb),
+
+        // Powerline Separators (U+E0B0 ..= U+E0BF)
+        '\u{e0b0}'..='\u{e0bf}' => render_powerline(c, px, py, cell_w, cell_h, fg, fb),
 
         _ => false,
     }
@@ -1630,6 +1633,222 @@ fn draw_diagonal_line(
     }
 }
 
+#[inline(always)]
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let ab_len_sq = abx * abx + aby * aby;
+    if ab_len_sq <= f32::EPSILON {
+        return (px - ax).hypot(py - ay);
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / ab_len_sq).clamp(0.0, 1.0);
+    let cx = ax + abx * t;
+    let cy = ay + aby * t;
+    (px - cx).hypot(py - cy)
+}
+
+/// Direct CPU rasterization for Powerline separator glyphs (U+E0B0 ..= U+E0BF).
+/// Renders strictly within `[px, px + cell_w) x [py, py + cell_h)` so end caps match
+/// exact cell height and join flush against adjacent background-colored blocks.
+fn render_powerline(
+    c: char,
+    px: u32,
+    py: u32,
+    cell_w: u32,
+    cell_h: u32,
+    fg: u32,
+    fb: &mut Framebuffer,
+) -> bool {
+    if px >= fb.width || py >= fb.height || cell_w == 0 || cell_h == 0 {
+        return true;
+    }
+    let max_w = cell_w.min(fb.width.saturating_sub(px));
+    let max_h = cell_h.min(fb.height.saturating_sub(py));
+    if max_w == 0 || max_h == 0 {
+        return true;
+    }
+
+    let w = cell_w as f32;
+    let h = cell_h as f32;
+    let mid_y = h * 0.5;
+    let stride = fb.stride;
+    let pixels = fb.as_mut_slice();
+
+    let stroke_w = ((cell_w / 10).max(1) as f32 * 1.15).max(1.0);
+    let radius = stroke_w * 0.5;
+
+    match c {
+        // Filled linear triangles with 4-row analytic horizontal coverage
+        '\u{e0b0}' | '\u{e0b2}' | '\u{e0b8}' | '\u{e0ba}' | '\u{e0bc}' | '\u{e0be}' => {
+            let from_right = matches!(c, '\u{e0b2}' | '\u{e0ba}' | '\u{e0be}');
+            for dy in 0..max_h {
+                let row_offset = ((py + dy) as usize) * stride;
+                let dy_f = dy as f32;
+                for dx in 0..max_w {
+                    let dx_f = dx as f32;
+                    let mut cov_sum = 0.0f32;
+                    for s in 0..4 {
+                        let y_s = dy_f + (s as f32 + 0.5) * 0.25;
+                        let x_edge = match c {
+                            //  right filled triangle: (0,0) -> (w,h/2) -> (0,h)
+                            '\u{e0b0}' => w * (1.0 - (y_s - mid_y).abs() / mid_y),
+                            //  left filled triangle: (w,0) -> (0,h/2) -> (w,h)
+                            '\u{e0b2}' => w * ((y_s - mid_y).abs() / mid_y),
+                            //  lower-left triangle: (0,0) -> (w,h) -> (0,h)
+                            '\u{e0b8}' => w * (y_s / h),
+                            //  lower-right triangle: (w,0) -> (0,h) -> (w,h)
+                            '\u{e0ba}' => w * (1.0 - y_s / h),
+                            //  upper-left triangle: (0,0) -> (w,0) -> (0,h)
+                            '\u{e0bc}' => w * (1.0 - y_s / h),
+                            //  upper-right triangle: (0,0) -> (w,0) -> (w,h)
+                            '\u{e0be}' => w * (y_s / h),
+                            _ => 0.0,
+                        };
+                        let seg = if from_right {
+                            ((dx_f + 1.0) - x_edge).clamp(0.0, 1.0)
+                        } else {
+                            (x_edge - dx_f).clamp(0.0, 1.0)
+                        };
+                        cov_sum += seg;
+                    }
+                    let alpha = (cov_sum * 0.25 * 255.0).round() as u8;
+                    if alpha > 0 {
+                        let idx = row_offset + ((px + dx) as usize);
+                        pixels[idx] = if alpha == 255 {
+                            fg
+                        } else {
+                            blend_alpha(pixels[idx], fg, alpha)
+                        };
+                    }
+                }
+            }
+            true
+        }
+
+        // Filled rounded half-circle caps:  (U+E0B4 right cap),  (U+E0B6 left cap)
+        '\u{e0b4}' | '\u{e0b6}' => {
+            let cx = if c == '\u{e0b4}' { 0.0 } else { w };
+            let inv_rx = 1.0 / w;
+            let inv_ry = 1.0 / mid_y;
+            for dy in 0..max_h {
+                let row_offset = ((py + dy) as usize) * stride;
+                let dy_f = dy as f32;
+                for dx in 0..max_w {
+                    let dx_f = dx as f32;
+                    let mut inside = 0u32;
+                    for sy in 0..4 {
+                        let y_s = dy_f + (sy as f32 + 0.5) * 0.25;
+                        let ny = (y_s - mid_y) * inv_ry;
+                        let ny2 = ny * ny;
+                        for sx in 0..4 {
+                            let x_s = dx_f + (sx as f32 + 0.5) * 0.25;
+                            let nx = (x_s - cx) * inv_rx;
+                            if nx * nx + ny2 <= 1.0 {
+                                inside += 1;
+                            }
+                        }
+                    }
+                    if inside > 0 {
+                        let alpha = ((inside as f32 / 16.0) * 255.0).round() as u8;
+                        let idx = row_offset + ((px + dx) as usize);
+                        pixels[idx] = if alpha == 255 {
+                            fg
+                        } else {
+                            blend_alpha(pixels[idx], fg, alpha)
+                        };
+                    }
+                }
+            }
+            true
+        }
+
+        // Thin half-circle dividers:  (U+E0B5 right),  (U+E0B7 left)
+        '\u{e0b5}' | '\u{e0b7}' => {
+            let cx = if c == '\u{e0b5}' { 0.0 } else { w };
+            let rx = (w - radius).max(0.5);
+            let ry = (mid_y - radius).max(0.5);
+            let inv_rx = 1.0 / rx;
+            let inv_ry = 1.0 / ry;
+            for dy in 0..max_h {
+                let row_offset = ((py + dy) as usize) * stride;
+                let y_rel = dy as f32 + 0.5;
+                let ny = (y_rel - mid_y) * inv_ry;
+                for dx in 0..max_w {
+                    let x_rel = dx as f32 + 0.5;
+                    let nx = (x_rel - cx) * inv_rx;
+                    let f = nx * nx + ny * ny - 1.0;
+                    let gx = 2.0 * nx * inv_rx;
+                    let gy = 2.0 * ny * inv_ry;
+                    let glen = gx.hypot(gy);
+                    let dist = if glen > 1e-5 {
+                        f.abs() / glen
+                    } else {
+                        rx.min(ry)
+                    };
+                    if dist < radius + 0.5 {
+                        let cov = (radius + 0.5 - dist).min(1.0);
+                        let alpha = (cov * 255.0).round() as u8;
+                        if alpha > 0 {
+                            let idx = row_offset + ((px + dx) as usize);
+                            pixels[idx] = if alpha == 255 {
+                                fg
+                            } else {
+                                blend_alpha(pixels[idx], fg, alpha)
+                            };
+                        }
+                    }
+                }
+            }
+            true
+        }
+
+        // Thin chevron & diagonal dividers (strictly clipped to cell bounds)
+        '\u{e0b1}' | '\u{e0b3}' | '\u{e0b9}' | '\u{e0bb}' | '\u{e0bd}' | '\u{e0bf}' => {
+            for dy in 0..max_h {
+                let row_offset = ((py + dy) as usize) * stride;
+                let y_rel = dy as f32 + 0.5;
+                for dx in 0..max_w {
+                    let x_rel = dx as f32 + 0.5;
+                    let dist = match c {
+                        //  right thin chevron
+                        '\u{e0b1}' => {
+                            let d1 = dist_to_segment(x_rel, y_rel, 0.0, 0.0, w, mid_y);
+                            let d2 = dist_to_segment(x_rel, y_rel, w, mid_y, 0.0, h);
+                            d1.min(d2)
+                        }
+                        //  left thin chevron
+                        '\u{e0b3}' => {
+                            let d1 = dist_to_segment(x_rel, y_rel, w, 0.0, 0.0, mid_y);
+                            let d2 = dist_to_segment(x_rel, y_rel, 0.0, mid_y, w, h);
+                            d1.min(d2)
+                        }
+                        //  /  backslash thin diagonal
+                        '\u{e0b9}' | '\u{e0bf}' => dist_to_segment(x_rel, y_rel, 0.0, 0.0, w, h),
+                        //  /  slash thin diagonal
+                        '\u{e0bb}' | '\u{e0bd}' => dist_to_segment(x_rel, y_rel, 0.0, h, w, 0.0),
+                        _ => f32::INFINITY,
+                    };
+                    if dist < radius + 0.5 {
+                        let cov = (radius + 0.5 - dist).min(1.0);
+                        let alpha = (cov * 255.0).round() as u8;
+                        if alpha > 0 {
+                            let idx = row_offset + ((px + dx) as usize);
+                            pixels[idx] = if alpha == 255 {
+                                fg
+                            } else {
+                                blend_alpha(pixels[idx], fg, alpha)
+                            };
+                        }
+                    }
+                }
+            }
+            true
+        }
+
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2391,6 +2610,108 @@ mod tests {
                 "Vertical light fastpath must match split arms at {}x{}",
                 cw, ch
             );
+        }
+    }
+
+    #[test]
+    fn test_all_powerline_separators_handled() {
+        let mut fb = Framebuffer::new(40, 40);
+        for cp in 0xE0B0u32..=0xE0BFu32 {
+            let c = char::from_u32(cp).unwrap();
+            assert!(
+                try_render_primitive(c, 5, 5, 10, 20, 0xFFFFFFFF, &mut fb),
+                "Powerline char U+{cp:04X} ({c}) must be handled as primitive"
+            );
+        }
+    }
+
+    #[test]
+    fn test_powerline_filled_caps_full_height_and_flush_seams() {
+        let fg = 0xFFFF8800;
+        let left_caps = ['\u{e0b0}', '\u{e0b4}', '\u{e0b8}', '\u{e0bc}'];
+        let right_caps = ['\u{e0b2}', '\u{e0b6}', '\u{e0ba}', '\u{e0be}'];
+
+        for (cw, ch) in [(9u32, 18u32), (10, 20), (12, 24)] {
+            let px = 4u32;
+            let py = 4u32;
+            let mut fb = Framebuffer::new(cw + 8, ch + 8);
+
+            for &c in &left_caps {
+                fb.clear(0);
+                assert!(try_render_primitive(c, px, py, cw, ch, fg, &mut fb));
+                // Top and bottom rows must have rendered coverage
+                let top_has_px = (0..cw).any(|dx| fb.pixels[py as usize * fb.stride + (px + dx) as usize] != 0);
+                let bot_has_px = (0..cw).any(|dx| fb.pixels[(py + ch - 1) as usize * fb.stride + (px + dx) as usize] != 0);
+                assert!(top_has_px, "{c} must touch top edge at {cw}x{ch}");
+                assert!(bot_has_px, "{c} must touch bottom edge at {cw}x{ch}");
+                // Interior rows along the left seam (dx = 0) must be solid fg
+                // (For diagonal-corner caps /, the tapered tip row has partial AA coverage by geometry.)
+                let y_start = if c == '\u{e0b8}' { 2 } else { 1 };
+                let y_end = if c == '\u{e0bc}' { ch.saturating_sub(2) } else { ch.saturating_sub(1) };
+                for dy in y_start..y_end {
+                    let p = fb.pixels[(py + dy) as usize * fb.stride + px as usize];
+                    assert_eq!(p, fg, "{c} left seam must be flush opaque at {cw}x{ch} dy={dy}");
+                }
+                // Nothing outside the cell box may be modified
+                for y in 0..fb.height {
+                    for x in 0..fb.width {
+                        if x < px || x >= px + cw || y < py || y >= py + ch {
+                            assert_eq!(fb.pixels[y as usize * fb.stride + x as usize], 0);
+                        }
+                    }
+                }
+            }
+
+            for &c in &right_caps {
+                fb.clear(0);
+                assert!(try_render_primitive(c, px, py, cw, ch, fg, &mut fb));
+                let top_has_px = (0..cw).any(|dx| fb.pixels[py as usize * fb.stride + (px + dx) as usize] != 0);
+                let bot_has_px = (0..cw).any(|dx| fb.pixels[(py + ch - 1) as usize * fb.stride + (px + dx) as usize] != 0);
+                assert!(top_has_px, "{c} must touch top edge at {cw}x{ch}");
+                assert!(bot_has_px, "{c} must touch bottom edge at {cw}x{ch}");
+                let right_x = px + cw - 1;
+                let y_start = if c == '\u{e0ba}' { 2 } else { 1 };
+                let y_end = if c == '\u{e0be}' { ch.saturating_sub(2) } else { ch.saturating_sub(1) };
+                for dy in y_start..y_end {
+                    let p = fb.pixels[(py + dy) as usize * fb.stride + right_x as usize];
+                    assert_eq!(p, fg, "{c} right seam must be flush opaque at {cw}x{ch} dy={dy}");
+                }
+                for y in 0..fb.height {
+                    for x in 0..fb.width {
+                        if x < px || x >= px + cw || y < py || y >= py + ch {
+                            assert_eq!(fb.pixels[y as usize * fb.stride + x as usize], 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_powerline_thin_dividers_stay_in_bounds() {
+        let fg = 0xFF00FFAA;
+        let thin = ['\u{e0b1}', '\u{e0b3}', '\u{e0b5}', '\u{e0b7}', '\u{e0b9}', '\u{e0bb}', '\u{e0bd}', '\u{e0bf}'];
+        let px = 3u32;
+        let py = 3u32;
+        let cw = 10u32;
+        let ch = 20u32;
+        let mut fb = Framebuffer::new(cw + 6, ch + 6);
+
+        for &c in &thin {
+            fb.clear(0);
+            assert!(try_render_primitive(c, px, py, cw, ch, fg, &mut fb));
+            let mut inside_count = 0usize;
+            for y in 0..fb.height {
+                for x in 0..fb.width {
+                    let p = fb.pixels[y as usize * fb.stride + x as usize];
+                    if x < px || x >= px + cw || y < py || y >= py + ch {
+                        assert_eq!(p, 0, "{c} must not draw outside cell bounds");
+                    } else if p != 0 {
+                        inside_count += 1;
+                    }
+                }
+            }
+            assert!(inside_count > 0, "{c} must render visible pixels");
         }
     }
 }

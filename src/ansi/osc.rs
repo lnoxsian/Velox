@@ -16,22 +16,22 @@ impl Drop for NotifyWaiterGuard {
     }
 }
 
-fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) {
+pub(crate) fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return,
+            Ok(Some(status)) => return status.success(),
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return;
+                    return false;
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
-            Err(_) => return,
+            Err(_) => return false,
         }
     }
 }
@@ -322,82 +322,116 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
             }
         }
 
-        // OSC 777: Desktop Notification (urxvt / foot / kitty standard)
-        // Format: OSC 777 ; notify ; <title> ; <message>
-        "777" if params.len() >= 4 => {
-            let action = std::str::from_utf8(params[1]).unwrap_or("").trim();
-            if action == "notify" {
-                let allow = if let Ok(mut guard) = NOTIFY_RATE_LIMIT.lock() {
-                    let now = Instant::now();
-                    match *guard {
-                        Some((start, ref mut count)) => {
-                            if now.duration_since(start) < Duration::from_secs(2) {
-                                if *count >= 5 {
-                                    false
-                                } else {
-                                    *count += 1;
-                                    true
-                                }
-                            } else {
-                                *guard = Some((now, 1));
-                                true
-                            }
-                        }
-                        None => {
-                            *guard = Some((now, 1));
-                            true
-                        }
-                    }
+        // OSC 9: Desktop Notification (iTerm2 standard: OSC 9 ; <message>)
+        // Skip ConEmu progress bar subcommands (OSC 9 ; 4 ; ...) and empty payloads.
+        "9" if params.len() >= 2 => {
+            let first = std::str::from_utf8(params[1]).unwrap_or("").trim();
+            if first != "4" && terminal.can_queue_notification() {
+                let raw_body = if params.len() == 2 {
+                    std::borrow::Cow::Borrowed(first)
                 } else {
-                    false
+                    std::borrow::Cow::Owned(
+                        params[1..]
+                            .iter()
+                            .filter_map(|p| std::str::from_utf8(p).ok())
+                            .collect::<Vec<_>>()
+                            .join(";"),
+                    )
                 };
-
-                if allow {
-                    let raw_title = std::str::from_utf8(params[2]).unwrap_or("").trim();
-                    let raw_body = std::str::from_utf8(params[3]).unwrap_or("").trim();
-                    let title: String = raw_title
-                        .chars()
-                        .filter(|c| !c.is_control() || *c == ' ')
-                        .take(256)
-                        .collect();
-                    let body: String = raw_body
-                        .chars()
-                        .filter(|c| !c.is_control() || *c == ' ')
-                        .take(256)
-                        .collect();
-
-                    if (!title.is_empty() || !body.is_empty())
-                        && ACTIVE_NOTIFY_WAITERS
-                            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                                (c < MAX_NOTIFY_WAITERS).then_some(c + 1)
-                            })
-                            .is_ok()
-                    {
-                        if std::thread::Builder::new()
-                            .name("velox-notify".to_string())
-                            .spawn(move || {
-                                let _guard = NotifyWaiterGuard;
-                                if let Ok(mut child) = std::process::Command::new("notify-send")
-                                    .arg(&title)
-                                    .arg(&body)
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .spawn()
-                                {
-                                    wait_child_with_timeout(&mut child, NOTIFY_SEND_TIMEOUT);
-                                }
-                            })
-                            .is_err()
-                        {
-                            ACTIVE_NOTIFY_WAITERS.fetch_sub(1, Ordering::Release);
-                        }
-                    }
+                let trimmed = raw_body.trim();
+                if !trimmed.is_empty() {
+                    terminal.queue_notification("Velox".to_string(), trimmed.to_string());
                 }
             }
         }
 
+        // OSC 777: Desktop Notification (urxvt / foot / kitty standard)
+        // Format: OSC 777 ; notify ; <title> ; <message>
+        "777" if params.len() >= 4 => {
+            let action = std::str::from_utf8(params[1]).unwrap_or("").trim();
+            if action == "notify" && terminal.can_queue_notification() {
+                let raw_title = std::str::from_utf8(params[2]).unwrap_or("").trim();
+                let raw_body = std::str::from_utf8(params[3]).unwrap_or("").trim();
+                terminal.queue_notification(raw_title.to_string(), raw_body.to_string());
+            }
+        }
+
         _ => {}
+    }
+}
+
+fn sanitize_notification_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(256)
+        .collect()
+}
+
+/// Sends a rate-limited, sanitized desktop notification asynchronously via `notify-send`.
+pub fn send_desktop_notification(raw_title: &str, raw_body: &str) {
+    let allow = if let Ok(mut guard) = NOTIFY_RATE_LIMIT.lock() {
+        let now = Instant::now();
+        match *guard {
+            Some((start, ref mut count)) => {
+                if now.duration_since(start) < Duration::from_secs(2) {
+                    if *count >= 5 {
+                        false
+                    } else {
+                        *count += 1;
+                        true
+                    }
+                } else {
+                    *guard = Some((now, 1));
+                    true
+                }
+            }
+            None => {
+                *guard = Some((now, 1));
+                true
+            }
+        }
+    } else {
+        false
+    };
+
+    if !allow {
+        return;
+    }
+
+    if ACTIVE_NOTIFY_WAITERS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            (c < MAX_NOTIFY_WAITERS).then_some(c + 1)
+        })
+        .is_err()
+    {
+        return;
+    }
+
+    let title = sanitize_notification_text(raw_title);
+    let body = sanitize_notification_text(raw_body);
+
+    if (title.is_empty() && body.is_empty())
+        || std::thread::Builder::new()
+            .name("velox-notify".to_string())
+            .spawn(move || {
+                let _guard = NotifyWaiterGuard;
+                if let Ok(mut child) = std::process::Command::new("notify-send")
+                    .arg("-a")
+                    .arg("Velox")
+                    .arg("--")
+                    .arg(&title)
+                    .arg(&body)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    let _ = wait_child_with_timeout(&mut child, NOTIFY_SEND_TIMEOUT);
+                }
+            })
+            .is_err()
+    {
+        ACTIVE_NOTIFY_WAITERS.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -563,8 +597,14 @@ mod tests {
             .spawn()
             .unwrap();
         let start = Instant::now();
-        wait_child_with_timeout(&mut child, Duration::from_millis(60));
+        assert!(!wait_child_with_timeout(&mut child, Duration::from_millis(60)));
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(child.try_wait().unwrap().is_some());
+
+        let mut ok_child = std::process::Command::new("true").spawn().unwrap();
+        assert!(wait_child_with_timeout(&mut ok_child, Duration::from_secs(1)));
+
+        let mut fail_child = std::process::Command::new("false").spawn().unwrap();
+        assert!(!wait_child_with_timeout(&mut fail_child, Duration::from_secs(1)));
     }
 }

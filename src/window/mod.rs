@@ -164,6 +164,20 @@ impl PlatformWindow {
     }
 
     #[inline]
+    pub fn set_urgent(&self, urgent: bool) {
+        if let Self::X11(w) = self {
+            w.set_urgent(urgent);
+        }
+    }
+
+    #[inline]
+    pub fn ring_bell(&self) {
+        if let Self::X11(w) = self {
+            w.ring_bell();
+        }
+    }
+
+    #[inline]
     pub fn set_cursor(&mut self, icon: CursorIcon) {
         match self {
             Self::X11(w) => w.set_cursor(icon),

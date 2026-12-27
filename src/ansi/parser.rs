@@ -209,7 +209,7 @@ impl AnsiParser {
                     self.state = ParserState::Escape;
                     self.is_private = false;
                     self.prefix = None;
-                } else if matches!(byte, 0x08 | 0x09 | 0x0a | 0x0d | 0x0e | 0x0f) {
+                } else if matches!(byte, 0x07 | 0x08 | 0x09 | 0x0a | 0x0d | 0x0e | 0x0f) {
                     self.utf8_buf.clear();
                     Self::execute(byte, terminal);
                 } else if byte < 0x20 {
@@ -396,6 +396,9 @@ impl AnsiParser {
 
     pub fn execute(byte: u8, terminal: &mut crate::terminal::terminal::Terminal) {
         match byte {
+            0x07 => {
+                terminal.trigger_bell();
+            }
             0x0a => {
                 terminal.on_line_feed();
                 let bg = terminal.active_grid().default_bg;

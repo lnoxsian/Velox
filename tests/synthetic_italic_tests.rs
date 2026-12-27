@@ -705,3 +705,117 @@ fn test_overhang_surface_contrast_boundaries_left_and_right() {
         "Left overhang of bold-italic 'X' into adjacent block cursor must use contrasting fg"
     );
 }
+
+#[test]
+fn test_synthetic_bold_increases_ink_coverage() {
+    let db = get_system_font_db();
+    let query = fontdb::Query {
+        families: &[fontdb::Family::Monospace],
+        weight: fontdb::Weight::NORMAL,
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    };
+    let regular = velox::font::loader::load_font_face(db, &query).expect("Monospace regular font");
+    let mut cache = GlyphCache::from_font_family("monospace", 16.0, 1.0);
+    cache.font_set = ResolvedFontSet {
+        regular: velox::font::resolved::ResolvedFont {
+            font: regular.clone(),
+            synthetic_italic: false,
+            synthetic_bold: false,
+        },
+        bold: velox::font::resolved::ResolvedFont {
+            font: regular.clone(),
+            synthetic_italic: false,
+            synthetic_bold: true,
+        },
+        italic: velox::font::resolved::ResolvedFont {
+            font: regular.clone(),
+            synthetic_italic: true,
+            synthetic_bold: false,
+        },
+        bold_italic: velox::font::resolved::ResolvedFont {
+            font: regular,
+            synthetic_italic: true,
+            synthetic_bold: true,
+        },
+    };
+    cache.clear();
+
+    let sum_alpha = |c: &mut GlyphCache, key: GlyphKey| -> u64 {
+        let gref = c.get_or_rasterize(key).expect("glyph must rasterize");
+        let bytes = c.atlas.get_alpha(&gref);
+        bytes.iter().map(|&b| b as u64).sum()
+    };
+
+    for ch in ['A', 'B', 'g'] {
+        let reg_sum = sum_alpha(&mut cache, GlyphKey::new(ch, false, false, false));
+        let bold_sum = sum_alpha(&mut cache, GlyphKey::new(ch, true, false, false));
+        let it_sum = sum_alpha(&mut cache, GlyphKey::new(ch, false, true, false));
+        let bi_sum = sum_alpha(&mut cache, GlyphKey::new(ch, true, true, false));
+
+        assert!(
+            bold_sum > reg_sum,
+            "Synthetic bold '{}' coverage ({}) must exceed regular ({})",
+            ch,
+            bold_sum,
+            reg_sum
+        );
+        assert!(
+            bi_sum > it_sum,
+            "Synthetic bold+italic '{}' coverage ({}) must exceed italic ({})",
+            ch,
+            bi_sum,
+            it_sum
+        );
+    }
+}
+
+#[test]
+fn test_font_cache_bold_italic_prefers_real_bold_over_italic() {
+    let db = get_system_font_db();
+    let find_file = |weight: fontdb::Weight, style: fontdb::Style| -> Option<(std::path::PathBuf, u32)> {
+        let q = fontdb::Query {
+            families: &[fontdb::Family::Monospace],
+            weight,
+            stretch: fontdb::Stretch::Normal,
+            style,
+        };
+        let id = db.query(&q)?;
+        let face = db.face(id)?;
+        match face.source {
+            fontdb::Source::File(ref p) => Some((p.clone(), face.index)),
+            _ => None,
+        }
+    };
+
+    let Some((reg_path, reg_idx)) = find_file(fontdb::Weight::NORMAL, fontdb::Style::Normal) else {
+        return;
+    };
+    let Some((bold_path, bold_idx)) = find_file(fontdb::Weight::BOLD, fontdb::Style::Normal) else {
+        return;
+    };
+    let italic_opt = find_file(fontdb::Weight::NORMAL, fontdb::Style::Italic);
+
+    let key = "__velox_test_bi_prefers_bold__";
+    velox::font::cache::FontCache::store(
+        key,
+        &reg_path,
+        reg_idx,
+        Some((&bold_path, bold_idx)),
+        false,
+        italic_opt.as_ref().map(|(p, i)| (p.as_path(), *i)),
+        italic_opt.is_none(),
+        None,
+        true,
+    );
+
+    let loaded = velox::font::cache::FontCache::load(key).expect("cached entry must load");
+    assert!(
+        loaded.bold_italic.synthetic_italic,
+        "Expected synthetic_italic=true when using real bold fallback"
+    );
+    assert!(
+        !loaded.bold_italic.synthetic_bold,
+        "Expected synthetic_bold=false when a real bold face is available"
+    );
+}

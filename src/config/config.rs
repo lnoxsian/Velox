@@ -84,6 +84,18 @@ pub struct WindowConfig {
     #[serde(default)]
     pub confirm_on_exit: Option<bool>,
     #[serde(default)]
+    pub audible_bell: Option<bool>,
+    #[serde(default)]
+    pub visible_bell: Option<bool>,
+    #[serde(default)]
+    pub bell_notification: Option<bool>,
+    #[serde(default)]
+    pub urgent_bell: Option<bool>,
+    #[serde(default)]
+    pub bell_notify_only_when_unfocused: Option<bool>,
+    #[serde(default)]
+    pub bell_sound: Option<String>,
+    #[serde(default)]
     pub csd_theme: Option<String>,
     #[serde(default)]
     pub decorations: Option<WindowDecorationsConfig>,
@@ -606,6 +618,34 @@ impl Config {
 
     pub fn repeat_rate(&self) -> Option<u32> {
         self.window.repeat_rate.map(|v| v.clamp(1, 1000))
+    }
+
+    pub fn audible_bell(&self) -> bool {
+        self.window.audible_bell.unwrap_or(true)
+    }
+
+    pub fn visible_bell(&self) -> bool {
+        self.window.visible_bell.unwrap_or(true)
+    }
+
+    pub fn bell_notification(&self) -> bool {
+        self.window.bell_notification.unwrap_or(true)
+    }
+
+    pub fn urgent_bell(&self) -> bool {
+        self.window.urgent_bell.unwrap_or(true)
+    }
+
+    pub fn bell_notify_only_when_unfocused(&self) -> bool {
+        self.window.bell_notify_only_when_unfocused.unwrap_or(false)
+    }
+
+    pub fn bell_sound(&self) -> Option<&str> {
+        self.window
+            .bell_sound
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn working_directory(&self) -> Option<String> {
@@ -1611,5 +1651,33 @@ mod tests {
         assert_eq!(cfg.repeat_delay(), Some(60_000));
         assert_eq!(cfg.repeat_rate(), Some(1000));
         assert!(!cfg.validate().is_empty());
+    }
+
+    #[test]
+    fn test_bell_and_notification_config_defaults_and_overrides() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert!(default_cfg.audible_bell());
+        assert!(default_cfg.visible_bell());
+        assert!(default_cfg.bell_notification());
+        assert!(default_cfg.urgent_bell());
+        assert!(!default_cfg.bell_notify_only_when_unfocused());
+        assert_eq!(default_cfg.bell_sound(), None);
+
+        let custom_toml = r#"
+            [window]
+            audible_bell = false
+            visible_bell = false
+            bell_notification = true
+            urgent_bell = false
+            bell_notify_only_when_unfocused = true
+            bell_sound = "  /tmp/custom-bell.oga  "
+        "#;
+        let custom_cfg: Config = toml::from_str(custom_toml).unwrap();
+        assert!(!custom_cfg.audible_bell());
+        assert!(!custom_cfg.visible_bell());
+        assert!(custom_cfg.bell_notification());
+        assert!(!custom_cfg.urgent_bell());
+        assert!(custom_cfg.bell_notify_only_when_unfocused());
+        assert_eq!(custom_cfg.bell_sound(), Some("/tmp/custom-bell.oga"));
     }
 }

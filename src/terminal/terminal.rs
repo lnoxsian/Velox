@@ -120,6 +120,8 @@ pub struct Terminal {
     pub bold_is_bright: bool,
     pub app_title: Option<String>,
     pub osc_title: Option<String>,
+    pub bell_pending: bool,
+    pub pending_notifications: Vec<(String, String)>,
     pub configured_cursor_shape: crate::screen::cursor::CursorShape,
     pub bracketed_paste_mode: bool,
     pub synchronized_output: bool,
@@ -231,6 +233,8 @@ impl Terminal {
             bold_is_bright,
             app_title,
             osc_title: None,
+            bell_pending: false,
+            pending_notifications: Vec::new(),
             configured_cursor_shape: initial_shape,
             bracketed_paste_mode: false,
             synchronized_output: false,
@@ -792,6 +796,39 @@ impl Terminal {
             self.last_char = None;
             self.grid.mark_all_dirty();
             self.alt_grid.mark_all_dirty();
+        }
+    }
+
+    #[inline]
+    pub fn trigger_bell(&mut self) {
+        self.bell_pending = true;
+    }
+
+    #[inline]
+    pub fn take_bell_pending(&mut self) -> bool {
+        std::mem::replace(&mut self.bell_pending, false)
+    }
+
+    pub const MAX_PENDING_NOTIFICATIONS: usize = 8;
+
+    #[inline]
+    pub fn can_queue_notification(&self) -> bool {
+        self.pending_notifications.len() < Self::MAX_PENDING_NOTIFICATIONS
+    }
+
+    #[inline]
+    pub fn queue_notification(&mut self, title: String, body: String) {
+        if self.can_queue_notification() {
+            self.pending_notifications.push((title, body));
+        }
+    }
+
+    #[inline]
+    pub fn take_pending_notifications(&mut self) -> Vec<(String, String)> {
+        if self.pending_notifications.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.pending_notifications)
         }
     }
 
@@ -2206,6 +2243,57 @@ mod tests {
         assert_eq!(
             rows,
             vec!["user@host ~>", "user@host ~> ec", "ho ok"]
+        );
+    }
+
+    #[test]
+    fn test_bell_pending_tracks_c0_bel_without_osc_terminator_false_positives() {
+        let mut term = Terminal::new(80, 24);
+        assert!(!term.take_bell_pending());
+
+        // OSC terminated by BEL must NOT trigger a bell alert
+        term.feed(b"\x1b]0;my-tab\x07");
+        assert!(!term.take_bell_pending());
+
+        // Standalone C0 BEL (0x07) in Ground state MUST trigger bell_pending
+        term.feed(b"hello\x07world");
+        assert!(term.take_bell_pending());
+        assert!(!term.take_bell_pending());
+    }
+
+    #[test]
+    fn test_osc_notifications_queued_and_bounded() {
+        let mut term = Terminal::new(80, 24);
+        assert!(term.take_pending_notifications().is_empty());
+
+        // Progress bar subcommand and empty OSC 9 must NOT enqueue
+        term.feed(b"\x1b]9;4;1;50\x07\x1b]9;\x07");
+        assert!(term.take_pending_notifications().is_empty());
+
+        // OSC 9 (BEL & ST) and OSC 777 (BEL & ST) must enqueue
+        term.feed(b"\x1b]9;hello bel\x07");
+        term.feed(b"\x1b]9;hello st\x1b\\");
+        term.feed(b"\x1b]777;notify;Title BEL;Body BEL\x07");
+        term.feed(b"\x1b]777;notify;Title ST;Body ST\x1b\\");
+        let queued = term.take_pending_notifications();
+        assert_eq!(
+            queued,
+            vec![
+                ("Velox".to_string(), "hello bel".to_string()),
+                ("Velox".to_string(), "hello st".to_string()),
+                ("Title BEL".to_string(), "Body BEL".to_string()),
+                ("Title ST".to_string(), "Body ST".to_string()),
+            ]
+        );
+        assert!(term.take_pending_notifications().is_empty());
+
+        // Queue must be bounded to MAX_PENDING_NOTIFICATIONS
+        for i in 0..(Terminal::MAX_PENDING_NOTIFICATIONS + 4) {
+            term.queue_notification("T".to_string(), format!("msg-{i}"));
+        }
+        assert_eq!(
+            term.take_pending_notifications().len(),
+            Terminal::MAX_PENDING_NOTIFICATIONS
         );
     }
 }

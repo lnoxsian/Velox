@@ -45,8 +45,41 @@ const XI_ALL_DEVICES: u16 = 0;
 const XI_ALL_MASTER_DEVICES: u16 = 1;
 
 #[inline]
+fn fp1616_to_f64(fp: xinput::Fp1616) -> f64 {
+    (fp as f64) / 65_536.0
+}
+
+#[inline]
 fn fp3232_to_f64(fp: xinput::Fp3232) -> f64 {
     (fp.integral as f64) + (fp.frac as f64) / 4_294_967_296.0
+}
+
+#[inline]
+fn push_cursor_moved_coalesced(events: &mut VecDeque<PlatformEvent>, x: f64, y: f64) {
+    if let Some(PlatformEvent::CursorMoved {
+        x: prev_x,
+        y: prev_y,
+    }) = events.back_mut()
+    {
+        *prev_x = x;
+        *prev_y = y;
+    } else {
+        events.push_back(PlatformEvent::CursorMoved { x, y });
+    }
+}
+
+#[inline]
+fn push_xi2_motion_state(
+    ev: &xinput::MotionEvent,
+    modifiers: &mut ModifiersState,
+    events: &mut VecDeque<PlatformEvent>,
+) {
+    let old_mods = *modifiers;
+    *modifiers = X11Window::parse_modifiers((ev.mods.effective as u16).into());
+    if *modifiers != old_mods {
+        events.push_back(PlatformEvent::ModifiersChanged(*modifiers));
+    }
+    push_cursor_moved_coalesced(events, fp1616_to_f64(ev.event_x), fp1616_to_f64(ev.event_y));
 }
 
 #[inline]
@@ -1004,6 +1037,26 @@ impl X11Window {
         let _ = self.conn.flush();
     }
 
+    pub fn set_urgent(&self, urgent: bool) {
+        let mut flags: u32 = 3; // InputHint (1) | StateHint (2)
+        if urgent {
+            flags |= 1 << 8; // XUrgencyHint (256)
+        }
+        let _ = self.conn.change_property32(
+            xproto::PropMode::REPLACE,
+            self.window_id,
+            AtomEnum::WM_HINTS,
+            AtomEnum::WM_HINTS,
+            &[flags, 1, 1, 0, 0, 0, 0, 0, self.window_id],
+        );
+        let _ = self.conn.flush();
+    }
+
+    pub fn ring_bell(&self) {
+        let _ = self.conn.bell(0);
+        let _ = self.conn.flush();
+    }
+
     pub fn finish_deferred_init(&mut self) {
         if !self.icon_applied {
             self.icon_applied = true;
@@ -1613,13 +1666,22 @@ impl X11Window {
                     }),
                 }
             }
-            x11rb::protocol::Event::FocusIn(_) => {
-                self.xi2_scroll.reset_valuators();
-                crate::clipboard::clipboard::register_provider(self.clipboard_provider.clone());
-                self.events.push_back(PlatformEvent::Focused(true));
+            x11rb::protocol::Event::FocusIn(ev) => {
+                if !matches!(ev.mode, xproto::NotifyMode::GRAB | xproto::NotifyMode::UNGRAB) {
+                    self.xi2_scroll.reset_valuators();
+                    crate::clipboard::clipboard::register_provider(self.clipboard_provider.clone());
+                    self.events.push_back(PlatformEvent::Focused(true));
+                }
             }
-            x11rb::protocol::Event::XinputEnter(_) => {
+            x11rb::protocol::Event::XinputEnter(ev) => {
                 self.xi2_scroll.reset_valuators();
+                if ev.mode == xinput::NotifyMode::NORMAL {
+                    push_cursor_moved_coalesced(
+                        &mut self.events,
+                        fp1616_to_f64(ev.event_x),
+                        fp1616_to_f64(ev.event_y),
+                    );
+                }
             }
             x11rb::protocol::Event::XinputDeviceChanged(ev) => {
                 self.xi2_scroll.on_device_changed(&ev);
@@ -1628,16 +1690,19 @@ impl X11Window {
                 if ev.time != 0 {
                     self.last_x11_time.store(ev.time, Ordering::Release);
                 }
+                push_xi2_motion_state(&ev, &mut self.modifiers, &mut self.events);
                 self.xi2_scroll.on_motion(&ev, &mut self.events);
             }
-            x11rb::protocol::Event::FocusOut(_) => {
-                let old_mods = self.modifiers;
-                self.modifiers = ModifiersState::empty();
-                if self.modifiers != old_mods {
-                    self.events
-                        .push_back(PlatformEvent::ModifiersChanged(self.modifiers));
+            x11rb::protocol::Event::FocusOut(ev) => {
+                if !matches!(ev.mode, xproto::NotifyMode::GRAB | xproto::NotifyMode::UNGRAB) {
+                    let old_mods = self.modifiers;
+                    self.modifiers = ModifiersState::empty();
+                    if self.modifiers != old_mods {
+                        self.events
+                            .push_back(PlatformEvent::ModifiersChanged(self.modifiers));
+                    }
+                    self.events.push_back(PlatformEvent::Focused(false));
                 }
-                self.events.push_back(PlatformEvent::Focused(false));
             }
             x11rb::protocol::Event::MappingNotify(ev) => {
                 if ev.request == xproto::Mapping::KEYBOARD
@@ -2695,6 +2760,111 @@ mod tests {
             }
             other => panic!("expected TouchpadScroll, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_fp1616_to_f64_conversion() {
+        assert_eq!(fp1616_to_f64(0), 0.0);
+        assert_eq!(fp1616_to_f64(120 * 65_536), 120.0);
+        assert!((fp1616_to_f64(10 * 65_536 + 32_768) - 10.5).abs() < 1e-9);
+        assert!((fp1616_to_f64(16_384) - 0.25).abs() < 1e-9);
+        assert!((fp1616_to_f64(-98_304) - (-1.5)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_xi2_motion_emits_modifiers_and_coalesces_cursor_moved_before_scroll() {
+        let mut tracker = Xi2ScrollTracker::default();
+        tracker.enabled = true;
+        tracker.devices.insert(
+            12,
+            Xi2DeviceScroll {
+                is_touchpad: true,
+                valuators: vec![Xi2ScrollValuator {
+                    number: 3,
+                    increment: 15.0,
+                    last_value: Some(100.0),
+                }],
+            },
+        );
+
+        let make_motion =
+            |x_fp: i32, y_fp: i32, mods_eff: u32, val_i: i32, val_frac: u32| xinput::MotionEvent {
+                response_type: 35,
+                extension: 131,
+                sequence: 0,
+                length: 0,
+                event_type: xinput::MOTION_EVENT,
+                deviceid: 2,
+                time: 100,
+                detail: 0,
+                root: 0,
+                event: 0,
+                child: 0,
+                root_x: x_fp,
+                root_y: y_fp,
+                event_x: x_fp,
+                event_y: y_fp,
+                sourceid: 12,
+                flags: xinput::PointerEventFlags::from(0u32),
+                mods: xinput::ModifierInfo {
+                    base: mods_eff,
+                    latched: 0,
+                    locked: 0,
+                    effective: mods_eff,
+                },
+                group: xinput::GroupInfo::default(),
+                button_mask: vec![],
+                valuator_mask: vec![(1 << 0) | (1 << 3)],
+                axisvalues: vec![
+                    xinput::Fp3232 { integral: 10, frac: 0 },
+                    xinput::Fp3232 {
+                        integral: val_i,
+                        frac: val_frac,
+                    },
+                ],
+            };
+
+        let mut modifiers = ModifiersState::empty();
+        let mut events = VecDeque::new();
+
+        // First motion changes modifiers (Shift) and emits ModifiersChanged then CursorMoved
+        let shift_bits = xproto::ModMask::SHIFT.bits() as u32;
+        let ev1 = make_motion(100 * 65_536 + 32_768, 200 * 65_536, shift_bits, 100, 0);
+        push_xi2_motion_state(&ev1, &mut modifiers, &mut events);
+        tracker.on_motion(&ev1, &mut events);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            PlatformEvent::ModifiersChanged(m) if m == ModifiersState::SHIFT
+        ));
+        assert!(matches!(
+            events[1],
+            PlatformEvent::CursorMoved { x, y } if (x - 100.5).abs() < 1e-9 && (y - 200.0).abs() < 1e-9
+        ));
+
+        // Second motion with unchanged modifiers coalesces CursorMoved in place
+        let ev2 = make_motion(150 * 65_536, 250 * 65_536 + 16_384, shift_bits, 100, 0);
+        push_xi2_motion_state(&ev2, &mut modifiers, &mut events);
+        tracker.on_motion(&ev2, &mut events);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[1],
+            PlatformEvent::CursorMoved { x, y } if (x - 150.0).abs() < 1e-9 && (y - 250.25).abs() < 1e-9
+        ));
+
+        // Third motion includes a scroll delta: CursorMoved updates first, then TouchpadScroll follows
+        let ev3 = make_motion(160 * 65_536, 260 * 65_536, shift_bits, 103, 0);
+        push_xi2_motion_state(&ev3, &mut modifiers, &mut events);
+        tracker.on_motion(&ev3, &mut events);
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            events[1],
+            PlatformEvent::CursorMoved { x, y } if (x - 160.0).abs() < 1e-9 && (y - 260.0).abs() < 1e-9
+        ));
+        assert!(matches!(
+            events[2],
+            PlatformEvent::TouchpadScroll { delta_px } if (delta_px - (-3.0)).abs() < 1e-4
+        ));
     }
 }
 

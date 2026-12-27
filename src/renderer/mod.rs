@@ -2223,6 +2223,33 @@ impl CpuRenderer {
         })
     }
 
+    /// Draws a 3px accent border inside the terminal viewport for the visible bell flash,
+    /// without double-painting corner pixels.
+    pub fn draw_visual_bell_border(&mut self) -> Option<crate::window::DamageRect> {
+        let w = self.viewport_width;
+        let h = self.viewport_height;
+        let csd_h = self.csd_height;
+        let t = 3u32;
+        if w <= t * 2 || h <= csd_h + t * 2 {
+            return None;
+        }
+        let flash_color = 0xFF000000 | (self.palette.tab_accent & 0x00FFFFFF);
+        let inner_y = csd_h + t;
+        let inner_h = h - csd_h - t * 2;
+        self.framebuffer.fill_span(0, csd_h, w, t, flash_color);
+        self.framebuffer.fill_span(0, h - t, w, t, flash_color);
+        self.framebuffer
+            .fill_span(0, inner_y, t, inner_h, flash_color);
+        self.framebuffer
+            .fill_span(w - t, inner_y, t, inner_h, flash_color);
+        Some(crate::window::DamageRect {
+            x: 0,
+            y: csd_h,
+            width: w,
+            height: h - csd_h,
+        })
+    }
+
     fn render_separators(
         &mut self,
         separators: &[SeparatorRenderData],

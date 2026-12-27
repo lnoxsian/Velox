@@ -240,6 +240,127 @@ pub struct WindowState {
     pub search: crate::screen::search::SearchState,
     pub confirm_exit_dialog: Option<ConfirmExitDialog>,
     pub should_close: bool,
+    pub visual_bell_until: Option<std::time::Instant>,
+    pub last_bell_sound_at: Option<std::time::Instant>,
+    pub last_bell_notify_at: Option<std::time::Instant>,
+}
+
+static ACTIVE_BELL_SOUND_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const MAX_BELL_SOUND_THREADS: usize = 2;
+const BELL_SOUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn find_in_path(bin: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(bin);
+        std::fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    })
+}
+
+fn cached_audio_player() -> Option<&'static str> {
+    static PLAYER: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *PLAYER.get_or_init(|| {
+        ["pw-play", "paplay", "aplay"]
+            .into_iter()
+            .find(|bin| find_in_path(bin))
+    })
+}
+
+fn cached_canberra_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| find_in_path("canberra-gtk-play"))
+}
+
+fn cached_fallback_sound() -> Option<&'static str> {
+    static SOUND: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *SOUND.get_or_init(|| {
+        const FALLBACK_SOUNDS: &[&str] = &[
+            "/usr/share/sounds/freedesktop/stereo/bell.oga",
+            "/usr/share/sounds/freedesktop/stereo/message.oga",
+            "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga",
+            "/usr/share/sounds/gnome/default/alerts/glass.ogg",
+            "/usr/share/sounds/alsa/Front_Center.wav",
+        ];
+        FALLBACK_SOUNDS
+            .iter()
+            .copied()
+            .find(|path| std::path::Path::new(path).is_file())
+    })
+}
+
+fn run_sound_command(program: &str, args: &[&str]) -> bool {
+    let Ok(mut child) = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    crate::ansi::osc::wait_child_with_timeout(&mut child, BELL_SOUND_TIMEOUT)
+}
+
+fn spawn_bell_sound(custom_path: Option<String>) -> bool {
+    use std::sync::atomic::Ordering;
+
+    let valid_custom = custom_path.filter(|p| std::path::Path::new(p).is_file());
+    let has_canberra = cached_canberra_available();
+    let player = cached_audio_player();
+    let fallback = cached_fallback_sound();
+
+    let can_play_with_player = player.is_some() && (valid_custom.is_some() || fallback.is_some());
+    if !can_play_with_player && !has_canberra {
+        return false;
+    }
+
+    if ACTIVE_BELL_SOUND_THREADS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            (c < MAX_BELL_SOUND_THREADS).then_some(c + 1)
+        })
+        .is_err()
+    {
+        return false;
+    }
+
+    let spawn_res = std::thread::Builder::new()
+        .name("velox-bell-sound".to_string())
+        .spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    ACTIVE_BELL_SOUND_THREADS.fetch_sub(1, Ordering::Release);
+                }
+            }
+            let _guard = Guard;
+
+            if let Some(ref custom) = valid_custom
+                && let Some(pl) = player
+                && run_sound_command(pl, &[custom.as_str()])
+            {
+                return;
+            }
+
+            if has_canberra && run_sound_command("canberra-gtk-play", &["-i", "bell"]) {
+                return;
+            }
+
+            if let (Some(pl), Some(path)) = (player, fallback) {
+                let _ = run_sound_command(pl, &[path]);
+            }
+        });
+
+    if spawn_res.is_err() {
+        ACTIVE_BELL_SOUND_THREADS.fetch_sub(1, Ordering::Release);
+        return false;
+    }
+    true
 }
 
 impl Drop for WindowState {
@@ -349,6 +470,101 @@ impl WindowState {
             search: crate::screen::search::SearchState::new(),
             confirm_exit_dialog: None,
             should_close: false,
+            visual_bell_until: None,
+            last_bell_sound_at: None,
+            last_bell_notify_at: None,
+        }
+    }
+
+    /// Returns whether desktop notifications are allowed under the current `bell_notification`,
+    /// `bell_notify_only_when_unfocused`, and window focus state.
+    #[inline]
+    pub fn should_send_desktop_notification(&self) -> bool {
+        self.config.bell_notification()
+            && (!self.config.bell_notify_only_when_unfocused() || !self.is_focused)
+    }
+
+    /// Sends queued OSC desktop notifications (OSC 9 / OSC 777), respecting
+    /// `bell_notification`, `bell_notify_only_when_unfocused`, and current window focus state.
+    pub fn dispatch_pending_notifications(&self, notifications: Vec<(String, String)>) {
+        if notifications.is_empty() {
+            return;
+        }
+        if !self.should_send_desktop_notification() {
+            log::debug!(
+                "Suppressing {} OSC notification(s) (bell_notification={}, only_unfocused={}, is_focused={})",
+                notifications.len(),
+                self.config.bell_notification(),
+                self.config.bell_notify_only_when_unfocused(),
+                self.is_focused,
+            );
+            return;
+        }
+        for (title, body) in notifications {
+            log::debug!(
+                "Dispatching OSC notification '{}' (bell_notification={}, only_unfocused={}, is_focused={})",
+                title,
+                self.config.bell_notification(),
+                self.config.bell_notify_only_when_unfocused(),
+                self.is_focused,
+            );
+            crate::ansi::osc::send_desktop_notification(&title, &body);
+        }
+    }
+
+    /// Triggers terminal bell alerts (audible sound, desktop notification,
+    /// visual flash, and window urgency hint) according to configuration.
+    pub fn trigger_bell_alert(&mut self, tab_title: &str) {
+        let now = std::time::Instant::now();
+
+        if self.config.audible_bell() {
+            let cooldown_ok = self
+                .last_bell_sound_at
+                .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(350));
+            if cooldown_ok {
+                self.last_bell_sound_at = Some(now);
+                let custom = self.config.bell_sound().map(str::to_string);
+                if !spawn_bell_sound(custom) {
+                    self.window.ring_bell();
+                }
+            }
+        }
+
+        if self.should_send_desktop_notification() {
+            let notify_cooldown_ok = self
+                .last_bell_notify_at
+                .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(1));
+            if notify_cooldown_ok {
+                self.last_bell_notify_at = Some(now);
+                let body = if tab_title.trim().is_empty() {
+                    "Terminal bell alert".to_string()
+                } else {
+                    format!("Bell in {}", tab_title.trim())
+                };
+                log::debug!(
+                    "Dispatching bell notification (bell_notification={}, only_unfocused={}, is_focused={})",
+                    self.config.bell_notification(),
+                    self.config.bell_notify_only_when_unfocused(),
+                    self.is_focused,
+                );
+                crate::ansi::osc::send_desktop_notification("Velox Alert", &body);
+            }
+        } else {
+            log::debug!(
+                "Suppressing bell notification (bell_notification={}, only_unfocused={}, is_focused={})",
+                self.config.bell_notification(),
+                self.config.bell_notify_only_when_unfocused(),
+                self.is_focused,
+            );
+        }
+
+        if self.config.visible_bell() {
+            self.visual_bell_until = Some(now + std::time::Duration::from_millis(160));
+            self.needs_redraw = true;
+        }
+
+        if self.config.urgent_bell() && !self.is_focused {
+            self.window.set_urgent(true);
         }
     }
 
@@ -1970,6 +2186,13 @@ impl WindowState {
             }
         }
 
+        if let Some(until) = self.visual_bell_until
+            && std::time::Instant::now() < until
+            && let Some(bell_damage) = self.renderer.draw_visual_bell_border()
+        {
+            final_damage = Some(bell_damage);
+        }
+
         self.window.present_frame(
             self.renderer.framebuffer.as_slice(),
             self.renderer.viewport_width as usize,
@@ -2166,6 +2389,14 @@ impl WindowState {
             }
         }
 
+        let mut cleared_visual_bell = false;
+        if !new_config.visible_bell() && self.visual_bell_until.take().is_some() {
+            cleared_visual_bell = true;
+        }
+        if !new_config.urgent_bell() {
+            self.window.set_urgent(false);
+        }
+
         // 8. Commit updated config and request redraw only if visual properties changed
         let needs_redraw = banner_changed
             || colors_changed
@@ -2177,6 +2408,7 @@ impl WindowState {
             || padding_changed
             || tabs_changed
             || panes_changed
+            || cleared_visual_bell
             || self.config.cursor_shape() != new_config.cursor_shape();
 
         self.config = new_config.clone();
@@ -2590,6 +2822,9 @@ impl App {
             search: crate::screen::search::SearchState::new(),
             confirm_exit_dialog: None,
             should_close: false,
+            visual_bell_until: None,
+            last_bell_sound_at: None,
+            last_bell_notify_at: None,
         };
 
         window_state.window.set_opacity(window_state.opacity);
@@ -2769,12 +3004,21 @@ impl App {
                     break;
                 }
             }
+            let bell_triggered = pane.terminal.take_bell_pending();
+            let pending_notifications = pane.terminal.take_pending_notifications();
+            let bell_tab_title = bell_triggered.then(|| tab.current_title.clone());
 
             if queue.chunks.is_empty() && queue.unacked_bytes > 0 {
                 ws.pty_reactor
                     .ack_read(window_id, tab_id, pane_id, queue.unacked_bytes);
                 queue.unacked_bytes = 0;
             }
+
+            Self::dispatch_terminal_side_effects(
+                ws,
+                bell_tab_title.as_deref(),
+                pending_notifications,
+            );
 
             if bytes_fed > 0 {
                 self.flush_pane_output_and_redraw(window_id, tab_id, pane_id);
@@ -2900,6 +3144,19 @@ impl App {
         had_pty_data
     }
 
+    fn dispatch_terminal_side_effects(
+        ws: &mut WindowState,
+        bell_tab_title: Option<&str>,
+        pending_notifications: Vec<(String, String)>,
+    ) {
+        if let Some(tab_title) = bell_tab_title {
+            ws.trigger_bell_alert(tab_title);
+        }
+        if !pending_notifications.is_empty() {
+            ws.dispatch_pending_notifications(pending_notifications);
+        }
+    }
+
     fn flush_pane_output_and_redraw(&mut self, window_id: WindowId, tab_id: u64, pane_id: PaneId) {
         if let Some(ws) = self.windows.get_mut(&window_id)
             && let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id)
@@ -2939,6 +3196,9 @@ impl App {
                     pane.last_activity = std::time::Instant::now();
                     tab.last_activity = pane.last_activity;
                     pane.terminal.feed(&data);
+                    let bell_triggered = pane.terminal.take_bell_pending();
+                    let pending_notifications = pane.terminal.take_pending_notifications();
+                    let bell_tab_title = bell_triggered.then(|| tab.current_title.clone());
                     if pane.terminal.active_grid().scroll_offset == 0
                         && pane.terminal.active_grid().damage.scrolled_lines > 0
                     {
@@ -2949,6 +3209,11 @@ impl App {
                         let unwritten = std::mem::take(&mut pane.terminal.outgoing);
                         let _ = ws.pty_reactor.write(window_id, tab_id, pane_id, unwritten);
                     }
+                    Self::dispatch_terminal_side_effects(
+                        ws,
+                        bell_tab_title.as_deref(),
+                        pending_notifications,
+                    );
                     if ws.tabs.get(ws.active_tab_index).map(|t| t.id) == Some(tab_id) {
                         if ws.active_pane().id == pane_id {
                             ws.search.invalidate_matches();
@@ -3178,6 +3443,7 @@ impl App {
                                 ws.cursor_blink_on = true;
                                 ws.release_memory();
                             } else {
+                                ws.window.set_urgent(false);
                                 ws.window.activate_clipboard();
                                 crate::window::csd::CsdPalette::invalidate_system_cache();
                                 ws.update_csd_theme_if_changed();
@@ -3369,6 +3635,16 @@ impl App {
                         Some(min_next_wake.map_or(smooth_wake, |t| t.min(smooth_wake)));
                 }
 
+                if let Some(until) = ws.visual_bell_until {
+                    if now >= until {
+                        ws.visual_bell_until = None;
+                        ws.renderer.damage.mark_all();
+                        ws.needs_redraw = true;
+                    } else {
+                        min_next_wake = Some(min_next_wake.map_or(until, |t| t.min(until)));
+                    }
+                }
+
                 if ws.needs_redraw {
                     if let Some(active_tab) = ws.tabs.get_mut(ws.active_tab_index)
                         && active_tab
@@ -3402,9 +3678,10 @@ impl App {
                         ws.draw();
                         ws.needs_redraw = false;
                         ws.pending_key_echo_draw = false;
-                        if immediate_echo || wayland_vsync_ready {
-                            ws.last_frame_instant = now;
-                        } else if now.duration_since(ws.last_frame_instant) > frame_duration * 2 {
+                        if immediate_echo
+                            || wayland_vsync_ready
+                            || now.duration_since(ws.last_frame_instant) > frame_duration * 2
+                        {
                             ws.last_frame_instant = now;
                         } else {
                             ws.last_frame_instant += frame_duration;
@@ -4384,5 +4661,85 @@ mod tests {
         assert!(ws.dragging_separator.is_none());
         assert!(!ws.is_mouse_down);
         assert!(ws.mouse_down_pane_id.is_none());
+    }
+
+    #[test]
+    fn test_trigger_bell_alert_visual_flash_and_cooldown_guards() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws.config.window.audible_bell = Some(false);
+        ws.config.window.bell_notify_only_when_unfocused = Some(true);
+        ws.is_focused = true;
+        ws.config.window.visible_bell = Some(false);
+
+        ws.trigger_bell_alert("bash");
+        assert!(ws.visual_bell_until.is_none());
+        assert!(!ws.needs_redraw);
+        assert!(ws.last_bell_notify_at.is_none());
+
+        ws.config.window.visible_bell = Some(true);
+        ws.trigger_bell_alert("bash");
+        assert!(ws.visual_bell_until.is_some());
+        assert!(ws.needs_redraw);
+
+        assert!(run_sound_command("true", &[]));
+        assert!(!run_sound_command("false", &[]));
+    }
+
+    #[test]
+    fn test_should_send_desktop_notification_respects_focus_setting() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+
+        ws.config.window.bell_notification = Some(true);
+        ws.config.window.bell_notify_only_when_unfocused = Some(true);
+        ws.is_focused = true;
+        assert!(!ws.should_send_desktop_notification());
+
+        ws.is_focused = false;
+        assert!(ws.should_send_desktop_notification());
+
+        ws.config.window.bell_notify_only_when_unfocused = Some(false);
+        ws.is_focused = true;
+        assert!(ws.should_send_desktop_notification());
+
+        ws.is_focused = false;
+        assert!(ws.should_send_desktop_notification());
+
+        ws.config.window.bell_notification = Some(false);
+        for only_unfocused in [false, true] {
+            for focused in [false, true] {
+                ws.config.window.bell_notify_only_when_unfocused = Some(only_unfocused);
+                ws.is_focused = focused;
+                assert!(
+                    !ws.should_send_desktop_notification(),
+                    "expected suppressed when bell_notification=false (only_unfocused={only_unfocused}, focused={focused})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_bell_and_notification_config_autoreloads() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws.visual_bell_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+
+        let mut new_cfg = ws.config.clone();
+        new_cfg.window.audible_bell = Some(false);
+        new_cfg.window.visible_bell = Some(false);
+        new_cfg.window.bell_notification = Some(false);
+        new_cfg.window.urgent_bell = Some(false);
+        new_cfg.window.bell_notify_only_when_unfocused = Some(true);
+        new_cfg.window.bell_sound = Some("/tmp/new-bell.oga".to_string());
+
+        ws.apply_config_reload(&new_cfg, &[]);
+
+        assert!(!ws.config.audible_bell());
+        assert!(!ws.config.visible_bell());
+        assert!(!ws.config.bell_notification());
+        assert!(!ws.config.urgent_bell());
+        assert!(ws.config.bell_notify_only_when_unfocused());
+        assert_eq!(ws.config.bell_sound(), Some("/tmp/new-bell.oga"));
+        assert!(ws.visual_bell_until.is_none());
+        assert!(ws.needs_redraw);
+        assert!(!ws.should_send_desktop_notification());
     }
 }
