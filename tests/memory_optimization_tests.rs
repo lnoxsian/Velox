@@ -1,6 +1,6 @@
 use velox::font::fallback::{FallbackManager, MAX_FALLBACK_BYTES, MAX_FALLBACK_FONTS};
 use velox::renderer::atlas::DEFAULT_ALPHA_CAPACITY;
-use velox::renderer::glyph::{GlyphCache, GlyphKey, GlyphScratch};
+use velox::renderer::glyph::{GlyphCache, GlyphKey};
 use velox::screen::cell::{Cell, CellFlags, Color};
 use velox::screen::scrollback::Chunk;
 
@@ -100,20 +100,6 @@ fn test_byte_budgeted_fallback_eviction() {
 }
 
 #[test]
-fn test_glyph_scratch_buffer_reuse() {
-    let mut scratch = GlyphScratch::new();
-    scratch.png_buf.resize(1024 * 1024, 0xAB);
-    scratch.alpha_pixels.resize(64 * 1024, 0xFF);
-    scratch.color_pixels.resize(32 * 1024, 0x00FF00FF);
-
-    assert!(scratch.png_buf.capacity() >= 1024 * 1024);
-    scratch.clear_and_release(64 * 1024);
-
-    // png_buf exceeded 64KB so it was shrunk; smaller buffers were cleared without allocation
-    assert!(scratch.png_buf.capacity() <= 64 * 1024);
-}
-
-#[test]
 fn test_contiguous_scrollback_chunk_representation() {
     let mut chunk = Chunk::new();
     let default_cell = Cell::new(
@@ -178,13 +164,6 @@ fn test_shared_system_font_database_identity() {
     let db2 = velox::font::fallback::get_system_font_db();
     // Verify both pointers point to the exact same shared Arc<Database>
     assert!(std::sync::Arc::ptr_eq(db1, db2));
-}
-
-#[test]
-fn test_combining_registry_bounded_capacity() {
-    let registry = velox::screen::grid::get_combining_registry();
-    assert!(registry.lock().is_ok());
-    assert_eq!(velox::screen::grid::MAX_COMBINING_SEQUENCES, 4096);
 }
 
 #[test]

@@ -7,6 +7,7 @@ fn test_infinite_scrollback_million_lines_memory_bounded() {
     let mut scrollback = Scrollback::new(hot_limit, true);
 
     let total_lines = 100_000usize; // 100,000 lines test
+    let flush_interval = 32 * SCROLLBACK_CHUNK_ROWS;
     for i in 0..total_lines {
         let cell = Cell::new(
             (b'0' + (i % 10) as u8) as char,
@@ -23,6 +24,9 @@ fn test_infinite_scrollback_million_lines_memory_bounded() {
             },
         );
         scrollback.push_line(&[cell], i % 3 == 0);
+        if (i + 1) % flush_interval == 0 {
+            scrollback.flush();
+        }
     }
 
     scrollback.flush();

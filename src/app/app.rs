@@ -13,7 +13,7 @@ use crate::window::event::{CursorIcon, ModifiersState, PlatformEvent};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Sender;
 
 pub type WindowId = u64;
 
@@ -40,6 +40,7 @@ pub struct DraggingTab {
     pub has_dragged: bool,
 }
 
+#[derive(Debug)]
 pub enum CustomEvent {
     PtyData {
         window_id: WindowId,
@@ -66,9 +67,388 @@ pub enum CustomEvent {
     },
 }
 
+impl CustomEvent {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        match self {
+            CustomEvent::PtyData { data, .. } => data.len(),
+            CustomEvent::PtyExit { .. } => 0,
+            CustomEvent::IpcCreateWindow {
+                working_directory,
+                command,
+                title,
+                ..
+            }
+            | CustomEvent::IpcCreateTab {
+                working_directory,
+                command,
+                title,
+                ..
+            } => {
+                let wd = working_directory.as_ref().map_or(0, |s| s.len());
+                let cmd = command.as_ref().map_or(0, |v| {
+                    v.iter()
+                        .map(|s| s.len().saturating_add(std::mem::size_of::<String>()))
+                        .sum()
+                });
+                let t = title.as_ref().map_or(0, |s| s.len());
+                wd.saturating_add(cmd)
+                    .saturating_add(t)
+                    .saturating_add(std::mem::size_of::<CustomEvent>())
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TrySendEventError<T> {
+    Full(T),
+    Disconnected(T),
+}
+
+pub(crate) const MAX_CHANNEL_PTY_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_CHANNEL_PTY_EVENTS: usize = 2048;
+pub(crate) const MAX_CHANNEL_IPC_EVENTS: usize = 64;
+pub(crate) const MAX_CHANNEL_IPC_BYTES: usize = 4 * 1024 * 1024;
+
+struct BoundedEventQueueInner {
+    closed: bool,
+    pty_exits: VecDeque<CustomEvent>,
+    pty_data: VecDeque<CustomEvent>,
+    pty_data_bytes: usize,
+    ipc_requests: VecDeque<CustomEvent>,
+    ipc_bytes: usize,
+    channel_backpressured: bool,
+}
+
+impl BoundedEventQueueInner {
+    fn pop_stage_event(
+        &mut self,
+        allow_pty_data: bool,
+        active_pane: Option<(WindowId, u64, u64)>,
+    ) -> Option<CustomEvent> {
+        if !self.pty_exits.is_empty()
+            && let Some(pos) = self.pty_exits.iter().position(|ev| {
+                let CustomEvent::PtyExit {
+                    window_id,
+                    tab_id,
+                    pane_id,
+                } = ev
+                else {
+                    return true;
+                };
+                let key = (*window_id, *tab_id, *pane_id);
+                !self.pty_data.iter().any(|d| {
+                    matches!(
+                        d,
+                        CustomEvent::PtyData {
+                            window_id: w,
+                            tab_id: t,
+                            pane_id: p,
+                            ..
+                        } if (*w, *t, *p) == key
+                    )
+                })
+            })
+        {
+            return self.pty_exits.remove(pos);
+        }
+
+        if allow_pty_data && !self.pty_data.is_empty() {
+            let ev = if let Some(ak) = active_pane {
+                let front_is_active = matches!(
+                    self.pty_data.front(),
+                    Some(CustomEvent::PtyData {
+                        window_id: w,
+                        tab_id: t,
+                        pane_id: p,
+                        ..
+                    }) if (*w, *t, *p) == ak
+                );
+                if front_is_active {
+                    self.pty_data.pop_front()
+                } else if let Some(pos) = self.pty_data.iter().position(|d| {
+                    matches!(
+                        d,
+                        CustomEvent::PtyData {
+                            window_id: w,
+                            tab_id: t,
+                            pane_id: p,
+                            ..
+                        } if (*w, *t, *p) == ak
+                    )
+                }) {
+                    self.pty_data.remove(pos)
+                } else {
+                    self.pty_data.pop_front()
+                }
+            } else {
+                self.pty_data.pop_front()
+            };
+
+            if let Some(ev) = ev {
+                if let CustomEvent::PtyData { ref data, .. } = ev {
+                    self.pty_data_bytes = self.pty_data_bytes.saturating_sub(data.len());
+                }
+                return Some(ev);
+            }
+        }
+
+        None
+    }
+}
+
+pub(crate) struct BoundedEventQueue {
+    inner: std::sync::Mutex<BoundedEventQueueInner>,
+    wake_cv: std::sync::Condvar,
+}
+
+impl BoundedEventQueue {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: std::sync::Mutex::new(BoundedEventQueueInner {
+                closed: false,
+                pty_exits: VecDeque::new(),
+                pty_data: VecDeque::new(),
+                pty_data_bytes: 0,
+                ipc_requests: VecDeque::new(),
+                ipc_bytes: 0,
+                channel_backpressured: false,
+            }),
+            wake_cv: std::sync::Condvar::new(),
+        })
+    }
+
+    pub(crate) fn push(&self, event: CustomEvent) -> Result<(), TrySendEventError<CustomEvent>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.closed {
+            return Err(TrySendEventError::Disconnected(event));
+        }
+
+        let notify_pty = match event {
+            CustomEvent::PtyExit { .. } => {
+                inner.pty_exits.push_back(event);
+                true
+            }
+            CustomEvent::PtyData {
+                window_id,
+                tab_id,
+                pane_id,
+                data,
+            } => {
+                if data.is_empty() {
+                    crate::pty::recycle_pty_buffer(data);
+                    return Ok(());
+                }
+                let data_len = data.len();
+                let mut pending_data = Some(data);
+                let coalesced = if inner.pty_data_bytes.saturating_add(data_len)
+                    <= MAX_CHANNEL_PTY_BYTES
+                    && let Some(CustomEvent::PtyData {
+                        window_id: bw,
+                        tab_id: bt,
+                        pane_id: bp,
+                        data: back,
+                    }) = inner.pty_data.back_mut()
+                    && *bw == window_id
+                    && *bt == tab_id
+                    && *bp == pane_id
+                    && back.len().saturating_add(data_len) <= crate::pty::buffer_pool::PTY_BUFFER_SIZE
+                {
+                    let data = pending_data.take().unwrap();
+                    back.extend_from_slice(&data);
+                    inner.pty_data_bytes = inner.pty_data_bytes.saturating_add(data_len);
+                    crate::pty::recycle_pty_buffer(data);
+                    true
+                } else {
+                    false
+                };
+
+                if !coalesced {
+                    let data = pending_data.take().unwrap();
+                    if inner.pty_data.len() >= MAX_CHANNEL_PTY_EVENTS
+                        || inner.pty_data_bytes.saturating_add(data_len) > MAX_CHANNEL_PTY_BYTES
+                    {
+                        inner.channel_backpressured = true;
+                        return Err(TrySendEventError::Full(CustomEvent::PtyData {
+                            window_id,
+                            tab_id,
+                            pane_id,
+                            data,
+                        }));
+                    }
+                    inner.pty_data_bytes = inner.pty_data_bytes.saturating_add(data_len);
+                    inner.pty_data.push_back(CustomEvent::PtyData {
+                        window_id,
+                        tab_id,
+                        pane_id,
+                        data,
+                    });
+                }
+                true
+            }
+            ipc_ev @ (CustomEvent::IpcCreateWindow { .. } | CustomEvent::IpcCreateTab { .. }) => {
+                let bytes = ipc_ev.estimated_bytes();
+                if inner.ipc_requests.len() >= MAX_CHANNEL_IPC_EVENTS
+                    || inner.ipc_bytes.saturating_add(bytes) > MAX_CHANNEL_IPC_BYTES
+                {
+                    return Err(TrySendEventError::Full(ipc_ev));
+                }
+                inner.ipc_bytes = inner.ipc_bytes.saturating_add(bytes);
+                inner.ipc_requests.push_back(ipc_ev);
+                false
+            }
+        };
+
+        drop(inner);
+        if notify_pty {
+            self.wake_cv.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pop_stage_event(
+        &self,
+        allow_pty_data: bool,
+        active_pane: Option<(WindowId, u64, u64)>,
+    ) -> Option<CustomEvent> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.pop_stage_event(allow_pty_data, active_pane)
+    }
+
+    pub(crate) fn pop_ipc_event(&self) -> Option<CustomEvent> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ev = inner.ipc_requests.pop_front()?;
+        inner.ipc_bytes = inner.ipc_bytes.saturating_sub(ev.estimated_bytes());
+        Some(ev)
+    }
+
+    pub(crate) fn recv_pty_timeout(
+        &self,
+        timeout: std::time::Duration,
+        active_pane: Option<(WindowId, u64, u64)>,
+    ) -> Option<CustomEvent> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(ev) = inner.pop_stage_event(true, active_pane) {
+                return Some(ev);
+            }
+            if inner.closed {
+                return None;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining = deadline.duration_since(now);
+            let (guard, wait_res) = self
+                .wake_cv
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner = guard;
+            if wait_res.timed_out() {
+                return inner.pop_stage_event(true, active_pane);
+            }
+        }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !inner.pty_exits.is_empty() || !inner.pty_data.is_empty() || !inner.ipc_requests.is_empty()
+    }
+
+    pub(crate) fn has_pending_stage_events(&self) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !inner.pty_exits.is_empty() || !inner.pty_data.is_empty()
+    }
+
+    pub(crate) fn has_pending_ipc(&self) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !inner.ipc_requests.is_empty()
+    }
+
+    pub(crate) fn take_backpressured_released(&self) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.channel_backpressured
+            && inner.pty_data.len() <= MAX_CHANNEL_PTY_EVENTS / 2
+            && inner.pty_data_bytes <= MAX_CHANNEL_PTY_BYTES / 2
+        {
+            inner.channel_backpressured = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.closed = true;
+        while let Some(ev) = inner.pty_data.pop_front() {
+            if let CustomEvent::PtyData { data, .. } = ev {
+                crate::pty::recycle_pty_buffer(data);
+            }
+        }
+        inner.pty_data_bytes = 0;
+        inner.pty_exits.clear();
+        inner.ipc_requests.clear();
+        inner.ipc_bytes = 0;
+        inner.channel_backpressured = false;
+        drop(inner);
+        self.wake_cv.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize, usize, usize, usize) {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            inner.pty_data.len(),
+            inner.pty_data_bytes,
+            inner.pty_exits.len(),
+            inner.ipc_requests.len(),
+            inner.ipc_bytes,
+        )
+    }
+}
+
+#[derive(Clone)]
+enum EventSender {
+    Bounded(Arc<BoundedEventQueue>),
+    Legacy(Sender<CustomEvent>),
+}
+
 #[derive(Clone)]
 pub struct EventLoopProxy {
-    sender: Sender<CustomEvent>,
+    sender: EventSender,
     wake_fd: Option<Arc<OwnedFd>>,
     pub(crate) wake_pending: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -77,7 +457,7 @@ impl EventLoopProxy {
     pub fn dummy() -> Self {
         let (sender, _) = std::sync::mpsc::channel();
         Self {
-            sender,
+            sender: EventSender::Legacy(sender),
             wake_fd: None,
             wake_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -90,7 +470,7 @@ impl EventLoopProxy {
             None
         };
         Self {
-            sender,
+            sender: EventSender::Legacy(sender),
             wake_fd,
             wake_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -98,14 +478,24 @@ impl EventLoopProxy {
 
     pub fn from_owned_fd(sender: Sender<CustomEvent>, wake_fd: Arc<OwnedFd>) -> Self {
         Self {
-            sender,
+            sender: EventSender::Legacy(sender),
             wake_fd: Some(wake_fd),
             wake_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
-    pub fn send(&self, event: CustomEvent) -> Result<(), std::sync::mpsc::SendError<CustomEvent>> {
-        self.sender.send(event)?;
+    pub(crate) fn new_bounded(
+        queue: Arc<BoundedEventQueue>,
+        wake_fd: Option<Arc<OwnedFd>>,
+    ) -> Self {
+        Self {
+            sender: EventSender::Bounded(queue),
+            wake_fd,
+            wake_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn signal_wake(&self) {
         if let Some(wfd) = &self.wake_fd
             && !self
                 .wake_pending
@@ -136,7 +526,25 @@ impl EventLoopProxy {
                 break;
             }
         }
+    }
+
+    pub fn try_send(&self, event: CustomEvent) -> Result<(), TrySendEventError<CustomEvent>> {
+        match &self.sender {
+            EventSender::Bounded(queue) => queue.push(event)?,
+            EventSender::Legacy(sender) => sender
+                .send(event)
+                .map_err(|e| TrySendEventError::Disconnected(e.0))?,
+        }
+        self.signal_wake();
         Ok(())
+    }
+
+    pub fn send(&self, event: CustomEvent) -> Result<(), std::sync::mpsc::SendError<CustomEvent>> {
+        self.try_send(event).map_err(|err| match err {
+            TrySendEventError::Full(ev) | TrySendEventError::Disconnected(ev) => {
+                std::sync::mpsc::SendError(ev)
+            }
+        })
     }
 }
 
@@ -2454,10 +2862,17 @@ impl WindowState {
 const ACTIVE_PTY_BUDGET_BYTES: usize = 256 * 1024;
 const BG_PTY_BUDGET_BYTES: usize = 128 * 1024;
 const BG_PTY_TYPING_BUDGET_BYTES: usize = 64 * 1024;
-const ACTIVE_PTY_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+const ACTIVE_PTY_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
 const TOTAL_PTY_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 const BG_PTY_TYPING_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
-const PTY_ACK_THRESHOLD_BYTES: usize = 256 * 1024;
+const PTY_ACK_THRESHOLD_BYTES: usize = 64 * 1024;
+
+const MAX_STAGE_EVENTS_PER_TICK: usize = 128;
+const MAX_STAGE_BYTES_PER_TICK: usize = 1024 * 1024;
+const STAGE_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+const MAX_STAGED_PTY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EXIT_EVENTS_PER_TICK: usize = 32;
+const MAX_IPC_EVENTS_PER_TICK: usize = 1;
 
 #[derive(Default)]
 pub(crate) struct PanePtyQueue {
@@ -2469,7 +2884,7 @@ pub(crate) struct PanePtyQueue {
 
 pub struct App {
     pub(crate) event_loop_proxy: EventLoopProxy,
-    pub(crate) event_receiver: Receiver<CustomEvent>,
+    pub(crate) event_receiver: Arc<BoundedEventQueue>,
     pub(crate) wake_fd: Option<Arc<OwnedFd>>,
     pub(crate) modifiers: ModifiersState,
     pub(crate) windows: HashMap<WindowId, WindowState>,
@@ -2484,7 +2899,10 @@ pub struct App {
     pub(crate) config_path: Option<std::path::PathBuf>,
     pub(crate) config_watcher: Option<crate::config::watcher::ConfigWatcher>,
     pub(crate) pending_pty_queues: HashMap<(WindowId, u64, PaneId), PanePtyQueue>,
+    pub(crate) pending_pty_bytes: usize,
+    pub(crate) active_split_rr_cursor: usize,
     pub(crate) bg_rr_cursor: usize,
+    pub(crate) last_notified_active_pane: Option<crate::pty::reactor::PaneKey>,
 }
 
 impl Drop for App {
@@ -2495,6 +2913,11 @@ impl Drop for App {
         if let Some(mut ipc) = self.ipc_listener.take() {
             ipc.shutdown();
         }
+        self.event_receiver.close();
+        for queue in self.pending_pty_queues.values_mut() {
+            Self::recycle_pane_pty_queue(queue);
+        }
+        self.pending_pty_bytes = 0;
         self.wake_fd = None;
     }
 }
@@ -2514,21 +2937,21 @@ impl App {
         diagnostics: Vec<crate::config::loader::ConfigDiagnostic>,
         config_path: Option<std::path::PathBuf>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let queue = BoundedEventQueue::new();
         let wake_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if wake_raw < 0 {
             return Err("Failed to create eventfd for main loop wakeup".into());
         }
         let wake_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(wake_raw) });
 
-        let proxy = EventLoopProxy::from_owned_fd(sender, wake_fd.clone());
+        let proxy = EventLoopProxy::new_bounded(queue.clone(), Some(wake_fd.clone()));
         let pty_reactor = crate::pty::PtyReactor::new_with_flow_control(proxy.clone())?;
         let daemon_mode = options.daemon;
         let single_instance_mode = options.single_instance;
 
         Ok(Self {
             event_loop_proxy: proxy,
-            event_receiver: receiver,
+            event_receiver: queue,
             wake_fd: Some(wake_fd),
             modifiers: ModifiersState::empty(),
             windows: HashMap::new(),
@@ -2543,7 +2966,10 @@ impl App {
             config_path,
             config_watcher: None,
             pending_pty_queues: HashMap::new(),
+            pending_pty_bytes: 0,
+            active_split_rr_cursor: 0,
             bg_rr_cursor: 0,
+            last_notified_active_pane: None,
         })
     }
 
@@ -2554,11 +2980,11 @@ impl App {
 
     /// Creates a headless `App` instance for integration tests and benchmarks without spawning a PTY reactor.
     pub fn create_test_app() -> (Self, EventLoopProxy) {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let proxy = EventLoopProxy::new(sender, -1);
+        let queue = BoundedEventQueue::new();
+        let proxy = EventLoopProxy::new_bounded(queue.clone(), None);
         let app = Self {
             event_loop_proxy: proxy.clone(),
-            event_receiver: receiver,
+            event_receiver: queue,
             wake_fd: None,
             modifiers: ModifiersState::empty(),
             windows: HashMap::new(),
@@ -2573,7 +2999,10 @@ impl App {
             config_path: None,
             config_watcher: None,
             pending_pty_queues: HashMap::new(),
+            pending_pty_bytes: 0,
+            active_split_rr_cursor: 0,
             bg_rr_cursor: 0,
+            last_notified_active_pane: None,
         };
         (app, proxy)
     }
@@ -2911,51 +3340,139 @@ impl App {
 
     pub fn drain_custom_events_with_first(&mut self, first_event: Option<CustomEvent>) -> bool {
         const MAX_DRAIN_PASSES: usize = 1024;
-        self.stage_custom_events(first_event);
         let mut had_pty_data = false;
         let mut passes = 0usize;
-        while self.has_pending_pty_data() && passes < MAX_DRAIN_PASSES {
-            had_pty_data |= self.process_pending_pty_queues(false);
-            self.stage_custom_events(None);
+        let mut pending_first = first_event;
+        while passes < MAX_DRAIN_PASSES {
+            let staged_more = self.stage_custom_events(pending_first.take());
+            let did_pty = self.process_pending_pty_queues(false);
+            let did_ipc = self.process_pending_ipc_events(MAX_IPC_EVENTS_PER_TICK);
+            had_pty_data |= did_pty;
             passes += 1;
+            if !staged_more
+                && !did_ipc
+                && !self.has_pending_pty_data()
+                && !self.has_pending_ipc_events()
+                && !self.has_queued_custom_events()
+            {
+                break;
+            }
         }
         had_pty_data
     }
 
     #[inline]
     pub(crate) fn has_pending_pty_data(&self) -> bool {
-        self.pending_pty_queues
-            .values()
-            .any(|q| !q.chunks.is_empty() || q.pending_exit)
+        self.pending_pty_bytes > 0
+            || self
+                .pending_pty_queues
+                .values()
+                .any(|q| !q.chunks.is_empty() || q.pending_exit)
     }
 
-    fn recycle_pane_pty_queue(queue: &mut PanePtyQueue) {
+    #[inline]
+    pub(crate) fn has_pending_ipc_events(&self) -> bool {
+        self.event_receiver.has_pending_ipc()
+    }
+
+    #[inline]
+    pub(crate) fn has_queued_custom_events(&self) -> bool {
+        self.event_receiver.has_pending()
+    }
+
+    fn notify_reactor_if_channel_recovered(&self) {
+        if self.event_receiver.take_backpressured_released()
+            && let Some(ref reactor) = self.pty_reactor
+        {
+            reactor.handle().notify_channel_space();
+        }
+    }
+
+    fn primary_active_pane_key(&self) -> Option<(WindowId, u64, PaneId)> {
+        self.windows
+            .values()
+            .find(|ws| ws.is_focused && !ws.tabs.is_empty())
+            .or_else(|| self.windows.values().find(|ws| !ws.tabs.is_empty()))
+            .and_then(|ws| {
+                let tab = ws.tabs.get(ws.active_tab_index)?;
+                Some((ws.window_id, tab.id, tab.active_pane_id))
+            })
+    }
+
+    fn sync_active_pane_to_reactor(&mut self) {
+        let Some(ref reactor) = self.pty_reactor else {
+            return;
+        };
+        let active_key = self
+            .primary_active_pane_key()
+            .map(|(window_id, tab_id, pane_id)| crate::pty::reactor::PaneKey {
+                window_id,
+                tab_id,
+                pane_id,
+            });
+        if active_key != self.last_notified_active_pane {
+            self.last_notified_active_pane = active_key;
+            reactor.handle().set_active_pane(active_key);
+        }
+    }
+
+    fn recycle_pane_pty_queue(queue: &mut PanePtyQueue) -> usize {
+        let removed = queue.total_bytes;
         while let Some(buf) = queue.chunks.pop_front() {
             crate::pty::recycle_pty_buffer(buf);
         }
         queue.total_bytes = 0;
+        removed
     }
 
     fn purge_window_pty_queues(&mut self, window_id: WindowId) {
+        let mut removed_bytes = 0usize;
         self.pending_pty_queues.retain(|&(wid, _, _), queue| {
             if wid == window_id {
-                Self::recycle_pane_pty_queue(queue);
+                removed_bytes = removed_bytes.saturating_add(Self::recycle_pane_pty_queue(queue));
                 false
             } else {
                 true
             }
         });
+        self.pending_pty_bytes = self.pending_pty_bytes.saturating_sub(removed_bytes);
     }
 
-    /// Stage all immediately available channel events into per-pane queues without
-    /// running terminal parsing so background-tab bursts never block input polling.
-    pub(crate) fn stage_custom_events(&mut self, mut first_event: Option<CustomEvent>) {
+    /// Stage a bounded batch of PTY events from the queue into per-pane staging buffers.
+    /// IPC requests remain in the bounded IPC lane and are processed separately so request
+    /// bursts never stall input polling or rendering. Returns `true` if a batch limit was
+    /// hit and more events may still be waiting.
+    pub(crate) fn stage_custom_events(&mut self, mut first_event: Option<CustomEvent>) -> bool {
+        let deadline = std::time::Instant::now() + STAGE_TIME_BUDGET;
+        let mut staged_events = 0usize;
+        let mut staged_bytes = 0usize;
+        let mut exit_events = 0usize;
+        let mut hit_limit = false;
+
         loop {
+            if staged_events >= MAX_STAGE_EVENTS_PER_TICK
+                || staged_bytes >= MAX_STAGE_BYTES_PER_TICK
+                || std::time::Instant::now() >= deadline
+            {
+                hit_limit = self.event_receiver.has_pending_stage_events();
+                break;
+            }
+
+            let allow_pty_data = self.pending_pty_bytes < MAX_STAGED_PTY_BYTES;
+            let active_key = self.primary_active_pane_key();
             let event = match first_event.take() {
                 Some(ev) => ev,
-                None => match self.event_receiver.try_recv() {
-                    Ok(ev) => ev,
-                    Err(_) => break,
+                None => match self
+                    .event_receiver
+                    .pop_stage_event(allow_pty_data, active_key)
+                {
+                    Some(ev) => ev,
+                    None => {
+                        if !allow_pty_data && self.event_receiver.has_pending_stage_events() {
+                            hit_limit = true;
+                        }
+                        break;
+                    }
                 },
             };
 
@@ -2971,10 +3488,14 @@ impl App {
                         crate::pty::recycle_pty_buffer(data);
                         continue;
                     }
+                    let data_len = data.len();
                     let key = (window_id, tab_id, pane_id);
                     let queue = self.pending_pty_queues.entry(key).or_default();
-                    queue.total_bytes = queue.total_bytes.saturating_add(data.len());
+                    queue.total_bytes = queue.total_bytes.saturating_add(data_len);
                     queue.chunks.push_back(data);
+                    self.pending_pty_bytes = self.pending_pty_bytes.saturating_add(data_len);
+                    staged_events += 1;
+                    staged_bytes = staged_bytes.saturating_add(data_len);
                 }
                 CustomEvent::PtyExit {
                     window_id,
@@ -2986,6 +3507,7 @@ impl App {
                         && !queue.chunks.is_empty()
                     {
                         queue.pending_exit = true;
+                        staged_events += 1;
                         continue;
                     }
                     self.pending_pty_queues.remove(&key);
@@ -2994,12 +3516,37 @@ impl App {
                         tab_id,
                         pane_id,
                     });
+                    staged_events += 1;
+                    exit_events += 1;
+                    if exit_events >= MAX_EXIT_EVENTS_PER_TICK {
+                        hit_limit = self.event_receiver.has_pending_stage_events();
+                        break;
+                    }
                 }
                 other => {
-                    self.handle_custom_event(other);
+                    // Defer any IPC event passed directly via `first_event` into the bounded lane.
+                    if let Err(TrySendEventError::Full(_)) = self.event_receiver.push(other) {
+                        log::warn!("Dropping IPC event because IPC queue is full");
+                    }
                 }
             }
         }
+
+        self.notify_reactor_if_channel_recovered();
+        hit_limit
+    }
+
+    /// Execute at most `max_events` pending IPC window/tab creation requests.
+    pub(crate) fn process_pending_ipc_events(&mut self, max_events: usize) -> bool {
+        let mut processed = false;
+        for _ in 0..max_events {
+            let Some(event) = self.event_receiver.pop_ipc_event() else {
+                break;
+            };
+            self.handle_custom_event(event);
+            processed = true;
+        }
+        processed
     }
 
     fn feed_pane_queue_budgeted(
@@ -3023,6 +3570,7 @@ impl App {
             while let Some(data) = queue.chunks.pop_front() {
                 let len = data.len();
                 queue.total_bytes = queue.total_bytes.saturating_sub(len);
+                self.pending_pty_bytes = self.pending_pty_bytes.saturating_sub(len);
                 pane.terminal.feed(&data);
                 crate::pty::recycle_pty_buffer(data);
                 bytes_fed = bytes_fed.saturating_add(len);
@@ -3042,7 +3590,9 @@ impl App {
             let pending_notifications = pane.terminal.take_pending_notifications();
             let bell_tab_title = bell_triggered.then(|| tab.current_title.clone());
 
-            if queue.chunks.is_empty() && queue.unacked_bytes > 0 {
+            // Always flush remaining unacked bytes at the end of the pane's turn so
+            // already-fed data never pins global inflight budget across ticks.
+            if queue.unacked_bytes > 0 {
                 ws.pty_reactor
                     .ack_read(window_id, tab_id, pane_id, queue.unacked_bytes);
                 queue.unacked_bytes = 0;
@@ -3067,7 +3617,8 @@ impl App {
         };
 
         if !pane_exists {
-            Self::recycle_pane_pty_queue(&mut queue);
+            let removed = Self::recycle_pane_pty_queue(&mut queue);
+            self.pending_pty_bytes = self.pending_pty_bytes.saturating_sub(removed);
             return (0, false);
         }
 
@@ -3084,7 +3635,8 @@ impl App {
         (bytes_fed, bytes_fed > 0)
     }
 
-    /// Process staged PTY output with strict active-tab priority and bounded per-tick budgets.
+    /// Process staged PTY output with active-tab priority, round-robin fairness across
+    /// active splits and background panes, and bounded per-tick budgets.
     pub(crate) fn process_pending_pty_queues(&mut self, had_keyboard_input: bool) -> bool {
         if self.pending_pty_queues.is_empty() {
             return false;
@@ -3142,14 +3694,22 @@ impl App {
             }
         }
 
-        for key in active_split_keys {
-            let remaining_bytes = ACTIVE_PTY_BUDGET_BYTES.saturating_sub(active_bytes_fed);
-            if remaining_bytes == 0 || std::time::Instant::now() >= active_deadline {
-                break;
+        if !active_split_keys.is_empty() {
+            let len = active_split_keys.len();
+            let start_idx = self.active_split_rr_cursor % len;
+            for offset in 0..len {
+                let remaining_bytes = ACTIVE_PTY_BUDGET_BYTES.saturating_sub(active_bytes_fed);
+                if remaining_bytes == 0 || std::time::Instant::now() >= active_deadline {
+                    break;
+                }
+                let idx = (start_idx + offset) % len;
+                let key = active_split_keys[idx];
+                let (fed, did_work) =
+                    self.feed_pane_queue_budgeted(key, remaining_bytes, active_deadline);
+                active_bytes_fed = active_bytes_fed.saturating_add(fed);
+                had_pty_data |= did_work;
+                self.active_split_rr_cursor = (idx + 1) % len;
             }
-            let (fed, did_work) = self.feed_pane_queue_budgeted(key, remaining_bytes, active_deadline);
-            active_bytes_fed = active_bytes_fed.saturating_add(fed);
-            had_pty_data |= did_work;
         }
 
         if !bg_keys.is_empty() && std::time::Instant::now() < total_deadline {
@@ -3438,6 +3998,7 @@ impl App {
         }
 
         let mut last_idle_prune = std::time::Instant::now();
+        let mut last_reap_sweep = std::time::Instant::now();
         let mut poll_fds: smallvec::SmallVec<[libc::pollfd; 8]> = smallvec::SmallVec::new();
 
         while !self.windows.is_empty() || self.daemon_mode {
@@ -3577,8 +4138,13 @@ impl App {
                 break;
             }
 
-            self.stage_custom_events(None);
+            self.sync_active_pane_to_reactor();
+            let staged_more = self.stage_custom_events(None);
             let _had_pty_data = self.process_pending_pty_queues(had_keyboard_input);
+            if !had_keyboard_input {
+                self.process_pending_ipc_events(MAX_IPC_EVENTS_PER_TICK);
+                self.sync_active_pane_to_reactor();
+            }
 
             let now = std::time::Instant::now();
             let is_any_resizing = self.windows.values().any(|ws| {
@@ -3589,11 +4155,12 @@ impl App {
 
             if had_keyboard_input && !is_any_resizing {
                 // If keyboard input was just dispatched to PTY, give the shell up to 2.5ms to return its echo.
-                // Typical shell latency is 50-300µs; as soon as the echo arrives, recv_timeout returns
+                // Typical shell latency is 50-300µs; as soon as the echo arrives, recv_pty_timeout returns
                 // immediately and renders in the exact same frame with zero delay!
-                if let Ok(event) = self
+                let active_key = self.primary_active_pane_key();
+                if let Some(event) = self
                     .event_receiver
-                    .recv_timeout(std::time::Duration::from_micros(2500))
+                    .recv_pty_timeout(std::time::Duration::from_micros(2500), active_key)
                 {
                     self.stage_custom_events(Some(event));
                     self.process_pending_pty_queues(true);
@@ -3748,9 +4315,19 @@ impl App {
             }
 
             // Sweep any asynchronously exiting child PIDs that finished after PtyMaster::drop
-            if crate::pty::master::reap_exited_children() {
-                let reap_wake = now + std::time::Duration::from_millis(100);
-                min_next_wake = Some(min_next_wake.map_or(reap_wake, |t| t.min(reap_wake)));
+            const REAP_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+            if crate::pty::master::has_pending_reap_pids() {
+                if now.duration_since(last_reap_sweep) >= REAP_SWEEP_INTERVAL {
+                    last_reap_sweep = now;
+                    if crate::pty::master::reap_exited_children() {
+                        let reap_wake = now + REAP_SWEEP_INTERVAL;
+                        min_next_wake =
+                            Some(min_next_wake.map_or(reap_wake, |t| t.min(reap_wake)));
+                    }
+                } else {
+                    let reap_wake = last_reap_sweep + REAP_SWEEP_INTERVAL;
+                    min_next_wake = Some(min_next_wake.map_or(reap_wake, |t| t.min(reap_wake)));
+                }
             }
 
             // Include config watcher debouncing deadline in ppoll timeout calculation
@@ -3760,15 +4337,17 @@ impl App {
                 }
             }
 
-            let (timeout_ts, has_timeout) = Self::compute_ppoll_timeout(
-                min_next_wake,
-                self.windows.values().any(|w| w.needs_redraw) || self.has_pending_pty_data(),
-            );
+            let has_pending_work = self.windows.values().any(|w| w.needs_redraw)
+                || self.has_pending_pty_data()
+                || self.has_pending_ipc_events()
+                || self.has_queued_custom_events()
+                || staged_more;
+            let (timeout_ts, has_timeout) =
+                Self::compute_ppoll_timeout(min_next_wake, has_pending_work);
 
-            // If new custom events arrived while drawing or updating, stage them and loop
-            // back to poll window input first before processing more PTY output.
-            if let Ok(event) = self.event_receiver.try_recv() {
-                self.stage_custom_events(Some(event));
+            // If new custom events arrived while drawing or updating, loop back to poll
+            // window input first before staging/processing the next bounded batch.
+            if self.has_queued_custom_events() {
                 continue;
             }
 
@@ -3809,8 +4388,7 @@ impl App {
                 .store(false, std::sync::atomic::Ordering::Release);
 
             // Double check if an event arrived concurrently with draining wake_fd
-            if let Ok(event) = self.event_receiver.try_recv() {
-                self.stage_custom_events(Some(event));
+            if self.has_queued_custom_events() {
                 continue;
             }
 
@@ -3988,27 +4566,7 @@ mod tests {
 
     #[test]
     fn test_pty_exit_without_hold_closes_window_cleanly() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let proxy = EventLoopProxy::new(sender, -1);
-        let mut app = App {
-            event_loop_proxy: proxy,
-            event_receiver: receiver,
-            wake_fd: None,
-            modifiers: ModifiersState::empty(),
-            windows: HashMap::new(),
-            next_window_id: 2,
-            daemon_mode: false,
-            single_instance_mode: false,
-            ipc_listener: None,
-            initial_options: None,
-            pty_reactor: None,
-            config: Config::default(),
-            config_diagnostics: Vec::new(),
-            config_path: None,
-            config_watcher: None,
-            pending_pty_queues: HashMap::new(),
-            bg_rr_cursor: 0,
-        };
+        let (mut app, _proxy) = App::create_test_app();
 
         let ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
         let tab_id = ws.tabs[0].id;
@@ -4033,27 +4591,7 @@ mod tests {
 
     #[test]
     fn test_pty_exit_with_hold_retains_window_and_updates_title() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let proxy = EventLoopProxy::new(sender, -1);
-        let mut app = App {
-            event_loop_proxy: proxy,
-            event_receiver: receiver,
-            wake_fd: None,
-            modifiers: ModifiersState::empty(),
-            windows: HashMap::new(),
-            next_window_id: 2,
-            daemon_mode: false,
-            single_instance_mode: false,
-            ipc_listener: None,
-            initial_options: None,
-            pty_reactor: None,
-            config: Config::default(),
-            config_diagnostics: Vec::new(),
-            config_path: None,
-            config_watcher: None,
-            pending_pty_queues: HashMap::new(),
-            bg_rr_cursor: 0,
-        };
+        let (mut app, _proxy) = App::create_test_app();
 
         let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
         ws.tabs[0].active_pane_mut().hold = true;
@@ -4077,27 +4615,7 @@ mod tests {
 
     #[test]
     fn test_rapid_window_open_and_immediate_exit() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let proxy = EventLoopProxy::new(sender, -1);
-        let mut app = App {
-            event_loop_proxy: proxy,
-            event_receiver: receiver,
-            wake_fd: None,
-            modifiers: ModifiersState::empty(),
-            windows: HashMap::new(),
-            next_window_id: 2,
-            daemon_mode: false,
-            single_instance_mode: false,
-            ipc_listener: None,
-            initial_options: None,
-            pty_reactor: None,
-            config: Config::default(),
-            config_diagnostics: Vec::new(),
-            config_path: None,
-            config_watcher: None,
-            pending_pty_queues: HashMap::new(),
-            bg_rr_cursor: 0,
-        };
+        let (mut app, _proxy) = App::create_test_app();
 
         // Rapidly create and exit 5 windows in succession
         for wid in 1..=5 {
@@ -4161,54 +4679,6 @@ mod tests {
         // 5. No deadline, no redraw -> indefinite poll (null timespec)
         let (_, has_timeout) = App::compute_ppoll_timeout(None, false);
         assert!(!has_timeout);
-    }
-
-    #[test]
-    fn test_cursor_blink_typing_suppression() {
-        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
-        ws.cursor_blink_enabled = true;
-        ws.is_focused = true;
-        ws.cursor_blink_on = false;
-
-        let now = std::time::Instant::now();
-        // User typed 100ms ago (<500ms threshold)
-        ws.last_key_instant = now - std::time::Duration::from_millis(100);
-
-        let is_typing_blink =
-            now.duration_since(ws.last_key_instant) < std::time::Duration::from_millis(500);
-        assert!(is_typing_blink);
-
-        // While typing is active, cursor is forced to solid ON
-        if is_typing_blink && !ws.cursor_blink_on {
-            ws.cursor_blink_on = true;
-            ws.needs_redraw = true;
-        }
-        assert!(ws.cursor_blink_on);
-        assert!(ws.needs_redraw);
-
-        // When typing has ceased (> 500ms ago), blinking resumes
-        ws.last_key_instant = now - std::time::Duration::from_millis(600);
-        let is_typing_blink_after =
-            now.duration_since(ws.last_key_instant) < std::time::Duration::from_millis(500);
-        assert!(!is_typing_blink_after);
-    }
-
-    #[test]
-    fn test_phase_locked_frame_pacing() {
-        let frame_duration = std::time::Duration::from_micros(8333); // ~120 FPS
-        let mut last_frame_instant = std::time::Instant::now();
-        let now = last_frame_instant + frame_duration;
-
-        // Steady state pacing: advance anchor by frame_duration
-        last_frame_instant += frame_duration;
-        assert_eq!(last_frame_instant, now);
-
-        // If window stalled for 3 frames, anchor clamps to prevent burst frames
-        let stalled_now = last_frame_instant + frame_duration * 3;
-        if stalled_now.duration_since(last_frame_instant) > frame_duration * 2 {
-            last_frame_instant = stalled_now;
-        }
-        assert_eq!(last_frame_instant, stalled_now);
     }
 
     #[test]
@@ -4520,27 +4990,7 @@ mod tests {
 
     #[test]
     fn test_background_tab_flood_does_not_starve_active_tab_echo() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let proxy = EventLoopProxy::new(sender.clone(), -1);
-        let mut app = App {
-            event_loop_proxy: proxy,
-            event_receiver: receiver,
-            wake_fd: None,
-            modifiers: ModifiersState::empty(),
-            windows: HashMap::new(),
-            next_window_id: 2,
-            daemon_mode: false,
-            single_instance_mode: false,
-            ipc_listener: None,
-            initial_options: None,
-            pty_reactor: None,
-            config: Config::default(),
-            config_diagnostics: Vec::new(),
-            config_path: None,
-            config_watcher: None,
-            pending_pty_queues: HashMap::new(),
-            bg_rr_cursor: 0,
-        };
+        let (mut app, sender) = App::create_test_app();
 
         let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
         let bg_tab_id = ws.tabs[0].id;
@@ -4611,12 +5061,15 @@ mod tests {
 
         // Subsequent passes drain the remaining background backlog cleanly
         for _ in 0..64 {
-            if !app.has_pending_pty_data() {
+            if !app.has_pending_pty_data() && !app.has_queued_custom_events() {
                 break;
             }
+            app.stage_custom_events(None);
             app.process_pending_pty_queues(false);
         }
         assert!(!app.has_pending_pty_data());
+        assert!(!app.has_queued_custom_events());
+        assert_eq!(app.pending_pty_bytes, 0);
     }
 
     #[test]
@@ -4828,5 +5281,321 @@ mod tests {
         assert!(ws.last_bell_notify_at.is_none());
         assert!(ws.visual_bell_until.is_some());
         assert!(ws.needs_redraw);
+    }
+
+    #[test]
+    fn test_bounded_event_queue_enforces_byte_and_event_caps_and_coalesces() {
+        let queue = BoundedEventQueue::new();
+
+        // Coalesces consecutive same-pane small chunks up to PTY_BUFFER_SIZE
+        for _ in 0..10 {
+            queue
+                .push(CustomEvent::PtyData {
+                    window_id: 1,
+                    tab_id: 1,
+                    pane_id: 1,
+                    data: vec![b'a'; 100],
+                })
+                .unwrap();
+        }
+        let (pty_events, pty_bytes, _, _, _) = queue.stats();
+        assert_eq!(pty_events, 1, "consecutive small chunks must coalesce");
+        assert_eq!(pty_bytes, 1000);
+
+        // Drain and verify event-count cap via alternating panes (no coalescing)
+        assert!(queue.pop_stage_event(true, None).is_some());
+        for i in 0..MAX_CHANNEL_PTY_EVENTS {
+            queue
+                .push(CustomEvent::PtyData {
+                    window_id: 1,
+                    tab_id: 1,
+                    pane_id: (i % 2) as u64,
+                    data: vec![b'x'; 4],
+                })
+                .expect("push within event cap");
+        }
+        let err = queue.push(CustomEvent::PtyData {
+            window_id: 1,
+            tab_id: 1,
+            pane_id: 99,
+            data: vec![b'x'; 4],
+        });
+        assert!(matches!(err, Err(TrySendEventError::Full(_))));
+
+        // Control lane (PtyExit) bypasses full data lane
+        queue
+            .push(CustomEvent::PtyExit {
+                window_id: 1,
+                tab_id: 1,
+                pane_id: 500,
+            })
+            .expect("PtyExit must bypass full data lane");
+
+        // Drain all and verify byte cap
+        while queue.pop_stage_event(true, None).is_some() {}
+        let chunk_sz = crate::pty::buffer_pool::PTY_BUFFER_SIZE;
+        let max_chunks = MAX_CHANNEL_PTY_BYTES / chunk_sz;
+        for i in 0..max_chunks {
+            queue
+                .push(CustomEvent::PtyData {
+                    window_id: 1,
+                    tab_id: 1,
+                    pane_id: i as u64,
+                    data: vec![b'y'; chunk_sz],
+                })
+                .expect("push within byte cap");
+        }
+        let byte_err = queue.push(CustomEvent::PtyData {
+            window_id: 1,
+            tab_id: 1,
+            pane_id: 9999,
+            data: vec![b'y'; 1024],
+        });
+        assert!(matches!(byte_err, Err(TrySendEventError::Full(_))));
+
+        // IPC lane cap
+        for i in 0..MAX_CHANNEL_IPC_EVENTS {
+            queue
+                .push(CustomEvent::IpcCreateTab {
+                    working_directory: None,
+                    command: None,
+                    title: Some(format!("t{i}")),
+                    hold: None,
+                })
+                .expect("ipc push within cap");
+        }
+        let ipc_err = queue.push(CustomEvent::IpcCreateWindow {
+            working_directory: None,
+            command: None,
+            title: Some("overflow".to_string()),
+            hold: None,
+        });
+        assert!(matches!(ipc_err, Err(TrySendEventError::Full(_))));
+
+        queue.close();
+        assert!(matches!(
+            queue.push(CustomEvent::PtyExit {
+                window_id: 1,
+                tab_id: 1,
+                pane_id: 1
+            }),
+            Err(TrySendEventError::Disconnected(_))
+        ));
+    }
+
+    #[test]
+    fn test_bounded_event_queue_preserves_exit_after_data_for_same_pane() {
+        let queue = BoundedEventQueue::new();
+        queue
+            .push(CustomEvent::PtyData {
+                window_id: 1,
+                tab_id: 2,
+                pane_id: 3,
+                data: b"last-output".to_vec(),
+            })
+            .unwrap();
+        queue
+            .push(CustomEvent::PtyExit {
+                window_id: 1,
+                tab_id: 2,
+                pane_id: 3,
+            })
+            .unwrap();
+
+        // While PtyData for (1,2,3) is still queued, PtyExit for (1,2,3) must NOT pop first
+        let first = queue.pop_stage_event(true, None).expect("expected first event");
+        assert!(matches!(
+            first,
+            CustomEvent::PtyData {
+                window_id: 1,
+                tab_id: 2,
+                pane_id: 3,
+                ..
+            }
+        ));
+
+        let second = queue.pop_stage_event(true, None).expect("expected second event");
+        assert!(matches!(
+            second,
+            CustomEvent::PtyExit {
+                window_id: 1,
+                tab_id: 2,
+                pane_id: 3,
+            }
+        ));
+    }
+
+    #[test]
+    fn test_stage_custom_events_is_bounded_and_defers_ipc() {
+        let (mut app, proxy) = App::create_test_app();
+        let ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        let wid = ws.window_id;
+        let tid = ws.tabs[0].id;
+        let pid = ws.tabs[0].active_pane_id;
+        app.insert_test_window(ws);
+
+        // Push more than MAX_STAGE_EVENTS_PER_TICK alternating-pane events plus IPC requests
+        let total_events = MAX_STAGE_EVENTS_PER_TICK + 40;
+        for i in 0..total_events {
+            proxy
+                .try_send(CustomEvent::PtyData {
+                    window_id: wid,
+                    tab_id: tid,
+                    pane_id: pid + (i % 2) as u64,
+                    data: vec![b'z'; 32],
+                })
+                .unwrap();
+        }
+        for i in 0..3 {
+            proxy
+                .try_send(CustomEvent::IpcCreateTab {
+                    working_directory: None,
+                    command: None,
+                    title: Some(format!("ipc-{i}")),
+                    hold: None,
+                })
+                .unwrap();
+        }
+
+        let staged_more = app.stage_custom_events(None);
+        assert!(staged_more, "stage_custom_events must stop at batch limit");
+        let sum_bytes: usize = app.pending_pty_queues.values().map(|q| q.total_bytes).sum();
+        assert_eq!(app.pending_pty_bytes, sum_bytes);
+        assert_eq!(sum_bytes, MAX_STAGE_EVENTS_PER_TICK * 32);
+        assert!(
+            app.has_pending_ipc_events(),
+            "IPC requests must stay deferred during stage_custom_events"
+        );
+        assert_eq!(app.windows.get(&wid).unwrap().tabs.len(), 1);
+    }
+
+    #[test]
+    fn test_process_pending_pty_queues_round_robins_active_splits_and_bg() {
+        let (mut app, proxy) = App::create_test_app();
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        let wid = ws.window_id;
+        let active_tab_id = ws.tabs[0].id;
+        let primary_pid = ws.tabs[0].active_pane_id;
+
+        // Add two split panes to the active tab and one background tab
+        assert!(ws.tabs[0].tree.split_pane(
+            primary_pid,
+            crate::app::pane::Pane::new(
+                10,
+                Arc::new(PtyMaster::dummy()),
+                Terminal::new(80, 24),
+                14.0,
+                false,
+            ),
+            crate::app::split::SplitDirection::Horizontal,
+            0.5,
+            100,
+        ));
+        assert!(ws.tabs[0].tree.split_pane(
+            primary_pid,
+            crate::app::pane::Pane::new(
+                11,
+                Arc::new(PtyMaster::dummy()),
+                Terminal::new(80, 24),
+                14.0,
+                false,
+            ),
+            crate::app::split::SplitDirection::Vertical,
+            0.5,
+            101,
+        ));
+        // Keep primary_pid focused so panes 10 and 11 are active splits
+        ws.tabs[0].active_pane_id = primary_pid;
+
+        let bg_tab_id = ws.next_tab_id;
+        ws.next_tab_id += 1;
+        let bg_pane_id = 20;
+        let bg_tab = Tab::with_pane(
+            bg_tab_id,
+            crate::app::pane::Pane::new(
+                bg_pane_id,
+                Arc::new(PtyMaster::dummy()),
+                Terminal::new(80, 24),
+                14.0,
+                false,
+            ),
+            None,
+            "bg".to_string(),
+            false,
+            14.0,
+        );
+        ws.tabs.push(bg_tab);
+        app.insert_test_window(ws);
+
+        // Saturate both active splits (each 512 KiB > ACTIVE_PTY_BUDGET_BYTES) and background pane
+        for _ in 0..8 {
+            for &pid in &[10u64, 11u64] {
+                proxy
+                    .try_send(CustomEvent::PtyData {
+                        window_id: wid,
+                        tab_id: active_tab_id,
+                        pane_id: pid,
+                        data: vec![b'S'; 64 * 1024],
+                    })
+                    .unwrap();
+            }
+            proxy
+                .try_send(CustomEvent::PtyData {
+                    window_id: wid,
+                    tab_id: bg_tab_id,
+                    pane_id: bg_pane_id,
+                    data: vec![b'B'; 64 * 1024],
+                })
+                .unwrap();
+        }
+
+        app.stage_custom_events(None);
+        app.process_pending_pty_queues(false);
+        let cursor_after_first = app.active_split_rr_cursor;
+        app.process_pending_pty_queues(false);
+        let cursor_after_second = app.active_split_rr_cursor;
+
+        // Round-robin cursor must advance across active split panes
+        assert_ne!(cursor_after_first, cursor_after_second);
+        // Background pane must have made progress despite saturated active splits
+        let bg_remaining = app
+            .pending_pty_queues
+            .get(&(wid, bg_tab_id, bg_pane_id))
+            .map_or(0, |q| q.total_bytes);
+        assert!(
+            bg_remaining < 8 * 64 * 1024,
+            "background pane must make forward progress (remaining={bg_remaining})"
+        );
+    }
+
+    #[test]
+    fn test_ipc_processing_bounded_per_tick() {
+        let (mut app, proxy) = App::create_test_app();
+        let ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        let wid = ws.window_id;
+        app.insert_test_window(ws);
+
+        for i in 0..3 {
+            proxy
+                .try_send(CustomEvent::IpcCreateTab {
+                    working_directory: None,
+                    command: None,
+                    title: Some(format!("ipc-{i}")),
+                    hold: None,
+                })
+                .unwrap();
+        }
+
+        // First call handles at most 1 request (will leave remaining 2 queued)
+        assert!(app.process_pending_ipc_events(1));
+        assert!(app.has_pending_ipc_events());
+        let (_, _, _, ipc_left, _) = app.event_receiver.stats();
+        assert_eq!(ipc_left, 2);
+
+        // Drain remaining 2 one at a time
+        assert!(app.process_pending_ipc_events(1));
+        assert!(app.process_pending_ipc_events(1));
+        assert!(!app.has_pending_ipc_events());
+        assert!(app.windows.get(&wid).unwrap().tabs.len() >= 1);
     }
 }

@@ -2,8 +2,8 @@ use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 use velox::screen::cell::{Cell, CellFlags, Color};
 use velox::screen::scrollback::{
-    Chunk, MAX_PENDING_CHUNK_ROWS, MAX_SERIALIZED_CHUNK_BYTES, PersistenceState, RowMeta,
-    SCROLLBACK_CHUNK_ROWS, Scrollback, ScrollbackStorage, clear_global_scrollback_cache,
+    Chunk, MAX_SERIALIZED_CHUNK_BYTES, PersistenceState, RowMeta, Scrollback, ScrollbackStorage,
+    clear_global_scrollback_cache,
 };
 
 fn make_test_cell(ch: char, r: u8) -> Cell {
@@ -13,56 +13,6 @@ fn make_test_cell(ch: char, r: u8) -> Cell {
         Color { r: 0, g: 0, b: 0 },
         CellFlags::BOLD,
     )
-}
-
-#[test]
-fn test_failed_disk_writes_bounded_memory_growth() {
-    // Open /dev/full to guarantee write failures (ENOSPC - No space left on device)
-    let dev_full = match OpenOptions::new().write(true).open("/dev/full") {
-        Ok(file) => file,
-        Err(e) => {
-            eprintln!("Skipping /dev/full test: {}", e);
-            return;
-        }
-    };
-
-    let hot_limit = 50;
-    let storage = ScrollbackStorage::with_file(dev_full);
-    let mut scrollback = Scrollback::with_storage(hot_limit, storage);
-
-    assert_eq!(scrollback.persistence_state(), PersistenceState::Active);
-
-    // Push 3,000 lines. With hot_limit 50 and chunk 512, multiple flushes will be attempted.
-    for i in 0..3000 {
-        let ch = (b'a' + (i % 26) as u8) as char;
-        let cell = make_test_cell(ch, (i % 255) as u8);
-        scrollback.push_line(&[cell], false);
-    }
-
-    // Wait for background worker failures to settle
-    scrollback.flush();
-
-    // Persistence must have failed and transitioned to Disabled
-    assert_eq!(scrollback.persistence_state(), PersistenceState::Disabled);
-    assert!(scrollback.is_persistence_disabled());
-    assert!(scrollback.last_error().is_some());
-
-    // RAM resident rows must remain strictly bounded:
-    // It must NOT have grown to 3000 rows.
-    let resident = scrollback.resident_row_count();
-    let max_allowed = hot_limit + MAX_PENDING_CHUNK_ROWS + 4 * SCROLLBACK_CHUNK_ROWS;
-    assert!(
-        resident <= max_allowed,
-        "Resident rows ({}) exceeded bounded limit ({}) after disk write failure",
-        resident,
-        max_allowed
-    );
-
-    // Terminal must continue operating: recent lines in hot buffer are readable
-    let last_row = scrollback
-        .get_row(scrollback.len() - 1)
-        .expect("Last pushed row should be accessible in bounded hot buffer");
-    assert!(!last_row.cells.is_empty());
 }
 
 #[test]

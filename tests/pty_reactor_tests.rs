@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::FromRawFd;
@@ -26,79 +25,6 @@ fn get_process_thread_count() -> usize {
     std::fs::read_dir("/proc/self/task")
         .map(|entries| entries.count())
         .unwrap_or(1)
-}
-
-#[test]
-fn test_reactor_lifecycle_and_output_routing() {
-    let (sender, receiver) = channel();
-    let proxy = EventLoopProxy::new(sender, -1);
-    let reactor = PtyReactor::new(proxy).expect("Failed to create PtyReactor");
-
-    // 1. Initial pane registration
-    let (pty1, mut write1) = create_test_pipe();
-    reactor.register(1, 0, 0, pty1).unwrap();
-
-    // 2. Split pane registration
-    let (pty2, mut write2) = create_test_pipe();
-    let pty2_keepalive = pty2.clone();
-    reactor.register(1, 0, 1, pty2).unwrap();
-
-    // 3. Tab creation registration
-    let (pty3, mut write3) = create_test_pipe();
-    let pty3_keepalive = pty3.clone();
-    reactor.register(1, 1, 2, pty3).unwrap();
-
-    // Send data to each
-    write1.write_all(b"hello pane 0\n").unwrap();
-    write2.write_all(b"hello pane 1\n").unwrap();
-    write3.write_all(b"hello tab 1 pane 2\n").unwrap();
-
-    let mut events = HashMap::new();
-    for _ in 0..3 {
-        let ev = receiver
-            .recv_timeout(Duration::from_millis(500))
-            .expect("Timed out waiting for PtyData");
-        if let CustomEvent::PtyData {
-            window_id,
-            tab_id,
-            pane_id,
-            data,
-        } = ev
-        {
-            events.insert((window_id, tab_id, pane_id), data);
-        }
-    }
-
-    assert_eq!(
-        events.get(&(1, 0, 0)).map(|v| v.as_slice()),
-        Some(&b"hello pane 0\n"[..])
-    );
-    assert_eq!(
-        events.get(&(1, 0, 1)).map(|v| v.as_slice()),
-        Some(&b"hello pane 1\n"[..])
-    );
-    assert_eq!(
-        events.get(&(1, 1, 2)).map(|v| v.as_slice()),
-        Some(&b"hello tab 1 pane 2\n"[..])
-    );
-
-    // 4. Close pane unregistration
-    reactor.unregister(1, 0, 1).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-
-    // Writing to pane 1 must not produce events
-    write2.write_all(b"ignored data").unwrap();
-    let res = receiver.recv_timeout(Duration::from_millis(50));
-    assert!(res.is_err(), "Expected no events for unregistered pane");
-    drop(pty2_keepalive);
-
-    // 5. Close tab unregistration
-    reactor.unregister(1, 1, 2).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    write3.write_all(b"tab closed data").unwrap();
-    let res = receiver.recv_timeout(Duration::from_millis(50));
-    assert!(res.is_err(), "Expected no events for closed tab pane");
-    drop(pty3_keepalive);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use crate::app::app::{CustomEvent, EventLoopProxy};
+use crate::app::app::{CustomEvent, EventLoopProxy, TrySendEventError};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -11,7 +11,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const MAX_IPC_PAYLOAD_SIZE: usize = 16 * 1024 * 1024;
+pub const MAX_IPC_PAYLOAD_SIZE: usize = 64 * 1024;
+pub const MAX_IPC_RESPONSE_SIZE: usize = 4 * 1024;
+pub const MAX_IPC_INFLIGHT_BYTES: usize = 1024 * 1024;
+const MAX_IPC_FAST_CONTROL_BYTES: usize = 1024;
+const MAX_IPC_FAST_RESERVE_BYTES: usize = 64 * 1024;
+
+pub const MAX_IPC_WORKING_DIR_BYTES: usize = 4096;
+pub const MAX_IPC_TITLE_BYTES: usize = 1024;
+pub const MAX_IPC_COMMAND_ARGS: usize = 128;
+pub const MAX_IPC_COMMAND_ARG_BYTES: usize = 4096;
+pub const MAX_IPC_COMMAND_TOTAL_BYTES: usize = 32 * 1024;
+
 const IPC_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ACTIVE_IPC_CLIENTS: usize = 64;
@@ -90,6 +101,8 @@ fn send_ipc_message_on_stream(
     msg: &IpcMessage,
     timeout: Duration,
 ) -> Result<IpcResponse, String> {
+    validate_ipc_message(msg)?;
+
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
@@ -98,6 +111,7 @@ fn send_ipc_message_on_stream(
         .map_err(|e| e.to_string())?;
 
     let payload = bincode::serialize(msg).map_err(|e| e.to_string())?;
+    validate_payload_len(payload.len())?;
     let len = payload.len() as u32;
 
     stream
@@ -111,15 +125,7 @@ fn send_ipc_message_on_stream(
         .read_exact(&mut len_bytes)
         .map_err(|e| e.to_string())?;
     let resp_len = u32::from_be_bytes(len_bytes) as usize;
-    if resp_len == 0 {
-        return Err("IPC response length cannot be zero".to_string());
-    }
-    if resp_len > MAX_IPC_PAYLOAD_SIZE {
-        return Err(format!(
-            "IPC response exceeded max allowed size: {} bytes",
-            resp_len
-        ));
-    }
+    validate_response_len(resp_len)?;
 
     let mut resp_payload = vec![0u8; resp_len];
     stream
@@ -354,6 +360,76 @@ pub fn start_ipc_server_at(
     })
 }
 
+#[derive(Debug, Default)]
+struct IpcByteBudget {
+    general_bytes: usize,
+    fast_bytes: usize,
+}
+
+impl IpcByteBudget {
+    #[inline]
+    fn limit(is_fast: bool) -> usize {
+        if is_fast {
+            MAX_IPC_FAST_RESERVE_BYTES
+        } else {
+            MAX_IPC_INFLIGHT_BYTES
+        }
+    }
+
+    #[inline]
+    fn current(&self, is_fast: bool) -> usize {
+        if is_fast {
+            self.fast_bytes
+        } else {
+            self.general_bytes
+        }
+    }
+
+    #[inline]
+    fn available(&self, is_fast: bool) -> usize {
+        Self::limit(is_fast).saturating_sub(self.current(is_fast))
+    }
+
+    #[inline]
+    fn try_reserve(&mut self, is_fast: bool, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let slot = if is_fast {
+            &mut self.fast_bytes
+        } else {
+            &mut self.general_bytes
+        };
+        let Some(next) = slot.checked_add(bytes) else {
+            return false;
+        };
+        if next > Self::limit(is_fast) {
+            return false;
+        }
+        *slot = next;
+        true
+    }
+
+    #[inline]
+    fn release(&mut self, is_fast: bool, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let slot = if is_fast {
+            &mut self.fast_bytes
+        } else {
+            &mut self.general_bytes
+        };
+        *slot = slot.saturating_sub(bytes);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn total(&self) -> usize {
+        self.general_bytes.saturating_add(self.fast_bytes)
+    }
+}
+
 enum ClientState {
     ReadingHeader { buf: [u8; 4], pos: usize },
     ReadingBody { buf: Vec<u8>, expected_len: usize },
@@ -364,6 +440,8 @@ struct ClientConn {
     stream: UnixStream,
     deadline: Instant,
     state: ClientState,
+    is_fast: bool,
+    accounted_bytes: usize,
 }
 
 impl ClientConn {
@@ -375,7 +453,31 @@ impl ClientConn {
                 buf: [0u8; 4],
                 pos: 0,
             },
+            is_fast: true,
+            accounted_bytes: 0,
         }
+    }
+
+    #[inline]
+    fn release_accounting(&mut self, budget: &mut IpcByteBudget) {
+        budget.release(self.is_fast, self.accounted_bytes);
+        self.accounted_bytes = 0;
+    }
+
+    fn transition_to_writing(&mut self, budget: &mut IpcByteBudget, resp_frame: Vec<u8>) -> bool {
+        self.release_accounting(budget);
+        let new_len = resp_frame.len();
+        let new_is_fast = new_len <= MAX_IPC_FAST_CONTROL_BYTES;
+        if !budget.try_reserve(new_is_fast, new_len) {
+            return false;
+        }
+        self.is_fast = new_is_fast;
+        self.accounted_bytes = new_len;
+        self.state = ClientState::Writing {
+            buf: resp_frame,
+            pos: 0,
+        };
+        true
     }
 
     fn poll_events(&self) -> libc::c_short {
@@ -385,9 +487,10 @@ impl ClientConn {
         }
     }
 
-    /// Drives the connection state machine non-blockingly. Returns `true` if the connection
-    /// should remain open and `false` if finished, errored, or closed by peer.
-    fn drive(&mut self, proxy: &EventLoopProxy) -> bool {
+    /// Drives the connection state machine non-blockingly while enforcing the server-wide
+    /// in-flight byte budget. Returns `true` if the connection should remain open and
+    /// `false` if finished, errored, rejected, or closed by peer.
+    fn drive(&mut self, proxy: &EventLoopProxy, budget: &mut IpcByteBudget) -> bool {
         loop {
             match &mut self.state {
                 ClientState::ReadingHeader { buf, pos } => {
@@ -400,6 +503,8 @@ impl ClientConn {
                                 if validate_payload_len(payload_len).is_err() {
                                     return false;
                                 }
+                                self.is_fast = payload_len <= MAX_IPC_FAST_CONTROL_BYTES;
+                                self.accounted_bytes = 0;
                                 self.state = ClientState::ReadingBody {
                                     buf: Vec::with_capacity(payload_len.min(4096)),
                                     expected_len: payload_len,
@@ -414,32 +519,42 @@ impl ClientConn {
                 ClientState::ReadingBody { buf, expected_len } => {
                     let remaining = expected_len.saturating_sub(buf.len());
                     if remaining == 0 {
-                        match dispatch_ipc_payload(buf, proxy) {
-                            Ok(resp_frame) => {
-                                self.state = ClientState::Writing {
-                                    buf: resp_frame,
-                                    pos: 0,
-                                };
-                            }
-                            Err(_) => return false,
+                        let Ok(resp_frame) = dispatch_ipc_payload(buf, proxy) else {
+                            return false;
+                        };
+                        if !self.transition_to_writing(budget, resp_frame) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    let avail = budget.available(self.is_fast);
+                    if avail == 0 {
+                        let Ok(resp_frame) = encode_response(&IpcResponse::Error(
+                            "Server busy: IPC buffer budget exceeded".to_string(),
+                        )) else {
+                            return false;
+                        };
+                        if !self.transition_to_writing(budget, resp_frame) {
+                            return false;
                         }
                         continue;
                     }
                     let mut tmp = [0u8; 8192];
-                    let to_read = remaining.min(tmp.len());
+                    let to_read = remaining.min(tmp.len()).min(avail);
                     match self.stream.read(&mut tmp[..to_read]) {
                         Ok(0) => return false,
                         Ok(n) => {
+                            if !budget.try_reserve(self.is_fast, n) {
+                                return false;
+                            }
+                            self.accounted_bytes = self.accounted_bytes.saturating_add(n);
                             buf.extend_from_slice(&tmp[..n]);
                             if buf.len() == *expected_len {
-                                match dispatch_ipc_payload(buf, proxy) {
-                                    Ok(resp_frame) => {
-                                        self.state = ClientState::Writing {
-                                            buf: resp_frame,
-                                            pos: 0,
-                                        };
-                                    }
-                                    Err(_) => return false,
+                                let Ok(resp_frame) = dispatch_ipc_payload(buf, proxy) else {
+                                    return false;
+                                };
+                                if !self.transition_to_writing(budget, resp_frame) {
+                                    return false;
                                 }
                             }
                         }
@@ -490,10 +605,19 @@ fn run_ipc_server_loop(
 ) {
     let mut clients: Vec<ClientConn> = Vec::new();
     let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(MAX_ACTIVE_IPC_CLIENTS + 2);
+    let mut budget = IpcByteBudget::default();
 
     while running.load(Ordering::SeqCst) {
         let now = Instant::now();
-        clients.retain(|c| now < c.deadline);
+        let mut i = 0usize;
+        while i < clients.len() {
+            if now >= clients[i].deadline {
+                let mut expired = clients.swap_remove(i);
+                expired.release_accounting(&mut budget);
+            } else {
+                i += 1;
+            }
+        }
 
         pollfds.clear();
         pollfds.push(libc::pollfd {
@@ -553,19 +677,20 @@ fn run_ipc_server_loop(
             }
         }
 
-        // Drive existing clients first so completed ones free slots immediately.
+        // Drive existing clients first so completed ones free slots and budget immediately.
         let mut idx = 0usize;
         while idx < clients.len() {
             let revents = pollfds[client_pfd_start + idx].revents;
             let keep = if (revents & (libc::POLLIN | libc::POLLOUT)) != 0 {
-                clients[idx].drive(&proxy)
+                clients[idx].drive(&proxy, &mut budget)
             } else {
                 (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) == 0
             };
             if keep {
                 idx += 1;
             } else {
-                clients.swap_remove(idx);
+                let mut removed = clients.swap_remove(idx);
+                removed.release_accounting(&mut budget);
                 let last_pfd_idx = client_pfd_start + clients.len();
                 if idx < clients.len() {
                     pollfds[client_pfd_start + idx] = pollfds[last_pfd_idx];
@@ -581,8 +706,10 @@ fn run_ipc_server_loop(
                             continue;
                         }
                         let mut conn = ClientConn::new(stream, Instant::now());
-                        if conn.drive(&proxy) {
+                        if conn.drive(&proxy, &mut budget) {
                             clients.push(conn);
+                        } else {
+                            conn.release_accounting(&mut budget);
                         }
                     }
                     Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -609,8 +736,234 @@ fn validate_payload_len(payload_len: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_response_len(resp_len: usize) -> Result<(), String> {
+    if resp_len == 0 {
+        return Err("IPC response length cannot be zero".to_string());
+    }
+    if resp_len > MAX_IPC_RESPONSE_SIZE {
+        return Err(format!(
+            "IPC response exceeded max allowed size: {} bytes",
+            resp_len
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ipc_message(msg: &IpcMessage) -> Result<(), String> {
+    match msg {
+        IpcMessage::Ping => Ok(()),
+        IpcMessage::CreateWindow {
+            working_directory,
+            command,
+            title,
+            ..
+        }
+        | IpcMessage::CreateTab {
+            working_directory,
+            command,
+            title,
+            ..
+        } => {
+            if let Some(dir) = working_directory
+                && dir.len() > MAX_IPC_WORKING_DIR_BYTES
+            {
+                return Err(format!(
+                    "IPC working_directory exceeded max allowed size: {} bytes",
+                    dir.len()
+                ));
+            }
+            if let Some(cmd) = command {
+                if cmd.len() > MAX_IPC_COMMAND_ARGS {
+                    return Err(format!(
+                        "IPC command exceeded max allowed arg count: {}",
+                        cmd.len()
+                    ));
+                }
+                let mut total_bytes = 0usize;
+                for arg in cmd {
+                    if arg.len() > MAX_IPC_COMMAND_ARG_BYTES {
+                        return Err(format!(
+                            "IPC command arg exceeded max allowed size: {} bytes",
+                            arg.len()
+                        ));
+                    }
+                    total_bytes = total_bytes.saturating_add(arg.len());
+                    if total_bytes > MAX_IPC_COMMAND_TOTAL_BYTES {
+                        return Err(format!(
+                            "IPC command exceeded max total size: {} bytes",
+                            total_bytes
+                        ));
+                    }
+                }
+            }
+            if let Some(t) = title
+                && t.len() > MAX_IPC_TITLE_BYTES
+            {
+                return Err(format!(
+                    "IPC title exceeded max allowed size: {} bytes",
+                    t.len()
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+struct WireCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        let &b = self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "Truncated IPC payload".to_string())?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u32_le(&mut self) -> Result<u32, String> {
+        let end = self
+            .pos
+            .checked_add(4)
+            .ok_or_else(|| "IPC payload overflow".to_string())?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| "Truncated IPC variant tag".to_string())?;
+        self.pos = end;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_u64_le(&mut self) -> Result<u64, String> {
+        let end = self
+            .pos
+            .checked_add(8)
+            .ok_or_else(|| "IPC payload overflow".to_string())?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| "Truncated IPC length prefix".to_string())?;
+        self.pos = end;
+        Ok(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    }
+
+    fn skip(&mut self, len: usize) -> Result<(), String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "IPC payload length overflow".to_string())?;
+        if end > self.bytes.len() {
+            return Err("Truncated IPC field body".to_string());
+        }
+        self.pos = end;
+        Ok(())
+    }
+
+    fn skip_opt_string(&mut self, max_len: usize, field: &str) -> Result<(), String> {
+        match self.read_u8()? {
+            0 => Ok(()),
+            1 => {
+                let len = self.read_u64_le()?;
+                if len > max_len as u64 {
+                    return Err(format!(
+                        "IPC {field} exceeded max allowed size: {len} bytes"
+                    ));
+                }
+                self.skip(len as usize)
+            }
+            _ => Err(format!("Invalid IPC Option tag for {field}")),
+        }
+    }
+
+    fn skip_opt_string_vec(&mut self) -> Result<(), String> {
+        match self.read_u8()? {
+            0 => Ok(()),
+            1 => {
+                let count = self.read_u64_le()?;
+                if count > MAX_IPC_COMMAND_ARGS as u64 {
+                    return Err(format!(
+                        "IPC command exceeded max allowed arg count: {count}"
+                    ));
+                }
+                let mut total_bytes = 0usize;
+                for _ in 0..count {
+                    let arg_len = self.read_u64_le()?;
+                    if arg_len > MAX_IPC_COMMAND_ARG_BYTES as u64 {
+                        return Err(format!(
+                            "IPC command arg exceeded max allowed size: {arg_len} bytes"
+                        ));
+                    }
+                    total_bytes = total_bytes.saturating_add(arg_len as usize);
+                    if total_bytes > MAX_IPC_COMMAND_TOTAL_BYTES {
+                        return Err(format!(
+                            "IPC command exceeded max total size: {total_bytes} bytes"
+                        ));
+                    }
+                    self.skip(arg_len as usize)?;
+                }
+                Ok(())
+            }
+            _ => Err("Invalid IPC Option tag for command".to_string()),
+        }
+    }
+
+    fn skip_opt_bool(&mut self) -> Result<(), String> {
+        match self.read_u8()? {
+            0 => Ok(()),
+            1 => match self.read_u8()? {
+                0 | 1 => Ok(()),
+                _ => Err("Invalid IPC bool value for hold".to_string()),
+            },
+            _ => Err("Invalid IPC Option tag for hold".to_string()),
+        }
+    }
+}
+
+/// Validates bincode-encoded `IpcMessage` structure and explicit per-field bounds
+/// before calling `bincode::deserialize`, preventing allocation amplification (e.g.,
+/// large `Vec<String>` of empty strings) inside a small frame cap.
+fn prevalidate_ipc_payload(payload: &[u8]) -> Result<(), String> {
+    validate_payload_len(payload.len())?;
+    let mut cursor = WireCursor::new(payload);
+    match cursor.read_u32_le()? {
+        0 | 1 => {
+            cursor.skip_opt_string(MAX_IPC_WORKING_DIR_BYTES, "working_directory")?;
+            cursor.skip_opt_string_vec()?;
+            cursor.skip_opt_string(MAX_IPC_TITLE_BYTES, "title")?;
+            cursor.skip_opt_bool()?;
+        }
+        2 => {} // Ping
+        other => return Err(format!("Unknown IPC message variant: {other}")),
+    }
+    if cursor.pos != payload.len() {
+        return Err("Unexpected trailing bytes in IPC payload".to_string());
+    }
+    Ok(())
+}
+
+fn encode_response(response: &IpcResponse) -> Result<Vec<u8>, String> {
+    let resp_payload = bincode::serialize(response).map_err(|e| e.to_string())?;
+    validate_response_len(resp_payload.len())?;
+    let resp_len = resp_payload.len() as u32;
+    let mut frame = Vec::with_capacity(4 + resp_payload.len());
+    frame.extend_from_slice(&resp_len.to_be_bytes());
+    frame.extend_from_slice(&resp_payload);
+    Ok(frame)
+}
+
 fn dispatch_ipc_payload(payload: &[u8], proxy: &EventLoopProxy) -> Result<Vec<u8>, String> {
+    prevalidate_ipc_payload(payload)?;
     let msg: IpcMessage = bincode::deserialize(payload).map_err(|e| e.to_string())?;
+    validate_ipc_message(&msg)?;
 
     let response = match msg {
         IpcMessage::Ping => IpcResponse::Ok,
@@ -626,10 +979,14 @@ fn dispatch_ipc_payload(payload: &[u8], proxy: &EventLoopProxy) -> Result<Vec<u8
                 title,
                 hold,
             };
-            if proxy.send(event).is_ok() {
-                IpcResponse::Ok
-            } else {
-                IpcResponse::Error("Event loop shut down".to_string())
+            match proxy.try_send(event) {
+                Ok(()) => IpcResponse::Ok,
+                Err(TrySendEventError::Full(_)) => {
+                    IpcResponse::Error("Server busy: too many pending IPC requests".to_string())
+                }
+                Err(TrySendEventError::Disconnected(_)) => {
+                    IpcResponse::Error("Event loop shut down".to_string())
+                }
             }
         }
         IpcMessage::CreateTab {
@@ -644,20 +1001,19 @@ fn dispatch_ipc_payload(payload: &[u8], proxy: &EventLoopProxy) -> Result<Vec<u8
                 title,
                 hold,
             };
-            if proxy.send(event).is_ok() {
-                IpcResponse::Ok
-            } else {
-                IpcResponse::Error("Event loop shut down".to_string())
+            match proxy.try_send(event) {
+                Ok(()) => IpcResponse::Ok,
+                Err(TrySendEventError::Full(_)) => {
+                    IpcResponse::Error("Server busy: too many pending IPC requests".to_string())
+                }
+                Err(TrySendEventError::Disconnected(_)) => {
+                    IpcResponse::Error("Event loop shut down".to_string())
+                }
             }
         }
     };
 
-    let resp_payload = bincode::serialize(&response).map_err(|e| e.to_string())?;
-    let resp_len = resp_payload.len() as u32;
-    let mut frame = Vec::with_capacity(4 + resp_payload.len());
-    frame.extend_from_slice(&resp_len.to_be_bytes());
-    frame.extend_from_slice(&resp_payload);
-    Ok(frame)
+    encode_response(&response)
 }
 
 #[cfg(test)]
@@ -856,6 +1212,54 @@ mod tests {
     }
 
     #[test]
+    fn test_ipc_returns_busy_error_when_bounded_queue_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("full.sock");
+        let queue = crate::app::app::BoundedEventQueue::new();
+        let proxy = EventLoopProxy::new_bounded(queue.clone(), None);
+        let mut handle = start_ipc_server_at(proxy, sock_path.clone()).unwrap();
+
+        for i in 0..crate::app::app::MAX_CHANNEL_IPC_EVENTS {
+            let resp = send_ipc_message_to(
+                &sock_path,
+                &IpcMessage::CreateTab {
+                    working_directory: None,
+                    command: None,
+                    title: Some(format!("tab-{i}")),
+                    hold: None,
+                },
+            )
+            .expect("send within cap");
+            assert!(matches!(resp, IpcResponse::Ok));
+        }
+
+        // Next request must immediately return Server busy error
+        let overflow_resp = send_ipc_message_to(
+            &sock_path,
+            &IpcMessage::CreateWindow {
+                working_directory: None,
+                command: None,
+                title: Some("overflow".to_string()),
+                hold: None,
+            },
+        )
+        .expect("overflow request must receive error response");
+        match overflow_resp {
+            IpcResponse::Error(msg) => assert!(
+                msg.contains("Server busy"),
+                "Expected busy error, got: {msg}"
+            ),
+            IpcResponse::Ok => panic!("Expected Server busy error when IPC queue is full"),
+        }
+
+        // Ping must remain responsive even when IPC queue is full
+        let ping_resp = send_ipc_message_to(&sock_path, &IpcMessage::Ping).expect("ping");
+        assert!(matches!(ping_resp, IpcResponse::Ok));
+
+        handle.shutdown();
+    }
+
+    #[test]
     fn test_ipc_healthy_but_busy_server_with_slow_clients() {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("busy.sock");
@@ -982,19 +1386,234 @@ mod tests {
         let proxy = EventLoopProxy::new(tx, -1);
 
         let mut conn = ClientConn::new(s1, Instant::now());
-        // Simulate receiving a 4-byte header claiming 16 MiB payload
+        let mut budget = IpcByteBudget::default();
+        // Simulate receiving a 4-byte header claiming MAX_IPC_PAYLOAD_SIZE payload
         let hdr = (MAX_IPC_PAYLOAD_SIZE as u32).to_be_bytes();
         // Feed via _s2
         let mut writer = _s2;
         writer.write_all(&hdr).unwrap();
 
-        assert!(conn.drive(&proxy));
+        assert!(conn.drive(&proxy, &mut budget));
         match &conn.state {
             ClientState::ReadingBody { buf, expected_len } => {
                 assert_eq!(*expected_len, MAX_IPC_PAYLOAD_SIZE);
-                assert!(buf.capacity() <= 4096, "must not eagerly allocate 16 MiB");
+                assert!(buf.capacity() <= 4096, "must not eagerly allocate payload");
             }
             _ => panic!("expected ReadingBody state"),
         }
+        assert_eq!(budget.total(), 0, "header alone must not consume body budget");
+    }
+
+    #[test]
+    fn test_ipc_prevalidator_matches_bincode_for_all_variants() {
+        let cases = vec![
+            IpcMessage::Ping,
+            IpcMessage::CreateWindow {
+                working_directory: None,
+                command: None,
+                title: None,
+                hold: None,
+            },
+            IpcMessage::CreateWindow {
+                working_directory: Some("/tmp/project".to_string()),
+                command: Some(vec!["bash".to_string(), "-lc".to_string(), "echo hi".to_string()]),
+                title: Some("Title".to_string()),
+                hold: Some(true),
+            },
+            IpcMessage::CreateTab {
+                working_directory: Some("/".to_string()),
+                command: Some(Vec::new()),
+                title: None,
+                hold: Some(false),
+            },
+        ];
+
+        for msg in cases {
+            validate_ipc_message(&msg).expect("valid message");
+            let bytes = bincode::serialize(&msg).expect("serialize");
+            prevalidate_ipc_payload(&bytes).expect("prevalidate must accept valid bincode");
+        }
+    }
+
+    #[test]
+    fn test_ipc_field_bounds_validation_and_empty_string_bomb_rejection() {
+        // Oversized working_directory
+        let bad_wd = IpcMessage::CreateWindow {
+            working_directory: Some("a".repeat(MAX_IPC_WORKING_DIR_BYTES + 1)),
+            command: None,
+            title: None,
+            hold: None,
+        };
+        assert!(validate_ipc_message(&bad_wd).is_err());
+        let bad_wd_bytes = bincode::serialize(&bad_wd).unwrap();
+        assert!(prevalidate_ipc_payload(&bad_wd_bytes).is_err());
+
+        // Oversized title
+        let bad_title = IpcMessage::CreateTab {
+            working_directory: None,
+            command: None,
+            title: Some("t".repeat(MAX_IPC_TITLE_BYTES + 1)),
+            hold: None,
+        };
+        assert!(validate_ipc_message(&bad_title).is_err());
+        let bad_title_bytes = bincode::serialize(&bad_title).unwrap();
+        assert!(prevalidate_ipc_payload(&bad_title_bytes).is_err());
+
+        // Too many empty-string command args fitting inside MAX_IPC_PAYLOAD_SIZE (empty-string bomb)
+        let bomb = IpcMessage::CreateWindow {
+            working_directory: None,
+            command: Some(vec![String::new(); MAX_IPC_COMMAND_ARGS + 1]),
+            title: None,
+            hold: None,
+        };
+        let bomb_bytes = bincode::serialize(&bomb).unwrap();
+        assert!(bomb_bytes.len() < MAX_IPC_PAYLOAD_SIZE);
+        assert!(prevalidate_ipc_payload(&bomb_bytes).is_err());
+        assert!(validate_ipc_message(&bomb).is_err());
+
+        // Single oversized command arg
+        let bad_arg = IpcMessage::CreateWindow {
+            working_directory: None,
+            command: Some(vec!["x".repeat(MAX_IPC_COMMAND_ARG_BYTES + 1)]),
+            title: None,
+            hold: None,
+        };
+        assert!(validate_ipc_message(&bad_arg).is_err());
+        let bad_arg_bytes = bincode::serialize(&bad_arg).unwrap();
+        assert!(prevalidate_ipc_payload(&bad_arg_bytes).is_err());
+
+        // Total command bytes exceeded across valid-sized args
+        let args_count = (MAX_IPC_COMMAND_TOTAL_BYTES / MAX_IPC_COMMAND_ARG_BYTES) + 1;
+        let bad_total = IpcMessage::CreateWindow {
+            working_directory: None,
+            command: Some(vec!["c".repeat(MAX_IPC_COMMAND_ARG_BYTES); args_count]),
+            title: None,
+            hold: None,
+        };
+        assert!(validate_ipc_message(&bad_total).is_err());
+        let bad_total_bytes = bincode::serialize(&bad_total).unwrap();
+        assert!(prevalidate_ipc_payload(&bad_total_bytes).is_err());
+
+        // Trailing bytes rejected
+        let mut trailing = bincode::serialize(&IpcMessage::Ping).unwrap();
+        trailing.push(0x42);
+        assert!(prevalidate_ipc_payload(&trailing).is_err());
+
+        // Invalid option tag rejected
+        let mut bad_tag = bincode::serialize(&IpcMessage::CreateWindow {
+            working_directory: None,
+            command: None,
+            title: None,
+            hold: None,
+        })
+        .unwrap();
+        bad_tag[4] = 2;
+        assert!(prevalidate_ipc_payload(&bad_tag).is_err());
+    }
+
+    #[test]
+    fn test_ipc_server_wide_inflight_budget_caps_concurrent_bodies() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let proxy = EventLoopProxy::new(tx, -1);
+        let mut budget = IpcByteBudget::default();
+
+        let body_len = MAX_IPC_PAYLOAD_SIZE;
+        let fill_count = MAX_IPC_INFLIGHT_BYTES / body_len;
+        let mut conns = Vec::new();
+        let mut writers = Vec::new();
+
+        // Fill general budget completely with partial bodies (leave 1 byte unsent)
+        for _ in 0..fill_count {
+            let (s1, mut s2) = UnixStream::pair().unwrap();
+            s1.set_nonblocking(true).unwrap();
+            s2.write_all(&(body_len as u32).to_be_bytes()).unwrap();
+            // Write body in chunks up to body_len - 1
+            let partial = vec![b'A'; body_len - 1];
+            s2.write_all(&partial).unwrap();
+            let mut conn = ClientConn::new(s1, Instant::now());
+            assert!(conn.drive(&proxy, &mut budget));
+            conns.push(conn);
+            writers.push(s2);
+        }
+        assert!(budget.general_bytes <= MAX_IPC_INFLIGHT_BYTES);
+
+        // One more general-lane client with body_len bytes must hit the budget ceiling
+        let (os1, mut os2) = UnixStream::pair().unwrap();
+        os1.set_nonblocking(true).unwrap();
+        os2.write_all(&(body_len as u32).to_be_bytes()).unwrap();
+        os2.write_all(&vec![b'B'; 4096]).unwrap();
+        let mut overflow = ClientConn::new(os1, Instant::now());
+        let _ = overflow.drive(&proxy, &mut budget);
+        assert!(
+            budget.general_bytes <= MAX_IPC_INFLIGHT_BYTES,
+            "aggregate general bytes exceeded MAX_IPC_INFLIGHT_BYTES"
+        );
+
+        // Overflow client must be rejected with Server busy (either directly or after last avail bytes)
+        let mut saw_busy = false;
+        if let ClientState::Writing { ref buf, .. } = overflow.state {
+            let resp: IpcResponse = bincode::deserialize(&buf[4..]).unwrap();
+            saw_busy = matches!(resp, IpcResponse::Error(ref msg) if msg.contains("Server busy"));
+        } else {
+            // Drain the tiny remaining gap so budget.available(false) == 0
+            os2.write_all(&vec![b'B'; 4096]).unwrap();
+            let _ = overflow.drive(&proxy, &mut budget);
+            if let ClientState::Writing { ref buf, .. } = overflow.state {
+                let resp: IpcResponse = bincode::deserialize(&buf[4..]).unwrap();
+                saw_busy =
+                    matches!(resp, IpcResponse::Error(ref msg) if msg.contains("Server busy"));
+            }
+        }
+        assert!(saw_busy, "Expected Server busy response on budget exhaustion");
+        overflow.release_accounting(&mut budget);
+
+        // Fast-lane Ping must still succeed even while general budget is completely saturated
+        let (ps1, mut ps2) = UnixStream::pair().unwrap();
+        ps1.set_nonblocking(true).unwrap();
+        let ping_bytes = bincode::serialize(&IpcMessage::Ping).unwrap();
+        ps2.write_all(&(ping_bytes.len() as u32).to_be_bytes())
+            .unwrap();
+        ps2.write_all(&ping_bytes).unwrap();
+        let mut ping_conn = ClientConn::new(ps1, Instant::now());
+        let _ = ping_conn.drive(&proxy, &mut budget);
+        ping_conn.release_accounting(&mut budget);
+
+        let mut resp_hdr = [0u8; 4];
+        ps2.read_exact(&mut resp_hdr).unwrap();
+        let resp_len = u32::from_be_bytes(resp_hdr) as usize;
+        let mut resp_buf = vec![0u8; resp_len];
+        ps2.read_exact(&mut resp_buf).unwrap();
+        let resp: IpcResponse = bincode::deserialize(&resp_buf).unwrap();
+        assert!(matches!(resp, IpcResponse::Ok));
+
+        // Releasing all connections returns budget to 0
+        for mut c in conns {
+            c.release_accounting(&mut budget);
+        }
+        assert_eq!(budget.total(), 0);
+    }
+
+    #[test]
+    fn test_ipc_client_rejects_oversized_request_and_response() {
+        let (mut client, _server) = UnixStream::pair().unwrap();
+        let oversized = IpcMessage::CreateWindow {
+            working_directory: Some("x".repeat(MAX_IPC_WORKING_DIR_BYTES + 1)),
+            command: None,
+            title: None,
+            hold: None,
+        };
+        let err = send_ipc_message_on_stream(&mut client, &oversized, Duration::from_millis(100))
+            .unwrap_err();
+        assert!(err.contains("working_directory"));
+
+        // Oversized response header rejected
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        server
+            .write_all(&((MAX_IPC_RESPONSE_SIZE + 1) as u32).to_be_bytes())
+            .unwrap();
+        let err =
+            send_ipc_message_on_stream(&mut client, &IpcMessage::Ping, Duration::from_millis(100))
+                .unwrap_err();
+        assert!(err.contains("exceeded max allowed size"));
     }
 }

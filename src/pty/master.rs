@@ -1,15 +1,49 @@
+use std::collections::HashSet;
 use std::io::Write;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const MAX_PENDING_REAP_PIDS: usize = 256;
+#[derive(Default)]
+struct PendingReapTracker {
+    pids: HashSet<u32>,
+}
 
-static PENDING_REAP_PIDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+impl PendingReapTracker {
+    fn insert(&mut self, pid: u32) {
+        if is_valid_child_pid(pid) {
+            self.pids.insert(pid);
+        }
+    }
+
+    fn sweep_with(&mut self, mut reap_fn: impl FnMut(u32) -> bool) -> bool {
+        if !self.pids.is_empty() {
+            self.pids.retain(|&pid| !reap_fn(pid));
+        }
+        !self.pids.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.pids.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, pid: u32) -> bool {
+        self.pids.contains(&pid)
+    }
+}
+
+static PENDING_REAP_PIDS: OnceLock<Mutex<PendingReapTracker>> = OnceLock::new();
 static HAS_PENDING_REAP_PIDS: AtomicBool = AtomicBool::new(false);
 
-fn pending_reap_pids() -> &'static Mutex<Vec<u32>> {
-    PENDING_REAP_PIDS.get_or_init(|| Mutex::new(Vec::new()))
+fn pending_reap_pids() -> &'static Mutex<PendingReapTracker> {
+    PENDING_REAP_PIDS.get_or_init(|| Mutex::new(PendingReapTracker::default()))
+}
+
+#[inline]
+fn is_valid_child_pid(pid: u32) -> bool {
+    libc::pid_t::try_from(pid).is_ok_and(|raw| raw > 0)
 }
 
 fn try_reap_pid(pid: u32) -> bool {
@@ -43,16 +77,12 @@ pub fn reap_exited_children() -> bool {
     if !HAS_PENDING_REAP_PIDS.load(Ordering::Acquire) {
         return false;
     }
-    if let Ok(mut pending) = pending_reap_pids().lock() {
-        if !pending.is_empty() {
-            pending.retain(|&pid| !try_reap_pid(pid));
-        }
-        let has_remaining = !pending.is_empty();
-        HAS_PENDING_REAP_PIDS.store(has_remaining, Ordering::Release);
-        has_remaining
-    } else {
-        HAS_PENDING_REAP_PIDS.load(Ordering::Acquire)
-    }
+    let mut pending = pending_reap_pids()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let has_remaining = pending.sweep_with(try_reap_pid);
+    HAS_PENDING_REAP_PIDS.store(has_remaining, Ordering::Release);
+    has_remaining
 }
 
 /// Returns true if any dropped PTY child processes are still awaiting non-blocking reap.
@@ -61,20 +91,20 @@ pub fn has_pending_reap_pids() -> bool {
     HAS_PENDING_REAP_PIDS.load(Ordering::Acquire)
 }
 
-/// Attempts an immediate non-blocking waitpid on `pid`, deferring it if still exiting.
+/// Attempts an immediate non-blocking waitpid on `pid`, deferring it without eviction if
+/// still running/exiting so unreaped child PIDs are never lost.
 pub fn reap_child_or_defer(pid: u32) {
-    let _ = reap_exited_children();
-    if !try_reap_pid(pid)
-        && let Ok(mut pending) = pending_reap_pids().lock()
-    {
-        if !pending.contains(&pid) {
-            if pending.len() >= MAX_PENDING_REAP_PIDS {
-                pending.remove(0);
-            }
-            pending.push(pid);
-        }
-        HAS_PENDING_REAP_PIDS.store(!pending.is_empty(), Ordering::Release);
+    if !is_valid_child_pid(pid) {
+        return;
     }
+    if try_reap_pid(pid) {
+        return;
+    }
+    let mut pending = pending_reap_pids()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending.insert(pid);
+    HAS_PENDING_REAP_PIDS.store(true, Ordering::Release);
 }
 
 #[derive(Debug)]
@@ -575,6 +605,94 @@ mod tests {
         let _ = reap_exited_children();
         if !has_pending_reap_pids() {
             assert!(!reap_exited_children());
+        }
+    }
+
+    #[test]
+    fn test_pending_reap_tracker_never_evicts_past_256() {
+        let mut tracker = PendingReapTracker::default();
+        let total = 1000u32;
+        for pid in 1..=total {
+            tracker.insert(pid);
+            // Re-inserting duplicates must not inflate count
+            tracker.insert(pid);
+        }
+        assert_eq!(tracker.len(), total as usize);
+        // Oldest PID (1) must still be tracked, never evicted
+        assert!(tracker.contains(1));
+        assert!(tracker.contains(total));
+
+        // Partial sweep reaps only even PIDs and preserves all odd PIDs
+        let still_pending = tracker.sweep_with(|pid| pid % 2 == 0);
+        assert!(still_pending);
+        assert_eq!(tracker.len(), (total / 2) as usize);
+        assert!(tracker.contains(1));
+        assert!(!tracker.contains(2));
+
+        // Final sweep reaps everything remaining
+        let still_pending = tracker.sweep_with(|_| true);
+        assert!(!still_pending);
+        assert_eq!(tracker.len(), 0);
+    }
+
+    #[test]
+    fn test_reap_child_or_defer_ignores_invalid_pids() {
+        let mut tracker = PendingReapTracker::default();
+        tracker.insert(0);
+        tracker.insert(u32::MAX);
+        assert_eq!(tracker.len(), 0);
+        reap_child_or_defer(0);
+        reap_child_or_defer(u32::MAX);
+    }
+
+    #[test]
+    fn test_reap_child_or_defer_reaps_multiple_running_children_without_zombies() {
+        let mut children: Vec<std::process::Child> = (0..8)
+            .map(|_| {
+                std::process::Command::new("/bin/sleep")
+                    .arg("5")
+                    .spawn()
+                    .expect("failed to spawn /bin/sleep")
+            })
+            .collect();
+        let pids: Vec<u32> = children.iter().map(|c| c.id()).collect();
+
+        for &pid in &pids {
+            reap_child_or_defer(pid);
+        }
+        assert!(has_pending_reap_pids());
+        assert!(reap_exited_children());
+
+        for child in &mut children {
+            let _ = child.kill();
+        }
+
+        // Wait until all children become zombies / exit, then reap via deferred reaper
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let _ = reap_exited_children();
+            let all_reaped = pids.iter().all(|&pid| {
+                let mut status = 0;
+                let res = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+                res == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+            });
+            if all_reaped {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        for &pid in &pids {
+            let mut status = 0;
+            let res = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+            assert_eq!(res, -1, "deferred child {pid} must be reaped (no zombie)");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+        for mut child in children {
+            let _ = child.try_wait();
         }
     }
 }

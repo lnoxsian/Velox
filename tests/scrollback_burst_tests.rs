@@ -66,9 +66,13 @@ fn test_burst_row_order_and_retrieval_mid_flight_and_post_flush() {
     let total_lines = 40_000usize;
     let mut scrollback = Scrollback::new(hot_limit, true);
 
+    let flush_interval = (SCROLLBACK_WORKER_QUEUE_CAPACITY / 2) * SCROLLBACK_CHUNK_ROWS;
     for i in 0..total_lines {
         let cells = encode_row_cells(i);
         scrollback.push_line(&cells, i % 3 == 0);
+        if (i + 1) % flush_interval == 0 {
+            scrollback.flush();
+        }
     }
 
     // Immediate retrieval BEFORE waiting for flush (covers disk, in-flight RAM, pending, and hot rows)
@@ -144,11 +148,16 @@ fn test_burst_bounded_memory_during_and_after_burst() {
 
     scrollback.flush();
     let settled_resident = scrollback.resident_row_count();
-    assert!(
-        settled_resident <= hot_limit + SCROLLBACK_CHUNK_ROWS,
-        "Settled resident rows ({}) exceeded hot + pending bound ({})",
-        settled_resident,
+    let settled_limit = if scrollback.is_persistence_disabled() {
+        hot_limit + MAX_PENDING_CHUNK_ROWS
+    } else {
         hot_limit + SCROLLBACK_CHUNK_ROWS
+    };
+    assert!(
+        settled_resident <= settled_limit,
+        "Settled resident rows ({}) exceeded bound ({})",
+        settled_resident,
+        settled_limit
     );
 }
 

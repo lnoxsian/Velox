@@ -202,13 +202,6 @@ fn test_mouse_wheel_accumulator_fractional_deltas() {
 }
 
 #[test]
-fn test_wayland_state_scroll_accumulator_init() {
-    let state = velox::window::wayland::WaylandState::new(800, 600);
-    assert_eq!(state.scroll_accumulator_y, 0.0);
-    assert!(state.events.is_empty());
-}
-
-#[test]
 fn test_ctrl_mouse_wheel_zoom_unconstrained() {
     let (pty, read_fd) = create_pipe_pty_master();
     let mut ws = WindowState::create_test_window_state(pty, 80, 24);

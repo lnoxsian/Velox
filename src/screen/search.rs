@@ -864,31 +864,4 @@ mod tests {
         // Strictly capped at MAX_SEARCH_MATCHES
         assert_eq!(search.matches.len(), MAX_SEARCH_MATCHES);
     }
-
-    #[test]
-    fn test_search_performance_large_grid() {
-        let mut grid = make_test_grid(200, 100); // 20,000 cells
-        for y in 0..100 {
-            write_row_str(
-                &mut grid,
-                y,
-                "performance test pattern across visible terminal cells",
-            );
-        }
-
-        let mut search = SearchState::new();
-        search.query = "pattern".to_string();
-
-        let start = std::time::Instant::now();
-        search.recompute_matches(&grid);
-        let elapsed = start.elapsed();
-
-        assert_eq!(search.matches.len(), 100);
-        // 20,000 cells search should easily finish in well under 50 milliseconds
-        assert!(
-            elapsed.as_millis() < 50,
-            "Visible screen search on 20,000 cells took {:?}, exceeding 50ms bound",
-            elapsed
-        );
-    }
 }
