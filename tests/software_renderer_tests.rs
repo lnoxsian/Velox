@@ -1809,6 +1809,7 @@ fn test_csd_theme_customization_and_light_dark_modes() {
         inactive_fg: Some("#8899aa".to_string()),
         border: Some("#112233".to_string()),
         close_fg: Some("#ff5555".to_string()),
+        ..Default::default()
     };
 
     let resolved = velox::window::csd::CsdPalette::resolve(Some(&custom_config), &renderer.palette);
@@ -1914,25 +1915,87 @@ fn test_gtk_theme_detection_and_css_palette() {
         );
         assert!(!mint_palette.is_light);
     }
+
+    // If Mint-Y-Aqua theme is on the machine, verify light wm_* palette, opaque fg, and Aqua close button
+    if let Some(aqua_palette) =
+        velox::window::csd::load_gtk_theme_palette("Mint-Y-Aqua", false)
+    {
+        assert!(aqua_palette.is_light);
+        assert_eq!(aqua_palette.bg, 0xFFEBEBED);
+        assert_eq!(aqua_palette.inactive_bg, 0xFFF3F3F4);
+        assert_eq!(aqua_palette.border, 0xFFBDBDBD);
+        assert_eq!(aqua_palette.inactive_border, 0xFFCACACA);
+        assert_eq!(aqua_palette.top_highlight, 0xFFEEEEEE);
+        assert_eq!(aqua_palette.fg >> 24, 0xFF);
+        assert_eq!(aqua_palette.inactive_fg >> 24, 0xFF);
+        assert_eq!(aqua_palette.button_hover_bg_solid, 0xFFFDFDFF);
+        assert_eq!(aqua_palette.button_pressed_bg_solid, 0xFF909092);
+        assert_eq!(aqua_palette.button_icon_fg, 0xFF404040);
+        assert_eq!(aqua_palette.button_icon_inactive_fg, 0xFFB6B6B8);
+        assert_eq!(aqua_palette.close_bg, 0xFF1F9EDE);
+        assert_eq!(aqua_palette.close_inactive_bg, 0xFFA9A9AB);
+        assert_eq!(aqua_palette.close_hover_bg, 0xFF34A8E3);
+        assert_eq!(aqua_palette.close_pressed_bg, 0xFF1C8EC8);
+        assert_eq!(aqua_palette.close_fg, 0xFFFFFFFF);
+        assert_eq!(aqua_palette.shadow.focused.offset_y, 3);
+        assert_eq!(aqua_palette.shadow.unfocused.offset_y, 2);
+        assert!(aqua_palette.shadow.focused.peak_alpha > aqua_palette.shadow.unfocused.peak_alpha);
+        assert!(aqua_palette.shadow.bottom >= 12);
+
+        let bm = velox::window::csd::load_gtk_button_metrics("Mint-Y-Aqua", false);
+        assert_eq!(bm.diameter, Some(18));
+        assert_eq!(bm.min_width, Some(20));
+        assert_eq!(bm.border_spacing, Some(6));
+        assert_eq!(bm.headerbar_pad_x, Some(6));
+        assert_eq!(bm.idle_has_bg, Some(false));
+        let dynamic_metrics = velox::window::csd::CsdMetrics::cinnamon_mint_with_theme(
+            None,
+            Some(&bm),
+            None,
+            Some(aqua_palette.top_highlight != 0),
+        );
+        assert_eq!(dynamic_metrics.button_diameter, 18);
+        assert_eq!(dynamic_metrics.button_slot_width, 26);
+        assert_eq!(dynamic_metrics.edge_padding, 3);
+        assert!(!dynamic_metrics.draw_idle_button_bg);
+        assert!(dynamic_metrics.draw_top_highlight);
+    }
+
+    // If Mint-Y-Dark-Aqua theme is on the machine, verify dark wm_* palette
+    if let Some(dark_aqua) =
+        velox::window::csd::load_gtk_theme_palette("Mint-Y-Dark-Aqua", true)
+    {
+        assert!(!dark_aqua.is_light);
+        assert_eq!(dark_aqua.bg, 0xFF222226);
+        assert_eq!(dark_aqua.inactive_bg, 0xFF26262A);
+        assert_eq!(dark_aqua.border, 0xFF18181B);
+        assert_eq!(dark_aqua.inactive_border, 0xFF242429);
+        assert_eq!(dark_aqua.top_highlight, 0xFF373737);
+        assert_eq!(dark_aqua.button_hover_bg_solid, 0xFF4C4C50);
+        assert_eq!(dark_aqua.button_pressed_bg_solid, 0xFF949498);
+        assert_eq!(dark_aqua.close_bg, 0xFF1F9EDE);
+        assert_eq!(dark_aqua.close_inactive_bg, 0xFF616166);
+    }
 }
 
 #[test]
 fn test_csd_optimizations_and_truncation() {
     let mut renderer = setup_renderer(300, 100);
-    let csd_h = 38u32;
+    let metrics = velox::window::csd::CsdMetrics::cinnamon_mint(None);
     let layout = velox::window::csd::CsdButtonLayout::default();
     let dark_palette = velox::window::csd::CsdPalette::dark();
+    let floating = velox::window::csd::CsdWindowState::ACTIVATED;
 
-    // 1. Title truncation verification with long title
-    renderer.render_csd_title_bar(
+    // 1. Title truncation verification with long title and Mint-Y 30px / 8px radius metrics
+    renderer.render_csd_title_bar_with_metrics(
         "A Very Long Title That Definitely Exceeds Safe Width Bounds And Needs Truncation",
-        csd_h,
         true,
-        false,
+        floating,
         None,
         None,
         &layout,
         &dark_palette,
+        &metrics,
     );
 
     // Verify top-left corner transparent outside (0, 0)
@@ -1941,10 +2004,11 @@ fn test_csd_optimizations_and_truncation() {
         "Corner pixel (0,0) must be transparent (outside window)"
     );
 
-    // Verify top-left border arc at (9, 0) is border color
+    // Verify top border starts at radius (x = 8 for 8px corner radius)
     assert_eq!(
-        renderer.framebuffer.pixels[9], dark_palette.border,
-        "Pixel (9,0) must be border arc color"
+        renderer.framebuffer.pixels[metrics.corner_radius as usize],
+        dark_palette.border,
+        "Pixel at corner_radius on row 0 must be border color"
     );
 
     // Verify top-right corner pixel (299, 0) is transparent
@@ -1955,16 +2019,26 @@ fn test_csd_optimizations_and_truncation() {
 
     // Verify button hit testing returns None in dead space and Some on buttons
     assert_eq!(
-        layout.hit_test(10.0, 10.0, 300, csd_h),
+        layout.hit_test_with_metrics(10.0, 10.0, 300, &metrics),
         None,
         "Hit test at (10, 10) should be in titlebar dead space"
     );
 
-    // Close button is at rightmost: cx = 300 - 22 = 278, cy = 19
+    // Close button anchored at win_w - 16 (cx = 300 - 3 - 13 = 284), pitch = 26px
     assert_eq!(
-        layout.hit_test(278.0, 19.0, 300, csd_h),
+        layout.hit_test_with_metrics(284.0, 15.0, 300, &metrics),
         Some(velox::window::csd::CsdButtonType::Close),
-        "Hit test at (278, 19) should hit Close button"
+        "Hit test at (284, 15) should hit Close button"
+    );
+    assert_eq!(
+        layout.hit_test_with_metrics(258.0, 15.0, 300, &metrics),
+        Some(velox::window::csd::CsdButtonType::Maximize),
+        "Hit test at (258, 15) should hit Maximize button"
+    );
+    assert_eq!(
+        layout.hit_test_with_metrics(232.0, 15.0, 300, &metrics),
+        Some(velox::window::csd::CsdButtonType::Minimize),
+        "Hit test at (232, 15) should hit Minimize button"
     );
 
     // 2. Resize edge bitmask tests

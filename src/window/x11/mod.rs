@@ -358,6 +358,10 @@ pub struct X11Window {
     cursor_pointer: Cell<Option<xproto::Cursor>>,
     cursor_col_resize: Cell<Option<xproto::Cursor>>,
     cursor_row_resize: Cell<Option<xproto::Cursor>>,
+    cursor_nw_resize: Cell<Option<xproto::Cursor>>,
+    cursor_ne_resize: Cell<Option<xproto::Cursor>>,
+    cursor_sw_resize: Cell<Option<xproto::Cursor>>,
+    cursor_se_resize: Cell<Option<xproto::Cursor>>,
     cursor_blank: Cell<Option<xproto::Cursor>>,
     current_cursor: Cell<CursorIcon>,
     pub cursor_visible: Cell<bool>,
@@ -958,6 +962,10 @@ impl X11Window {
             cursor_pointer: Cell::new(None),
             cursor_col_resize: Cell::new(None),
             cursor_row_resize: Cell::new(None),
+            cursor_nw_resize: Cell::new(None),
+            cursor_ne_resize: Cell::new(None),
+            cursor_sw_resize: Cell::new(None),
+            cursor_se_resize: Cell::new(None),
             cursor_blank: Cell::new(None),
             current_cursor: Cell::new(CursorIcon::Default),
             cursor_visible: Cell::new(true),
@@ -1155,6 +1163,46 @@ impl X11Window {
                     116,
                 );
                 self.cursor_row_resize.set(c);
+                c
+            }),
+            CursorIcon::NwResize => self.cursor_nw_resize.get().or_else(|| {
+                let c = load_xcursor_or_fallback(
+                    &self.conn,
+                    self.cursor_handle.as_ref(),
+                    &["nw-resize", "top_left_corner", "nwse-resize"],
+                    134,
+                );
+                self.cursor_nw_resize.set(c);
+                c
+            }),
+            CursorIcon::NeResize => self.cursor_ne_resize.get().or_else(|| {
+                let c = load_xcursor_or_fallback(
+                    &self.conn,
+                    self.cursor_handle.as_ref(),
+                    &["ne-resize", "top_right_corner", "nesw-resize"],
+                    136,
+                );
+                self.cursor_ne_resize.set(c);
+                c
+            }),
+            CursorIcon::SwResize => self.cursor_sw_resize.get().or_else(|| {
+                let c = load_xcursor_or_fallback(
+                    &self.conn,
+                    self.cursor_handle.as_ref(),
+                    &["sw-resize", "bottom_left_corner", "nesw-resize"],
+                    12,
+                );
+                self.cursor_sw_resize.set(c);
+                c
+            }),
+            CursorIcon::SeResize => self.cursor_se_resize.get().or_else(|| {
+                let c = load_xcursor_or_fallback(
+                    &self.conn,
+                    self.cursor_handle.as_ref(),
+                    &["se-resize", "bottom_right_corner", "nwse-resize"],
+                    14,
+                );
+                self.cursor_se_resize.set(c);
                 c
             }),
         };
@@ -2265,6 +2313,18 @@ impl Drop for X11Window {
             let _ = self.conn.free_cursor(c);
         }
         if let Some(c) = self.cursor_row_resize.get() {
+            let _ = self.conn.free_cursor(c);
+        }
+        if let Some(c) = self.cursor_nw_resize.get() {
+            let _ = self.conn.free_cursor(c);
+        }
+        if let Some(c) = self.cursor_ne_resize.get() {
+            let _ = self.conn.free_cursor(c);
+        }
+        if let Some(c) = self.cursor_sw_resize.get() {
+            let _ = self.conn.free_cursor(c);
+        }
+        if let Some(c) = self.cursor_se_resize.get() {
             let _ = self.conn.free_cursor(c);
         }
         if let Some(c) = self.cursor_blank.get() {

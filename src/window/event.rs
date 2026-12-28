@@ -53,6 +53,10 @@ pub enum CursorIcon {
     Text,
     ColResize,
     RowResize,
+    NwResize,
+    NeResize,
+    SwResize,
+    SeResize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +144,7 @@ pub enum PlatformEvent {
         x: f64,
         y: f64,
     },
+    PointerLeft,
     MouseInput {
         state: ElementState,
         button: MouseButton,
@@ -151,6 +156,9 @@ pub enum PlatformEvent {
         delta_px: f32,
     },
     Focused(bool),
+    ScaleFactorChanged {
+        scale_factor: f64,
+    },
     ModifiersChanged(ModifiersState),
     FilesDropped {
         paths: Vec<String>,

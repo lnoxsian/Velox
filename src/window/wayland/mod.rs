@@ -22,10 +22,14 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
     zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
 };
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
@@ -221,6 +225,15 @@ pub struct WaylandState {
     pub decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     pub toplevel_decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     pub use_csd: bool,
+    pub csd_height: u32,
+    pub csd_corner_radius: u32,
+    pub shadow_spec: crate::window::csd::CsdShadowSpec,
+    pub window_state: crate::window::csd::CsdWindowState,
+    pub applied_window_geometry: Option<(i32, i32, i32, i32)>,
+    pub applied_input_region: Option<Option<(i32, i32, i32, i32)>>,
+    pub shadow_gen: u64,
+    pub last_shadow_key: Option<(u32, u32, bool, u32, crate::window::csd::CsdShadowSpec, ShadowMargin)>,
+    pub buffer_shadow_gen: std::collections::HashMap<wayland_client::backend::ObjectId, u64>,
     pub pointer_enter_serial: u32,
     pub pointer_button_serial: u32,
     pub pointer: Option<wl_pointer::WlPointer>,
@@ -238,6 +251,18 @@ pub struct WaylandState {
     pub frame_callback_sent_at: Option<Instant>,
     pub width: u32,
     pub height: u32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub scale_factor: f64,
+    pub has_fractional_scale_event: bool,
+    pub fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    pub fractional_scale_mgr_global_name: Option<u32>,
+    pub fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    pub viewporter: Option<wp_viewporter::WpViewporter>,
+    pub viewporter_global_name: Option<u32>,
+    pub viewport: Option<wp_viewport::WpViewport>,
+    pub applied_viewport_dest: Option<(i32, i32)>,
+    pub applied_buffer_scale: i32,
     pub opacity: f32,
     pub applied_opaque_region: Option<(u32, u32, bool)>,
     pub configured: bool,
@@ -295,7 +320,211 @@ pub struct WaylandState {
     pub disconnected: bool,
 }
 
-pub const CSD_TITLE_BAR_HEIGHT: u32 = 38;
+/// Transparent drop-shadow margin (in pixels) added around floating CSD Wayland surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct ShadowMargin {
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub left: u32,
+}
+
+impl ShadowMargin {
+    pub const NONE: Self = Self {
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
+    };
+
+    #[inline]
+    pub fn is_zero(self) -> bool {
+        self.top == 0 && self.right == 0 && self.bottom == 0 && self.left == 0
+    }
+}
+
+#[inline]
+pub fn logical_to_phys_pointer(
+    surface_x: f64,
+    surface_y: f64,
+    logical_margin: ShadowMargin,
+    scale_factor: f64,
+) -> (f64, f64) {
+    let lx = surface_x - logical_margin.left as f64;
+    let ly = surface_y - logical_margin.top as f64;
+    (lx * scale_factor, ly * scale_factor)
+}
+
+#[inline]
+pub fn phys_to_logical_menu(
+    phys_x: i32,
+    phys_y: i32,
+    logical_margin: ShadowMargin,
+    scale_factor: f64,
+) -> (i32, i32) {
+    let s = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let lx = (phys_x as f64 / s).round() as i32 + logical_margin.left as i32;
+    let ly = (phys_y as f64 / s).round() as i32 + logical_margin.top as i32;
+    (lx, ly)
+}
+
+/// Computes signed distance from `(px, py)` to a rectangle with rounded top corners
+/// and square bottom corners. Negative = inside, positive = outside.
+#[inline]
+fn signed_dist_rounded_top_rect(
+    px: f32,
+    py: f32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+) -> f32 {
+    let r = radius.max(0.0).min(rw * 0.5).min(rh * 0.5);
+    // Top corners are rounded; bottom corners are square.
+    if py < ry + r {
+        let qx = if px < rx + r {
+            (rx + r) - px
+        } else if px > rx + rw - r {
+            px - (rx + rw - r)
+        } else {
+            0.0
+        };
+        let qy = (ry + r) - py;
+        if qx > 0.0 {
+            qx.hypot(qy) - r
+        } else {
+            qy - r
+        }
+    } else {
+        let dx = if px < rx {
+            rx - px
+        } else if px > rx + rw {
+            px - (rx + rw)
+        } else {
+            0.0
+        };
+        let dy = if py > ry + rh { py - (ry + rh) } else { 0.0 };
+        if dx > 0.0 || dy > 0.0 {
+            dx.hypot(dy)
+        } else {
+            -(px - rx).min(rx + rw - px).min(py - ry).min(ry + rh - py)
+        }
+    }
+}
+
+/// Computes premultiplied ARGB black shadow pixel for a given outer distance and layer spec.
+#[inline]
+fn shadow_pixel(dist: f32, layer: crate::window::csd::CsdShadowLayer) -> u32 {
+    let peak_alpha = layer.peak_alpha as f32;
+    let blur = (layer.blur_tenths as f32 / 10.0).max(1.0);
+    let rim_alpha = layer.rim_alpha as f32;
+    let eff_d = dist - layer.spread.max(0) as f32;
+    let a = if eff_d <= 0.0 {
+        peak_alpha
+    } else if eff_d <= 1.0 {
+        let t = eff_d / blur;
+        (peak_alpha * (-3.2 * t * t).exp()).max(rim_alpha)
+    } else if eff_d < blur * 1.4 {
+        let t = eff_d / blur;
+        peak_alpha * (-3.2 * t * t).exp()
+    } else {
+        0.0
+    };
+    let a_u8 = a.round().clamp(0.0, 255.0) as u32;
+    a_u8 << 24
+}
+
+/// Porter-Duff `SRC OVER DST` for premultiplied ARGB8888 pixels.
+#[inline]
+fn composite_premul_over(src: u32, dst: u32) -> u32 {
+    let sa = (src >> 24) & 0xFF;
+    if sa == 0xFF {
+        return src;
+    }
+    if sa == 0 {
+        return dst;
+    }
+    let inv_sa = 255 - sa;
+    let da = (dst >> 24) & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let sr = (src >> 16) & 0xFF;
+    let sg = (src >> 8) & 0xFF;
+    let sb = src & 0xFF;
+    let out_a = (sa + (da * inv_sa + 127) / 255).min(255);
+    let out_r = (sr + (dr * inv_sa + 127) / 255).min(255);
+    let out_g = (sg + (dg * inv_sa + 127) / 255).min(255);
+    let out_b = (sb + (db * inv_sa + 127) / 255).min(255);
+    (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+}
+
+/// Renders the soft CSD drop shadow into the margin and behind top rounded corners
+/// of a Wayland ARGB8888 SHM buffer.
+fn render_shadow_ring(
+    dest: &mut [u32],
+    buf_w: u32,
+    buf_h: u32,
+    win_w: u32,
+    win_h: u32,
+    margin: ShadowMargin,
+    corner_radius: f32,
+    layer: crate::window::csd::CsdShadowLayer,
+) {
+    let stride = buf_w as usize;
+    let rx = margin.left as f32;
+    let ry = margin.top as f32;
+    let rw = win_w as f32;
+    let rh = win_h as f32;
+    let offset_x = layer.offset_x as f32;
+    let offset_y = layer.offset_y as f32;
+
+    let top_end = margin
+        .top
+        .saturating_add(corner_radius.max(0.0).ceil() as u32)
+        .min(buf_h);
+    let bot_start = margin.top.saturating_add(win_h).min(buf_h);
+    let left_end = margin.left.min(buf_w);
+    let right_start = margin.left.saturating_add(win_w).min(buf_w);
+
+    for by in 0..buf_h {
+        let row_off = by as usize * stride;
+        let py = by as f32 + 0.5 - offset_y;
+        let in_full_row = by < top_end || by >= bot_start;
+        if in_full_row {
+            for bx in 0..buf_w {
+                let px = bx as f32 + 0.5 - offset_x;
+                let dist = signed_dist_rounded_top_rect(px, py, rx, ry, rw, rh, corner_radius);
+                let idx = row_off + bx as usize;
+                if idx < dest.len() {
+                    dest[idx] = shadow_pixel(dist, layer);
+                }
+            }
+        } else {
+            for bx in 0..left_end {
+                let px = bx as f32 + 0.5 - offset_x;
+                let dist = signed_dist_rounded_top_rect(px, py, rx, ry, rw, rh, corner_radius);
+                let idx = row_off + bx as usize;
+                if idx < dest.len() {
+                    dest[idx] = shadow_pixel(dist, layer);
+                }
+            }
+            for bx in right_start..buf_w {
+                let px = bx as f32 + 0.5 - offset_x;
+                let dist = signed_dist_rounded_top_rect(px, py, rx, ry, rw, rh, corner_radius);
+                let idx = row_off + bx as usize;
+                if idx < dest.len() {
+                    dest[idx] = shadow_pixel(dist, layer);
+                }
+            }
+        }
+    }
+}
 
 impl WaylandState {
     pub fn new(width: u32, height: u32) -> Self {
@@ -315,6 +544,15 @@ impl WaylandState {
             decoration_manager: None,
             toplevel_decoration: None,
             use_csd: true,
+            csd_height: crate::window::csd::CsdMetrics::default().height,
+            csd_corner_radius: 8,
+            shadow_spec: crate::window::csd::CsdShadowSpec::default_mint(),
+            window_state: crate::window::csd::CsdWindowState::empty(),
+            applied_window_geometry: None,
+            applied_input_region: None,
+            shadow_gen: 1,
+            last_shadow_key: None,
+            buffer_shadow_gen: std::collections::HashMap::new(),
             pointer_enter_serial: 0,
             pointer_button_serial: 0,
             pointer: None,
@@ -335,6 +573,18 @@ impl WaylandState {
             frame_callback_sent_at: None,
             width: width.max(1),
             height: height.max(1),
+            logical_width: width.max(1),
+            logical_height: height.max(1),
+            scale_factor: 1.0,
+            has_fractional_scale_event: false,
+            fractional_scale_manager: None,
+            fractional_scale_mgr_global_name: None,
+            fractional_scale: None,
+            viewporter: None,
+            viewporter_global_name: None,
+            viewport: None,
+            applied_viewport_dest: None,
+            applied_buffer_scale: 1,
             opacity: 1.0,
             applied_opaque_region: None,
             configured: false,
@@ -418,6 +668,12 @@ impl WaylandWindow {
             .ok_or("Wayland compositor not found")?;
         let wm_base = state.wm_base.clone().ok_or("XDG WM Base not found")?;
         let surface = compositor.create_surface(&qh, ());
+        if let Some(fs_mgr) = &state.fractional_scale_manager {
+            state.fractional_scale = Some(fs_mgr.get_fractional_scale(&surface, &qh, ()));
+        }
+        if let Some(vp) = &state.viewporter {
+            state.viewport = Some(vp.get_viewport(&surface, &qh, ()));
+        }
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
 
@@ -562,6 +818,18 @@ impl Drop for WaylandWindow {
                 seat.release();
             }
         }
+        if let Some(fs) = self.state.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(fs_mgr) = self.state.fractional_scale_manager.take() {
+            fs_mgr.destroy();
+        }
+        if let Some(viewport) = self.state.viewport.take() {
+            viewport.destroy();
+        }
+        if let Some(vp) = self.state.viewporter.take() {
+            vp.destroy();
+        }
         if let Some(dec) = self.state.toplevel_decoration.take() {
             dec.destroy();
         }
@@ -635,13 +903,21 @@ impl WaylandWindow {
     }
 
     pub fn show_window_menu(&self, x: i32, y: i32) {
+        if self.state.pointer_button_serial == 0 {
+            return;
+        }
         if let (Some(toplevel), Some(seat)) = (&self.state.xdg_toplevel, &self.state.seat) {
-            toplevel.show_window_menu(seat, self.state.pointer_button_serial, x, y);
+            let m_log = self.state.logical_shadow_margin();
+            let (lx, ly) = phys_to_logical_menu(x, y, m_log, self.state.scale_factor);
+            toplevel.show_window_menu(seat, self.state.pointer_button_serial, lx, ly);
             let _ = self.conn.flush();
         }
     }
 
     pub fn start_interactive_resize(&self, edge: WindowResizeEdge) {
+        if self.state.pointer_button_serial == 0 {
+            return;
+        }
         if let (Some(toplevel), Some(seat)) = (&self.state.xdg_toplevel, &self.state.seat) {
             let wayland_edge = match edge {
                 WindowResizeEdge::Top => xdg_toplevel::ResizeEdge::Top,
@@ -663,19 +939,52 @@ impl WaylandWindow {
 
     #[inline]
     pub fn uses_csd(&self) -> bool {
-        self.state.use_csd
+        self.state.use_csd && !self.state.window_state.is_fullscreen()
     }
 
     #[inline]
     pub fn csd_title_bar_height(&self) -> u32 {
-        if self.state.use_csd {
-            CSD_TITLE_BAR_HEIGHT
+        if self.state.use_csd && !self.state.window_state.is_fullscreen() {
+            self.state.csd_height
         } else {
             0
         }
     }
 
+    #[inline]
+    pub fn set_csd_height(&mut self, height: u32) {
+        self.state.csd_height = height;
+    }
+
+    #[inline]
+    pub fn set_csd_corner_radius(&mut self, radius: u32) {
+        self.state.csd_corner_radius = radius;
+    }
+
+    #[inline]
+    pub fn set_csd_shadow_spec(&mut self, spec: crate::window::csd::CsdShadowSpec) {
+        self.state.shadow_spec = spec;
+    }
+
+    #[inline]
+    pub fn csd_window_state(&self) -> crate::window::csd::CsdWindowState {
+        self.state.window_state
+    }
+
+    #[inline]
+    pub fn is_fullscreen(&self) -> bool {
+        self.state.window_state.is_fullscreen()
+    }
+
+    #[inline]
+    pub fn scale_factor(&self) -> f64 {
+        self.state.scale_factor
+    }
+
     pub fn start_interactive_move(&self) {
+        if self.state.pointer_button_serial == 0 {
+            return;
+        }
         if let (Some(toplevel), Some(seat)) = (&self.state.xdg_toplevel, &self.state.seat) {
             toplevel._move(seat, self.state.pointer_button_serial);
             let _ = self.conn.flush();
@@ -725,6 +1034,39 @@ impl WaylandWindow {
 
         let width = self.state.width;
         let height = self.state.height;
+        let margin = self.state.effective_shadow_margin();
+        let buf_w = width.saturating_add(margin.left).saturating_add(margin.right);
+        let buf_h = height.saturating_add(margin.top).saturating_add(margin.bottom);
+        let shadow_focused = self
+            .state
+            .window_state
+            .contains(crate::window::csd::CsdWindowState::ACTIVATED);
+
+        let shadow_key = (
+            width,
+            height,
+            shadow_focused,
+            self.state.csd_corner_radius,
+            self.state.shadow_spec,
+            margin,
+        );
+        if self.state.last_shadow_key != Some(shadow_key) {
+            let dims_changed = self
+                .state
+                .last_shadow_key
+                .is_some_and(|(pw, ph, _, _, _, pm)| pw != width || ph != height || pm != margin);
+            if dims_changed {
+                self.state.buffer_shadow_gen.clear();
+            }
+            self.state.last_shadow_key = Some(shadow_key);
+            self.state.shadow_gen = self.state.shadow_gen.wrapping_add(1).max(1);
+        }
+        let scaled_shadow = self.state.shadow_spec.scaled(self.state.scale_factor);
+        let shadow_layer = if shadow_focused {
+            scaled_shadow.focused
+        } else {
+            scaled_shadow.unfocused
+        };
 
         let effective_damage = match self.state.deferred_damage.take() {
             Some(prev) => prev.union(rect),
@@ -743,12 +1085,23 @@ impl WaylandWindow {
             return;
         };
 
+        let buffer_damage = if margin.is_zero() {
+            effective_damage
+        } else {
+            crate::window::DamageRect {
+                x: effective_damage.x.saturating_add(margin.left),
+                y: effective_damage.y.saturating_add(margin.top),
+                width: effective_damage.width,
+                height: effective_damage.height,
+            }
+        };
+
         let acquired = self.state.buffer_pool.acquire_with_copy_rect(
             shm,
             &self.qh,
-            width,
-            height,
-            effective_damage,
+            buf_w,
+            buf_h,
+            buffer_damage,
         );
 
         let Some((buf, copy_rect)) = acquired else {
@@ -756,8 +1109,8 @@ impl WaylandWindow {
             self.state.deferred_damage = Some(effective_damage);
             log::debug!(
                 "Wayland SHM buffers exhausted; deferring frame for ({}, {})",
-                width,
-                height
+                buf_w,
+                buf_h
             );
             return;
         };
@@ -766,11 +1119,11 @@ impl WaylandWindow {
         let buffer_id = buf.buffer.id();
         let wl_buf_clone = buf.buffer.clone();
 
-        let dest_stride = width as usize;
+        let dest_stride = buf_w as usize;
         let dest = buf.pixels_mut();
-        let mut submitted_damage = effective_damage;
+        let mut submitted_damage = buffer_damage;
 
-        if src_stride == dest_stride {
+        if margin.is_zero() && src_stride == dest_stride {
             let (copy_y, copy_h) = match copy_rect {
                 Some(cr) => {
                     let y = cr.y.min(height);
@@ -788,23 +1141,125 @@ impl WaylandWindow {
                 dest[start_px..end_px].copy_from_slice(&src_pixels[start_px..end_px]);
             }
 
-            if self.state.sync_opaque_region(&self.qh) {
-                // Opaque region update commits atomically with this frame.
+            let _ = self.state.sync_opaque_region(&self.qh);
+            let _ = self.state.sync_window_geometry_and_input(&self.qh);
+            self.state.commit_surface_damage(
+                &self.qh,
+                &wl_buf_clone,
+                0,
+                damaged_y as i32,
+                width as i32,
+                damaged_h as i32,
+            );
+        } else if !margin.is_zero() {
+            let needs_shadow = copy_rect.is_none()
+                || self.state.buffer_shadow_gen.get(&buffer_id) != Some(&self.state.shadow_gen);
+            let corner_r = self.state.csd_corner_radius as f32;
+            if needs_shadow {
+                render_shadow_ring(
+                    dest,
+                    buf_w,
+                    buf_h,
+                    width,
+                    height,
+                    margin,
+                    corner_r,
+                    shadow_layer,
+                );
+                self.state
+                    .buffer_shadow_gen
+                    .insert(buffer_id.clone(), self.state.shadow_gen);
             }
 
-            if let Some(surface) = &self.state.surface {
-                let cb = surface.frame(&self.qh, ());
-                self.state.frame_callback = Some(cb);
-                self.state.frame_callback_pending = true;
-                self.state.frame_callback_sent_at = Some(Instant::now());
-                surface.attach(Some(&wl_buf_clone), 0, 0);
-                if surface.version() >= 4 {
-                    surface.damage_buffer(0, damaged_y as i32, width as i32, damaged_h as i32);
-                } else {
-                    surface.damage(0, damaged_y as i32, width as i32, damaged_h as i32);
+            let (win_y_start, win_y_end) = if needs_shadow {
+                (0u32, height)
+            } else if let Some(cr) = copy_rect {
+                let y0 = cr.y.saturating_sub(margin.top).min(height);
+                let y1 = cr
+                    .y
+                    .saturating_add(cr.height)
+                    .saturating_sub(margin.top)
+                    .min(height);
+                (y0, y1)
+            } else {
+                (0u32, height)
+            };
+
+            let copy_w = src_stride.min(width as usize);
+            let corner_rows = self.state.csd_corner_radius.min(height);
+            let corner_px = self.state.csd_corner_radius.min(copy_w as u32) as usize;
+
+            for row in win_y_start..win_y_end {
+                let src_start = row as usize * src_stride;
+                let dst_start = row
+                    .saturating_add(margin.top) as usize
+                    * dest_stride
+                    + margin.left as usize;
+                if src_start + copy_w > src_pixels.len() || dst_start + copy_w > dest.len() {
+                    continue;
                 }
-                surface.commit();
+                if row < corner_rows {
+                    // Porter-Duff SRC OVER DST composite top rounded-corner rows over the shadow
+                    // ring so anti-aliased edge pixels blend cleanly without light halos.
+                    for x in 0..copy_w {
+                        let px = src_pixels[src_start + x];
+                        if x < corner_px || x >= copy_w.saturating_sub(corner_px) {
+                            let alpha = (px >> 24) & 0xFF;
+                            if alpha == 0xFF {
+                                dest[dst_start + x] = px;
+                            } else {
+                                let bg = if !needs_shadow {
+                                    let sx = (margin.left as usize + x) as f32 + 0.5
+                                        - shadow_layer.offset_x as f32;
+                                    let sy = row.saturating_add(margin.top) as f32 + 0.5
+                                        - shadow_layer.offset_y as f32;
+                                    let d = signed_dist_rounded_top_rect(
+                                        sx,
+                                        sy,
+                                        margin.left as f32,
+                                        margin.top as f32,
+                                        width as f32,
+                                        height as f32,
+                                        corner_r,
+                                    );
+                                    shadow_pixel(d, shadow_layer)
+                                } else {
+                                    dest[dst_start + x]
+                                };
+                                dest[dst_start + x] = composite_premul_over(px, bg);
+                            }
+                        } else {
+                            dest[dst_start + x] = px;
+                        }
+                    }
+                } else {
+                    dest[dst_start..dst_start + copy_w]
+                        .copy_from_slice(&src_pixels[src_start..src_start + copy_w]);
+                }
             }
+
+            let _ = self.state.sync_opaque_region(&self.qh);
+            let _ = self.state.sync_window_geometry_and_input(&self.qh);
+
+            let (dmg_x, dmg_y, dmg_w, dmg_h) = if needs_shadow {
+                submitted_damage = crate::window::DamageRect {
+                    x: 0,
+                    y: 0,
+                    width: buf_w,
+                    height: buf_h,
+                };
+                (0i32, 0i32, buf_w as i32, buf_h as i32)
+            } else {
+                (
+                    margin.left as i32,
+                    margin.top.saturating_add(damaged_y) as i32,
+                    width as i32,
+                    damaged_h as i32,
+                )
+            };
+
+            self.state
+                .commit_surface_damage(&self.qh, &wl_buf_clone, dmg_x, dmg_y, dmg_w, dmg_h);
         } else {
             // Source stride does not match destination surface stride.
             // Copy row-by-row with bounds clipping so pixels never shear diagonally!
@@ -825,20 +1280,15 @@ impl WaylandWindow {
             };
 
             let _ = self.state.sync_opaque_region(&self.qh);
-
-            if let Some(surface) = &self.state.surface {
-                let cb = surface.frame(&self.qh, ());
-                self.state.frame_callback = Some(cb);
-                self.state.frame_callback_pending = true;
-                self.state.frame_callback_sent_at = Some(Instant::now());
-                surface.attach(Some(&wl_buf_clone), 0, 0);
-                if surface.version() >= 4 {
-                    surface.damage_buffer(0, 0, width as i32, height as i32);
-                } else {
-                    surface.damage(0, 0, width as i32, height as i32);
-                }
-                surface.commit();
-            }
+            let _ = self.state.sync_window_geometry_and_input(&self.qh);
+            self.state.commit_surface_damage(
+                &self.qh,
+                &wl_buf_clone,
+                0,
+                0,
+                width as i32,
+                height as i32,
+            );
         }
 
         self.state
@@ -1147,10 +1597,39 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     state.cursor_shape_manager = Some(mgr);
                     state.last_applied_cursor = None;
                 }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_mgr_global_name = Some(name);
+                    state.fractional_scale_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_viewporter" => {
+                    state.viewporter_global_name = Some(name);
+                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
-                if state.seat_global_name == Some(name) {
+                if state.fractional_scale_mgr_global_name == Some(name) {
+                    state.fractional_scale_mgr_global_name = None;
+                    if let Some(fs) = state.fractional_scale.take() {
+                        fs.destroy();
+                    }
+                    if let Some(mgr) = state.fractional_scale_manager.take() {
+                        mgr.destroy();
+                    }
+                    state.has_fractional_scale_event = false;
+                } else if state.viewporter_global_name == Some(name) {
+                    state.viewporter_global_name = None;
+                    if let Some(vp) = state.viewport.take() {
+                        vp.destroy();
+                    }
+                    if let Some(mgr) = state.viewporter.take() {
+                        mgr.destroy();
+                    }
+                    state.applied_viewport_dest = None;
+                    let int_s = state.scale_factor.round().clamp(1.0, 4.0);
+                    state.apply_scale_factor(int_s);
+                } else if state.seat_global_name == Some(name) {
                     state.seat_global_name = None;
                     state.active_repeat = None;
                     state.pointer_inside = false;
@@ -1300,9 +1779,69 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for WaylandState {
 
 impl Dispatch<wl_surface::WlSurface, ()> for WaylandState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_surface::WlSurface,
-        _: wl_surface::Event,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event
+            && !state.has_fractional_scale_event
+            && factor >= 1
+        {
+            state.apply_scale_factor(factor as f64);
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        _: wp_fractional_scale_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && scale > 0
+        {
+            state.has_fractional_scale_event = true;
+            state.apply_scale_factor(scale as f64 / 120.0);
+        }
+    }
+}
+
+impl Dispatch<wp_viewporter::WpViewporter, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wp_viewporter::WpViewporter,
+        _: wp_viewporter::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_viewport::WpViewport, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wp_viewport::WpViewport,
+        _: wp_viewport::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
@@ -1396,10 +1935,12 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for WaylandState {
             state.configured = true;
             if was_configured
                 && !state.has_deferred_frame
-                && !state
-                    .events
-                    .iter()
-                    .any(|e| matches!(e, PlatformEvent::Resized { .. }))
+                && !state.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        PlatformEvent::Resized { .. } | PlatformEvent::RedrawRequested
+                    )
+                })
                 && let Some(wl_surface) = &state.surface
             {
                 wl_surface.commit();
@@ -1423,17 +1964,51 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
                 height,
                 states,
             } => {
-                let w = if width > 0 { width as u32 } else { state.width };
-                let h = if height > 0 {
+                let lw = if width > 0 {
+                    width as u32
+                } else {
+                    state.logical_width
+                };
+                let lh = if height > 0 {
                     height as u32
                 } else {
-                    state.height
+                    state.logical_height
                 };
-                state.is_maximized = states.chunks_exact(4).any(|c| {
-                    u32::from_ne_bytes(c.try_into().unwrap_or([0; 4]))
-                        == xdg_toplevel::State::Maximized as u32
-                });
-                if w != state.width || h != state.height {
+                state.logical_width = lw;
+                state.logical_height = lh;
+                let (w, h) = if state.viewport.is_some() {
+                    (
+                        ((lw as f64 * state.scale_factor).round() as u32).max(1),
+                        ((lh as f64 * state.scale_factor).round() as u32).max(1),
+                    )
+                } else {
+                    let int_s = state.scale_factor.round().clamp(1.0, 4.0) as u32;
+                    (lw.saturating_mul(int_s).max(1), lh.saturating_mul(int_s).max(1))
+                };
+                let mut next_state = crate::window::csd::CsdWindowState::empty();
+                for c in states.chunks_exact(4) {
+                    let s = u32::from_ne_bytes(c.try_into().unwrap_or([0; 4]));
+                    if s == xdg_toplevel::State::Maximized as u32 {
+                        next_state |= crate::window::csd::CsdWindowState::MAXIMIZED;
+                    } else if s == xdg_toplevel::State::Fullscreen as u32 {
+                        next_state |= crate::window::csd::CsdWindowState::FULLSCREEN;
+                    } else if s == xdg_toplevel::State::Activated as u32 {
+                        next_state |= crate::window::csd::CsdWindowState::ACTIVATED;
+                    } else if s == xdg_toplevel::State::TiledLeft as u32 {
+                        next_state |= crate::window::csd::CsdWindowState::TILED_LEFT;
+                    } else if s == xdg_toplevel::State::TiledRight as u32 {
+                        next_state |= crate::window::csd::CsdWindowState::TILED_RIGHT;
+                    } else if s == xdg_toplevel::State::TiledTop as u32 {
+                        next_state |= crate::window::csd::CsdWindowState::TILED_TOP;
+                    } else if s == xdg_toplevel::State::TiledBottom as u32 {
+                        next_state |= crate::window::csd::CsdWindowState::TILED_BOTTOM;
+                    }
+                }
+                let prev_state = state.window_state;
+                state.window_state = next_state;
+                state.is_maximized = next_state.is_maximized();
+                let size_changed = w != state.width || h != state.height;
+                if size_changed {
                     state.width = w;
                     state.height = h;
                     if let Some(PlatformEvent::Resized { width, height }) = state.events.back_mut()
@@ -1446,6 +2021,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WaylandState {
                             height: h,
                         });
                     }
+                } else if state.window_state != prev_state {
+                    state.events.push_back(PlatformEvent::RedrawRequested);
                 }
             }
             xdg_toplevel::Event::Close => {
@@ -1537,9 +2114,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 ..
             } => {
                 state.pointer_enter_serial = serial;
+                let m_log = state.logical_shadow_margin();
+                let (lx, ly) = logical_to_phys_pointer(surface_x, surface_y, m_log, state.scale_factor);
                 state.pointer_inside = true;
-                state.mouse_x = surface_x;
-                state.mouse_y = surface_y;
+                state.mouse_x = lx;
+                state.mouse_y = ly;
                 state.last_applied_cursor = None;
                 if state.cursor_visible {
                     state.apply_current_cursor(serial);
@@ -1547,13 +2126,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                     state.hide_current_cursor(serial);
                 }
                 if let Some(PlatformEvent::CursorMoved { x, y }) = state.events.back_mut() {
-                    *x = surface_x;
-                    *y = surface_y;
+                    *x = lx;
+                    *y = ly;
                 } else {
-                    state.events.push_back(PlatformEvent::CursorMoved {
-                        x: surface_x,
-                        y: surface_y,
-                    });
+                    state.events.push_back(PlatformEvent::CursorMoved { x: lx, y: ly });
                 }
             }
             wl_pointer::Event::Leave { .. } => {
@@ -1561,22 +2137,22 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                 state.last_applied_cursor = None;
                 state.scroll_state.reset();
                 state.scroll_accumulator_y = 0.0;
+                state.events.push_back(PlatformEvent::PointerLeft);
             }
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
                 ..
             } => {
-                state.mouse_x = surface_x;
-                state.mouse_y = surface_y;
+                let m_log = state.logical_shadow_margin();
+                let (lx, ly) = logical_to_phys_pointer(surface_x, surface_y, m_log, state.scale_factor);
+                state.mouse_x = lx;
+                state.mouse_y = ly;
                 if let Some(PlatformEvent::CursorMoved { x, y }) = state.events.back_mut() {
-                    *x = surface_x;
-                    *y = surface_y;
+                    *x = lx;
+                    *y = ly;
                 } else {
-                    state.events.push_back(PlatformEvent::CursorMoved {
-                        x: surface_x,
-                        y: surface_y,
-                    });
+                    state.events.push_back(PlatformEvent::CursorMoved { x: lx, y: ly });
                 }
             }
             wl_pointer::Event::Button {
@@ -1913,14 +2489,234 @@ impl WaylandState {
         }
     }
 
-    /// Updates `wl_surface.set_opaque_region` only when dimensions, opacity, or decoration mode change.
-    /// Returns `true` if a new opaque region state was sent to the compositor.
+    fn commit_surface_damage(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        wl_buf: &wl_buffer::WlBuffer,
+        dmg_x: i32,
+        dmg_y: i32,
+        dmg_w: i32,
+        dmg_h: i32,
+    ) {
+        let Some(surface) = &self.surface else {
+            return;
+        };
+        let cb = surface.frame(qh, ());
+        self.frame_callback = Some(cb);
+        self.frame_callback_pending = true;
+        self.frame_callback_sent_at = Some(Instant::now());
+        surface.attach(Some(wl_buf), 0, 0);
+        if surface.version() >= 4 {
+            surface.damage_buffer(dmg_x, dmg_y, dmg_w, dmg_h);
+        } else {
+            let s = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+                self.scale_factor
+            } else {
+                1.0
+            };
+            let lx = (dmg_x as f64 / s).floor() as i32;
+            let ly = (dmg_y as f64 / s).floor() as i32;
+            let rx = ((dmg_x.saturating_add(dmg_w)) as f64 / s).ceil() as i32;
+            let ry = ((dmg_y.saturating_add(dmg_h)) as f64 / s).ceil() as i32;
+            surface.damage(lx, ly, (rx - lx).max(1), (ry - ly).max(1));
+        }
+        surface.commit();
+    }
+
+    fn apply_scale_factor(&mut self, next_scale: f64) {
+        let raw_clamped = if next_scale.is_finite() {
+            next_scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        // Without wp_viewporter, Wayland requires buffer dimensions to be exact multiples of
+        // integer buffer_scale; fractional values would trigger wl_surface::error::invalid_size.
+        let clamped = if self.viewport.is_some() {
+            raw_clamped
+        } else {
+            raw_clamped.round().clamp(1.0, 4.0)
+        };
+        if (self.scale_factor - clamped).abs() < 1e-3 {
+            return;
+        }
+        self.scale_factor = clamped;
+        let (phys_w, phys_h) = if self.viewport.is_some() {
+            (
+                ((self.logical_width as f64 * clamped).round() as u32).max(1),
+                ((self.logical_height as f64 * clamped).round() as u32).max(1),
+            )
+        } else {
+            let int_s = clamped as u32;
+            (
+                self.logical_width.saturating_mul(int_s).max(1),
+                self.logical_height.saturating_mul(int_s).max(1),
+            )
+        };
+        self.width = phys_w;
+        self.height = phys_h;
+        self.applied_viewport_dest = None;
+        self.applied_window_geometry = None;
+        self.applied_input_region = None;
+        self.applied_opaque_region = None;
+        self.buffer_shadow_gen.clear();
+        self.shadow_gen = self.shadow_gen.wrapping_add(1).max(1);
+        self.events.push_back(PlatformEvent::ScaleFactorChanged {
+            scale_factor: clamped,
+        });
+        self.events.push_back(PlatformEvent::Resized {
+            width: phys_w,
+            height: phys_h,
+        });
+    }
+
+    #[inline]
+    fn logical_shadow_margin(&self) -> ShadowMargin {
+        if self.use_csd
+            && self.window_state.show_drop_shadow()
+            && self.logical_width > 0
+            && self.logical_height > 0
+        {
+            ShadowMargin {
+                top: self.shadow_spec.top,
+                right: self.shadow_spec.right,
+                bottom: self.shadow_spec.bottom,
+                left: self.shadow_spec.left,
+            }
+        } else {
+            ShadowMargin::NONE
+        }
+    }
+
+    #[inline]
+    fn effective_shadow_margin(&self) -> ShadowMargin {
+        let log = self.logical_shadow_margin();
+        if log.is_zero() || (self.scale_factor - 1.0).abs() < 1e-3 {
+            return log;
+        }
+        if self.viewport.is_none() {
+            let int_s = self.scale_factor.round().clamp(1.0, 4.0) as u32;
+            return ShadowMargin {
+                top: log.top.saturating_mul(int_s),
+                right: log.right.saturating_mul(int_s),
+                bottom: log.bottom.saturating_mul(int_s),
+                left: log.left.saturating_mul(int_s),
+            };
+        }
+        let scaled = self.shadow_spec.scaled(self.scale_factor);
+        ShadowMargin {
+            top: scaled.top,
+            right: scaled.right,
+            bottom: scaled.bottom,
+            left: scaled.left,
+        }
+    }
+
+    /// Synchronizes `wp_viewport` / `wl_surface.set_buffer_scale`,
+    /// `xdg_surface.set_window_geometry`, and `wl_surface.set_input_region`
+    /// in **logical** coordinates so compositors place, snap, and hit-test correctly
+    /// at both `1.0x` and fractional/integer HiDPI scales.
+    fn sync_window_geometry_and_input(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let mut changed = false;
+        let log_margin = self.logical_shadow_margin();
+        let clamp_i32 = |v: u32| v.min(i32::MAX as u32) as i32;
+        let log_buf_w = clamp_i32(
+            self.logical_width
+                .saturating_add(log_margin.left)
+                .saturating_add(log_margin.right)
+                .max(1),
+        );
+        let log_buf_h = clamp_i32(
+            self.logical_height
+                .saturating_add(log_margin.top)
+                .saturating_add(log_margin.bottom)
+                .max(1),
+        );
+
+        if let Some(viewport) = &self.viewport {
+            if self.applied_buffer_scale != 1
+                && let Some(surface) = &self.surface
+            {
+                surface.set_buffer_scale(1);
+                self.applied_buffer_scale = 1;
+                changed = true;
+            }
+            if self.applied_viewport_dest != Some((log_buf_w, log_buf_h)) {
+                viewport.set_destination(log_buf_w, log_buf_h);
+                self.applied_viewport_dest = Some((log_buf_w, log_buf_h));
+                changed = true;
+            }
+        } else {
+            let int_scale = self.scale_factor.round().clamp(1.0, 4.0) as i32;
+            if self.applied_buffer_scale != int_scale
+                && let Some(surface) = &self.surface
+            {
+                surface.set_buffer_scale(int_scale);
+                self.applied_buffer_scale = int_scale;
+                changed = true;
+            }
+        }
+
+        let geom = (
+            clamp_i32(log_margin.left),
+            clamp_i32(log_margin.top),
+            clamp_i32(self.logical_width.max(1)),
+            clamp_i32(self.logical_height.max(1)),
+        );
+        if self.applied_window_geometry != Some(geom)
+            && let Some(xdg_surface) = &self.xdg_surface
+        {
+            xdg_surface.set_window_geometry(geom.0, geom.1, geom.2, geom.3);
+            self.applied_window_geometry = Some(geom);
+            changed = true;
+        }
+
+        let input_rect = if log_margin.is_zero() {
+            None
+        } else {
+            const RESIZE_PAD: i32 = 4;
+            let ml = clamp_i32(log_margin.left);
+            let mt = clamp_i32(log_margin.top);
+            let mr = clamp_i32(log_margin.right);
+            let mb = clamp_i32(log_margin.bottom);
+            let ix = (ml - RESIZE_PAD).max(0);
+            let iy = (mt - RESIZE_PAD).max(0);
+            let iw = clamp_i32(self.logical_width)
+                .saturating_add(ml - ix)
+                .saturating_add(RESIZE_PAD.min(mr));
+            let ih = clamp_i32(self.logical_height)
+                .saturating_add(mt - iy)
+                .saturating_add(RESIZE_PAD.min(mb));
+            Some((ix, iy, iw, ih))
+        };
+        if self.applied_input_region != Some(input_rect)
+            && let Some(surface) = &self.surface
+        {
+            if let Some((ix, iy, iw, ih)) = input_rect {
+                if let Some(compositor) = &self.compositor {
+                    let region = compositor.create_region(qh, ());
+                    region.add(ix, iy, iw, ih);
+                    surface.set_input_region(Some(&region));
+                    region.destroy();
+                }
+            } else {
+                surface.set_input_region(None);
+            }
+            self.applied_input_region = Some(input_rect);
+            changed = true;
+        }
+
+        changed
+    }
+
+    /// Updates `wl_surface.set_opaque_region` in surface-local (logical) coordinates
+    /// only when dimensions, opacity, or decoration mode change.
     fn sync_opaque_region(&mut self, qh: &QueueHandle<Self>) -> bool {
         let Some(surface) = &self.surface else {
             return false;
         };
-        let is_opaque = self.opacity >= 1.0 && !self.use_csd && self.width > 0 && self.height > 0;
-        let next = (self.width, self.height, is_opaque);
+        let is_opaque =
+            self.opacity >= 1.0 && !self.use_csd && self.logical_width > 0 && self.logical_height > 0;
+        let next = (self.logical_width, self.logical_height, is_opaque);
         if self.applied_opaque_region == Some(next) {
             return false;
         }
@@ -1929,7 +2725,12 @@ impl WaylandState {
                 return false;
             };
             let region = compositor.create_region(qh, ());
-            region.add(0, 0, self.width as i32, self.height as i32);
+            region.add(
+                0,
+                0,
+                self.logical_width.min(i32::MAX as u32) as i32,
+                self.logical_height.min(i32::MAX as u32) as i32,
+            );
             surface.set_opaque_region(Some(&region));
             region.destroy();
         } else {
@@ -2115,8 +2916,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
             } => {
                 state.reset_dnd_offer();
                 state.dnd_enter_serial = serial;
-                state.dnd_x = x;
-                state.dnd_y = y;
+                let m_log = state.logical_shadow_margin();
+                let (dx, dy) = logical_to_phys_pointer(x, y, m_log, state.scale_factor);
+                state.dnd_x = dx;
+                state.dnd_y = dy;
                 if let Some(dnd_offer) = id {
                     if state.pending_offer.as_ref() == Some(&dnd_offer) {
                         state.pending_offer = None;
@@ -2127,8 +2930,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandState {
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
-                state.dnd_x = x;
-                state.dnd_y = y;
+                let m_log = state.logical_shadow_margin();
+                let (dx, dy) = logical_to_phys_pointer(x, y, m_log, state.scale_factor);
+                state.dnd_x = dx;
+                state.dnd_y = dy;
                 state.update_dnd_offer_acceptance();
             }
             wl_data_device::Event::Leave => {
@@ -2625,6 +3430,173 @@ mod tests {
         match wheel_events[0] {
             PlatformEvent::MouseWheel { delta_y } => assert_eq!(delta_y, -1.0),
             ref other => panic!("expected MouseWheel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_csd_drop_shadow_ring_and_states() {
+        use crate::window::csd::CsdWindowState;
+        assert!(CsdWindowState::ACTIVATED.show_drop_shadow());
+        assert!(CsdWindowState::empty().show_drop_shadow());
+        assert!(!CsdWindowState::MAXIMIZED.show_drop_shadow());
+        assert!(!CsdWindowState::FULLSCREEN.show_drop_shadow());
+        assert!(!CsdWindowState::TILED_LEFT.show_drop_shadow());
+        assert!(!CsdWindowState::TILED_RIGHT.show_drop_shadow());
+
+        let spec = crate::window::csd::CsdShadowSpec::default_mint();
+        let m = ShadowMargin {
+            top: spec.top,
+            right: spec.right,
+            bottom: spec.bottom,
+            left: spec.left,
+        };
+        let (win_w, win_h) = (100u32, 80u32);
+        let (buf_w, buf_h) = (win_w + m.left + m.right, win_h + m.top + m.bottom);
+
+        let mut focused_buf = vec![0u32; (buf_w * buf_h) as usize];
+        render_shadow_ring(
+            &mut focused_buf,
+            buf_w,
+            buf_h,
+            win_w,
+            win_h,
+            m,
+            8.0,
+            spec.focused,
+        );
+
+        let mut unfocused_buf = vec![0u32; (buf_w * buf_h) as usize];
+        render_shadow_ring(
+            &mut unfocused_buf,
+            buf_w,
+            buf_h,
+            win_w,
+            win_h,
+            m,
+            8.0,
+            spec.unfocused,
+        );
+
+        // Pixels must be premultiplied pure black (RGB == 0)
+        assert!(focused_buf.iter().all(|&p| (p & 0x00FFFFFF) == 0));
+
+        // Signed distance directly above the top edge must be positive (outside the window)
+        assert!(
+            signed_dist_rounded_top_rect(
+                m.left as f32 + win_w as f32 * 0.5,
+                0.5,
+                m.left as f32,
+                m.top as f32,
+                win_w as f32,
+                win_h as f32,
+                8.0
+            ) > 0.0
+        );
+
+        // Top margin outer center (by = 0) must fade completely to 0 (no dark top block!)
+        let top_outer_idx = (m.left + win_w / 2) as usize;
+        assert_eq!((focused_buf[top_outer_idx] >> 24) & 0xFF, 0);
+
+        // 1px above top edge must be lighter than 1px below bottom edge (offset_y > 0)
+        let top_edge_idx = ((m.top - 1) * buf_w + m.left + win_w / 2) as usize;
+        let a_top_edge = (focused_buf[top_edge_idx] >> 24) & 0xFF;
+
+        // Shadow directly below window bottom center is subtle (<= 64) and stronger when focused
+        let bot_idx = ((m.top + win_h + 1) * buf_w + m.left + win_w / 2) as usize;
+        let a_focused = (focused_buf[bot_idx] >> 24) & 0xFF;
+        let a_unfocused = (unfocused_buf[bot_idx] >> 24) & 0xFF;
+        assert!(a_focused <= 64, "shadow too heavy: focused={a_focused}");
+        assert!(a_focused > a_unfocused, "focused={a_focused}, unfocused={a_unfocused}");
+        assert!(a_unfocused > 0);
+        assert!(
+            a_top_edge < a_focused,
+            "top edge ({a_top_edge}) must be lighter than bottom edge ({a_focused})"
+        );
+
+        // All 4 far outer corner pixels fade smoothly to 0 (no clipping edge)
+        assert_eq!((focused_buf[0] >> 24) & 0xFF, 0);
+        assert_eq!((focused_buf[(buf_w - 1) as usize] >> 24) & 0xFF, 0);
+        assert_eq!((focused_buf[(buf_h - 1) as usize * buf_w as usize] >> 24) & 0xFF, 0);
+
+        // Positive offset_x must produce stronger shadow alpha on the right than on the left
+        let mut shifted_layer = spec.focused;
+        shifted_layer.offset_x = 4;
+        let shifted_spec =
+            crate::window::csd::CsdShadowSpec::from_layers(shifted_layer, spec.unfocused, None);
+        let sm = ShadowMargin {
+            top: shifted_spec.top,
+            right: shifted_spec.right,
+            bottom: shifted_spec.bottom,
+            left: shifted_spec.left,
+        };
+        let (sbw, sbh) = (win_w + sm.left + sm.right, win_h + sm.top + sm.bottom);
+        let mut shifted_buf = vec![0u32; (sbw * sbh) as usize];
+        render_shadow_ring(
+            &mut shifted_buf,
+            sbw,
+            sbh,
+            win_w,
+            win_h,
+            sm,
+            8.0,
+            shifted_layer,
+        );
+        let mid_y = sm.top + win_h / 2;
+        let left_a = (shifted_buf[(mid_y * sbw + sm.left - 2) as usize] >> 24) & 0xFF;
+        let right_a = (shifted_buf[(mid_y * sbw + sm.left + win_w + 1) as usize] >> 24) & 0xFF;
+        assert!(
+            right_a > left_a,
+            "positive offset_x must make right shadow ({right_a}) stronger than left ({left_a})"
+        );
+        assert_eq!((focused_buf[(buf_h * buf_w - 1) as usize] >> 24) & 0xFF, 0);
+    }
+
+    #[test]
+    fn test_corner_compositing_and_spread_and_fractional_guard() {
+        // Porter-Duff SRC OVER DST preserves underlying shadow alpha behind translucent edge
+        let shadow_dst = 60u32 << 24;
+        let aa_edge = (128u32 << 24) | (128u32 << 16) | (128u32 << 8) | 128u32;
+        let out = composite_premul_over(aa_edge, shadow_dst);
+        assert!(((out >> 24) & 0xFF) > 128, "composited alpha must include shadow behind edge");
+
+        // Spread pushes solid peak_alpha further outward
+        let mut layer = crate::window::csd::CsdShadowSpec::default_mint().focused;
+        let no_spread = (shadow_pixel(2.0, layer) >> 24) & 0xFF;
+        layer.spread = 3;
+        let with_spread = (shadow_pixel(2.0, layer) >> 24) & 0xFF;
+        assert_eq!(with_spread, layer.peak_alpha as u32);
+        assert!(with_spread >= no_spread);
+
+        // Interior top edge distance must be negative and bounded by py - ry
+        let d = signed_dist_rounded_top_rect(50.0, 10.0, 0.0, 0.0, 100.0, 80.0, 8.0);
+        assert!((d - (-10.0)).abs() < 1e-4, "expected -10.0, got {d}");
+
+        // Without wp_viewporter, fractional scale rounds to integer so buffer dims stay divisible
+        let mut state = WaylandState::new(800, 600);
+        assert!(state.viewport.is_none());
+        state.apply_scale_factor(1.5);
+        assert_eq!(state.scale_factor, 2.0);
+        assert_eq!(state.width, 1600);
+        assert_eq!(state.height, 1200);
+        assert_eq!(state.width % 2, 0);
+        assert_eq!(state.height % 2, 0);
+    }
+
+    #[test]
+    fn test_hidpi_pointer_and_menu_roundtrip() {
+        let m_log = ShadowMargin {
+            top: 10,
+            right: 12,
+            bottom: 14,
+            left: 12,
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let (px, py) = logical_to_phys_pointer(112.0, 60.0, m_log, scale);
+            assert!((px - 100.0 * scale).abs() < 1e-4);
+            assert!((py - 50.0 * scale).abs() < 1e-4);
+            let (mx, my) = phys_to_logical_menu(px.round() as i32, py.round() as i32, m_log, scale);
+            assert_eq!(mx, 112);
+            assert_eq!(my, 60);
         }
     }
 }

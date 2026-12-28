@@ -106,6 +106,14 @@ pub struct WindowDecorationsConfig {
     #[serde(default)]
     pub theme: Option<String>,
     #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub button_size: Option<u32>,
+    #[serde(default)]
+    pub corner_radius: Option<u32>,
+    #[serde(default)]
     pub bg: Option<String>,
     #[serde(default)]
     pub fg: Option<String>,
@@ -490,12 +498,12 @@ pub struct Config {
 
 impl Config {
     pub fn decorations_config(&self) -> Option<WindowDecorationsConfig> {
-        if let Some(ref d) = self.window.decorations {
-            let mut cfg = d.clone();
-            if cfg.theme.is_none() && self.window.csd_theme.is_some() {
-                cfg.theme = self.window.csd_theme.clone();
+        let cfg = if let Some(ref d) = self.window.decorations {
+            let mut c = d.clone();
+            if c.theme.is_none() && self.window.csd_theme.is_some() {
+                c.theme = self.window.csd_theme.clone();
             }
-            Some(cfg)
+            Some(c)
         } else if let Some(ref t) = self.window.csd_theme {
             Some(WindowDecorationsConfig {
                 theme: Some(t.clone()),
@@ -508,7 +516,28 @@ impl Config {
             })
         } else {
             None
+        };
+        if let Some(ref c) = cfg
+            && let Some(ref style) = c.style
+        {
+            let norm = style.trim().to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "" | "auto"
+                    | "cinnamon"
+                    | "mint"
+                    | "metacity"
+                    | "adwaita"
+                    | "gnome"
+                    | "breeze"
+                    | "kde"
+            ) {
+                log::warn!(
+                    "Unknown window.decorations.style '{style}'; falling back to auto detection"
+                );
+            }
         }
+        cfg
     }
 
     pub fn opacity(&self) -> f32 {

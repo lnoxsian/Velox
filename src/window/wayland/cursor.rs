@@ -18,6 +18,10 @@ pub fn cursor_icon_to_shape(icon: CursorIcon) -> Shape {
         CursorIcon::Pointer => Shape::Pointer,
         CursorIcon::ColResize => Shape::ColResize,
         CursorIcon::RowResize => Shape::RowResize,
+        CursorIcon::NwResize => Shape::NwResize,
+        CursorIcon::NeResize => Shape::NeResize,
+        CursorIcon::SwResize => Shape::SwResize,
+        CursorIcon::SeResize => Shape::SeResize,
     }
 }
 
@@ -82,6 +86,10 @@ impl WaylandCursorManager {
                 "v_double_arrow",
                 "split_v",
             ],
+            CursorIcon::NwResize => &["nw-resize", "top_left_corner", "nwse-resize"],
+            CursorIcon::NeResize => &["ne-resize", "top_right_corner", "nesw-resize"],
+            CursorIcon::SwResize => &["sw-resize", "bottom_left_corner", "nesw-resize"],
+            CursorIcon::SeResize => &["se-resize", "bottom_right_corner", "nwse-resize"],
         };
 
         let loaded = load_cursor_image(&theme_name, aliases, target_size)
@@ -460,6 +468,46 @@ fn create_fallback_cursor(icon: CursorIcon) -> CursorImageData {
                 pixels,
             }
         }
+        CursorIcon::NwResize
+        | CursorIcon::NeResize
+        | CursorIcon::SwResize
+        | CursorIcon::SeResize => {
+            let main_diag = matches!(icon, CursorIcon::NwResize | CursorIcon::SeResize);
+            for i in -6..=6 {
+                let x = 12 + i;
+                let y = if main_diag { 12 + i } else { 12 - i };
+                put(x - 1, y, black);
+                put(x + 1, y, black);
+                put(x, y - 1, black);
+                put(x, y + 1, black);
+                put(x, y, white);
+            }
+            let (ax, ay) = if main_diag { (6, 6) } else { (18, 6) };
+            let (bx, by) = if main_diag { (18, 18) } else { (6, 18) };
+            let dx_sign = if main_diag { 1 } else { -1 };
+            // Black outline first, then crisp white arrowhead core (matching ColResize/RowResize).
+            for step in 0..=4 {
+                for (ox, oy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    put(ax + dx_sign * step + ox, ay + oy, black);
+                    put(ax + ox, ay + step + oy, black);
+                    put(bx - dx_sign * step + ox, by + oy, black);
+                    put(bx + ox, by - step + oy, black);
+                }
+            }
+            for step in 0..=4 {
+                put(ax + dx_sign * step, ay, white);
+                put(ax, ay + step, white);
+                put(bx - dx_sign * step, by, white);
+                put(bx, by - step, white);
+            }
+            CursorImageData {
+                width: size,
+                height: size,
+                hotspot_x: 12,
+                hotspot_y: 12,
+                pixels,
+            }
+        }
     }
 }
 
@@ -475,6 +523,10 @@ mod tests {
             CursorIcon::Pointer,
             CursorIcon::ColResize,
             CursorIcon::RowResize,
+            CursorIcon::NwResize,
+            CursorIcon::NeResize,
+            CursorIcon::SwResize,
+            CursorIcon::SeResize,
         ] {
             let cursor = create_fallback_cursor(icon);
             assert_eq!(cursor.width, 24);
@@ -587,6 +639,22 @@ mod tests {
         assert_eq!(
             cursor_icon_to_shape(CursorIcon::RowResize),
             Shape::RowResize
+        );
+        assert_eq!(
+            cursor_icon_to_shape(CursorIcon::NwResize),
+            Shape::NwResize
+        );
+        assert_eq!(
+            cursor_icon_to_shape(CursorIcon::NeResize),
+            Shape::NeResize
+        );
+        assert_eq!(
+            cursor_icon_to_shape(CursorIcon::SwResize),
+            Shape::SwResize
+        );
+        assert_eq!(
+            cursor_icon_to_shape(CursorIcon::SeResize),
+            Shape::SeResize
         );
     }
 }

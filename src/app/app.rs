@@ -603,8 +603,8 @@ pub struct WindowState {
     pub selection_autoscroll_last_tick: Option<std::time::Instant>,
     pub selection_autoscroll_accum: f64,
     pub last_click_instant: Option<std::time::Instant>,
-    pub last_click_pos: (usize, usize),
-    pub last_click_pane_id: Option<PaneId>,
+    pub last_click_target: Option<ClickTarget>,
+    pub last_click_px: (f64, f64),
     pub click_count: u8,
     pub last_mouse_cell: (usize, usize),
     pub last_mouse_pane_id: Option<PaneId>,
@@ -642,8 +642,11 @@ pub struct WindowState {
     pub last_separator_drag_sync: Option<std::time::Instant>,
     pub csd_button_layout: crate::window::csd::CsdButtonLayout,
     pub csd_palette: crate::window::csd::CsdPalette,
+    pub csd_metrics: crate::window::csd::CsdMetrics,
     pub hovered_csd_button: Option<crate::window::csd::CsdButtonType>,
     pub pressed_csd_button: Option<crate::window::csd::CsdButtonType>,
+    pub double_click_timeout_ms: u128,
+    pub last_csd_theme_poll: std::time::Instant,
     pub resize_state: ResizeState,
     pub search: crate::screen::search::SearchState,
     pub confirm_exit_dialog: Option<ConfirmExitDialog>,
@@ -653,6 +656,20 @@ pub struct WindowState {
     pub last_bell_notify_at: Option<std::time::Instant>,
     pub last_osc_notify_at: Option<std::time::Instant>,
 }
+
+/// Typed target for double/triple-click disambiguation (eliminates magic sentinels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickTarget {
+    TitleBar,
+    TabBarEmpty,
+    Pane {
+        pane_id: PaneId,
+        col: usize,
+        row: usize,
+    },
+}
+
+const CSD_THEME_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 static ACTIVE_BELL_SOUND_THREADS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -800,6 +817,9 @@ impl WindowState {
             config.decorations_config().as_ref(),
             &renderer.palette,
         );
+        let csd_metrics = crate::window::csd::CsdMetrics::resolve(
+            config.decorations_config().as_ref(),
+        );
         let now = std::time::Instant::now();
         WindowState {
             window_id: 1,
@@ -830,8 +850,8 @@ impl WindowState {
             selection_autoscroll_last_tick: None,
             selection_autoscroll_accum: 0.0,
             last_click_instant: None,
-            last_click_pos: (0, 0),
-            last_click_pane_id: None,
+            last_click_target: None,
+            last_click_px: (0.0, 0.0),
             click_count: 0,
             last_mouse_cell: (0, 0),
             last_mouse_pane_id: None,
@@ -869,8 +889,11 @@ impl WindowState {
             last_separator_drag_sync: None,
             csd_button_layout: crate::window::csd::CsdButtonLayout::default(),
             csd_palette,
+            csd_metrics,
             hovered_csd_button: None,
             pressed_csd_button: None,
+            double_click_timeout_ms: 400,
+            last_csd_theme_poll: std::time::Instant::now(),
             resize_state: ResizeState {
                 last_applied_width: 800,
                 last_applied_height: 600,
@@ -2567,16 +2590,28 @@ impl WindowState {
         }
 
         if csd_height > 0 {
-            let is_max = self.window.is_maximized();
-            let csd_redrawn = self.renderer.render_csd_title_bar(
+            let mut win_state = self.window.csd_window_state();
+            if self.is_focused {
+                win_state |= crate::window::csd::CsdWindowState::ACTIVATED;
+            } else {
+                win_state.remove(crate::window::csd::CsdWindowState::ACTIVATED);
+            }
+            if self.window.is_maximized() {
+                win_state |= crate::window::csd::CsdWindowState::MAXIMIZED;
+            }
+            let metrics = crate::window::csd::CsdMetrics {
+                height: csd_height,
+                ..self.csd_metrics
+            };
+            let csd_redrawn = self.renderer.render_csd_title_bar_with_metrics(
                 &self.current_title,
-                csd_height,
                 self.is_focused,
-                is_max,
+                win_state,
                 self.hovered_csd_button,
                 self.pressed_csd_button,
                 &self.csd_button_layout,
                 &self.csd_palette,
+                &metrics,
             );
             if csd_redrawn {
                 final_damage = Some(crate::window::DamageRect {
@@ -2587,12 +2622,15 @@ impl WindowState {
                 });
             }
 
-            // Continuously maintain 1px window border for unmaximized windows so pane damage
+            // Continuously maintain 1px window border on un-snapped edges so pane damage
             // (e.g. typing at shell prompt or scrolling) never cuts out or makes borders transparent.
-            if !is_max {
-                let border_color = 0xFF000000 | (self.csd_palette.border & 0x00FFFFFF);
-                self.renderer.render_csd_window_borders(border_color);
-            }
+            let border_color = if self.is_focused {
+                self.csd_palette.border
+            } else {
+                self.csd_palette.inactive_border
+            };
+            self.renderer
+                .render_csd_window_borders_for_state(0xFF000000 | (border_color & 0x00FFFFFF), win_state);
         }
 
         if let Some(ref banner) = self.banner {
@@ -2644,26 +2682,84 @@ impl WindowState {
         }
     }
 
-    /// Checks if the desktop theme (dark/light mode) or button layout changed,
+    /// Applies updated scaled CSD metrics to both `WindowState` and the platform window.
+    fn apply_csd_metrics(&mut self, metrics: crate::window::csd::CsdMetrics) -> bool {
+        if self.csd_metrics == metrics {
+            return false;
+        }
+        let height_changed = self.csd_metrics.height != metrics.height;
+        self.csd_metrics = metrics;
+        self.window.set_csd_height(metrics.height);
+        self.window.set_csd_corner_radius(metrics.corner_radius);
+        height_changed
+    }
+
+    /// Checks if the desktop theme (dark/light mode), metrics, or button layout changed,
     /// updating `csd_palette` and marking damage for an immediate redraw if so.
     pub fn update_csd_theme_if_changed(&mut self) -> bool {
+        self.last_csd_theme_poll = std::time::Instant::now();
+        let dec_cfg = self.config.decorations_config();
         let new_palette = crate::window::csd::CsdPalette::resolve(
-            self.config.decorations_config().as_ref(),
+            dec_cfg.as_ref(),
             &self.renderer.palette,
         );
         let new_layout = crate::window::csd::CsdButtonLayout::detect_system();
+        let dpi_scale = self.window.scale_factor();
+        let new_metrics = crate::window::csd::CsdMetrics::resolve(dec_cfg.as_ref()).scaled(dpi_scale);
 
         let mut changed = false;
+        let mut height_changed = false;
         if self.csd_palette != new_palette {
             self.csd_palette = new_palette;
+            self.window.set_csd_shadow_spec(new_palette.shadow);
             changed = true;
         }
         if self.csd_button_layout != new_layout {
             self.csd_button_layout = new_layout;
             changed = true;
         }
+        if self.csd_metrics != new_metrics {
+            height_changed = self.apply_csd_metrics(new_metrics);
+            changed = true;
+        }
+        self.double_click_timeout_ms =
+            crate::window::desktop::detect_double_click_timeout_ms() as u128;
+
+        if self.window.uses_csd() {
+            let text_scale = crate::window::desktop::detect_text_scaling_factor() * dpi_scale as f32;
+            let next_key = crate::window::desktop::detect_titlebar_font()
+                .map(|s| s.cache_key(text_scale));
+            let cur_key = self
+                .renderer
+                .csd_title_font
+                .as_ref()
+                .map(|f| f.cache_key().clone());
+            if cur_key != next_key {
+                self.renderer.csd_title_font =
+                    crate::renderer::title_font::CsdTitleFont::from_system_with_dpi(
+                        dpi_scale as f32,
+                    );
+                changed = true;
+            }
+            let scale_milli = (dpi_scale * 1000.0).round() as u32;
+            let next_wm_theme = crate::window::desktop::detect_wm_theme_name();
+            let cur_icon_key = self
+                .renderer
+                .csd_icons
+                .as_ref()
+                .map(|i| (i.theme.as_str(), i.scale_milli));
+            if cur_icon_key != next_wm_theme.as_deref().map(|t| (t, scale_milli)) {
+                self.renderer.csd_icons = next_wm_theme
+                    .as_deref()
+                    .and_then(|t| crate::window::csd_icons::CsdIconSet::load_scaled(t, dpi_scale));
+                changed = true;
+            }
+        }
 
         if changed {
+            if height_changed {
+                self.sync_active_tab_layout();
+            }
             self.renderer.prev_csd_hash = 0;
             self.renderer.damage.mark_all();
             self.needs_redraw = true;
@@ -2729,7 +2825,15 @@ impl WindowState {
                 new_config.decorations_config().as_ref(),
                 &self.renderer.palette,
             );
+            self.window.set_csd_shadow_spec(self.csd_palette.shadow);
+            let new_metrics =
+                crate::window::csd::CsdMetrics::resolve(new_config.decorations_config().as_ref())
+                    .scaled(self.window.scale_factor());
+            let csd_height_changed = self.apply_csd_metrics(new_metrics);
             self.renderer.prev_csd_hash = 0;
+            if csd_height_changed {
+                self.sync_active_tab_layout();
+            }
         }
 
         // 4. Font, Typography, Padding & Terminal Grid Sizing
@@ -2771,6 +2875,7 @@ impl WindowState {
             self.current_font_size = font_size;
             self.base_cell_width = self.renderer.glyph_cache.cell_width;
             self.base_cell_height = self.renderer.glyph_cache.cell_height;
+            self.renderer.prev_csd_hash = 0;
 
             for tab in &mut self.tabs {
                 tab.font_size = font_size;
@@ -3095,6 +3200,16 @@ impl App {
         let base_cell_width = assets.metrics.cell_width;
         let base_cell_height = assets.metrics.cell_height;
 
+        let init_scale = window.scale_factor();
+        let csd_metrics = if window.uses_csd() {
+            let m = crate::window::csd::CsdMetrics::resolve(config.decorations_config().as_ref())
+                .scaled(init_scale);
+            window.set_csd_height(m.height);
+            window.set_csd_corner_radius(m.corner_radius);
+            m
+        } else {
+            crate::window::csd::CsdMetrics::default()
+        };
         let csd_h = window.csd_title_bar_height() as f32;
         let tab_bar = TabBar::from_config(&config);
         let tab_bar_h = if tab_bar.is_visible(1) {
@@ -3151,7 +3266,7 @@ impl App {
         }
         crate::diagnostics::StartupProfiler::mark("pty_spawned");
 
-        let (renderer, theme) = crate::renderer::backend::create_renderer_from_assets(
+        let (mut renderer, theme) = crate::renderer::backend::create_renderer_from_assets(
             assets,
             win_width,
             win_height,
@@ -3178,13 +3293,16 @@ impl App {
 
         // Skip expensive desktop CSD/GTK detection on X11 or server-side-decorated windows.
         let (csd_palette, csd_button_layout) = if csd_h > 0.0 {
-            (
-                crate::window::csd::CsdPalette::resolve(
-                    config.decorations_config().as_ref(),
-                    &renderer.palette,
-                ),
-                crate::window::csd::CsdButtonLayout::detect_system(),
-            )
+            if (init_scale - 1.0).abs() >= 1e-3 {
+                renderer.set_dpi_scale(init_scale);
+            }
+            renderer.sync_csd_assets(init_scale);
+            let pal = crate::window::csd::CsdPalette::resolve(
+                config.decorations_config().as_ref(),
+                &renderer.palette,
+            );
+            window.set_csd_shadow_spec(pal.shadow);
+            (pal, crate::window::csd::CsdButtonLayout::detect_system())
         } else {
             (
                 crate::window::csd::CsdPalette::default(),
@@ -3229,8 +3347,8 @@ impl App {
             selection_autoscroll_last_tick: None,
             selection_autoscroll_accum: 0.0,
             last_click_instant: None,
-            last_click_pos: (0, 0),
-            last_click_pane_id: None,
+            last_click_target: None,
+            last_click_px: (0.0, 0.0),
             click_count: 0,
             last_mouse_cell: (0, 0),
             last_mouse_pane_id: None,
@@ -3272,8 +3390,12 @@ impl App {
             last_separator_drag_sync: None,
             csd_button_layout,
             csd_palette,
+            csd_metrics,
             hovered_csd_button: None,
             pressed_csd_button: None,
+            double_click_timeout_ms: crate::window::desktop::detect_double_click_timeout_ms()
+                as u128,
+            last_csd_theme_poll: std::time::Instant::now(),
             resize_state: ResizeState {
                 last_applied_width: win_width,
                 last_applied_height: win_height,
@@ -4036,6 +4158,8 @@ impl App {
                                 ws.selection_autoscroll_accum = 0.0;
                                 ws.dragging_separator = None;
                                 ws.dragging_tab = None;
+                                ws.hovered_csd_button = None;
+                                ws.pressed_csd_button = None;
                                 ws.cursor_blink_on = true;
                                 ws.release_memory();
                             } else {
@@ -4054,6 +4178,28 @@ impl App {
                             }
                             ws.content_dirty = true;
                             ws.tab_bar_dirty = true;
+                            ws.needs_redraw = true;
+                        }
+                        PlatformEvent::ScaleFactorChanged { scale_factor } => {
+                            let prev_scale = ws.renderer.dpi_scale;
+                            ws.renderer.set_dpi_scale(scale_factor);
+                            if ws.window.uses_csd() {
+                                let scaled = crate::window::csd::CsdMetrics::resolve(
+                                    ws.config.decorations_config().as_ref(),
+                                )
+                                .scaled(scale_factor);
+                                let _ = ws.apply_csd_metrics(scaled);
+                                // set_dpi_scale already synced CSD assets if dpi_scale changed and assets existed.
+                                if (prev_scale - scale_factor).abs() < 1e-3
+                                    || (ws.renderer.csd_title_font.is_none()
+                                        && ws.renderer.csd_icons.is_none())
+                                {
+                                    ws.renderer.sync_csd_assets(scale_factor);
+                                }
+                            }
+                            ws.sync_active_tab_layout();
+                            ws.tab_bar_dirty = true;
+                            ws.content_dirty = true;
                             ws.needs_redraw = true;
                         }
                         PlatformEvent::Resized { width, height } => {
@@ -4078,6 +4224,13 @@ impl App {
                         }
                         PlatformEvent::CursorMoved { x, y } => {
                             ws.handle_cursor_moved((x, y), self.modifiers);
+                        }
+                        PlatformEvent::PointerLeft => {
+                            let cleared_hover = ws.hovered_csd_button.take().is_some();
+                            let cleared_press = ws.pressed_csd_button.take().is_some();
+                            if cleared_hover || cleared_press {
+                                ws.needs_redraw = true;
+                            }
                         }
                         PlatformEvent::MouseWheel { delta_y } => {
                             ws.handle_mouse_wheel(delta_y, self.modifiers);
@@ -4179,9 +4332,14 @@ impl App {
 
             for ws in self.windows.values_mut() {
                 if ws.window.csd_title_bar_height() > 0 {
-                    ws.update_csd_theme_if_changed();
-                    let theme_wake = now + std::time::Duration::from_millis(500);
-                    min_next_wake = Some(min_next_wake.map_or(theme_wake, |t| t.min(theme_wake)));
+                    let elapsed = now.duration_since(ws.last_csd_theme_poll);
+                    let next_wake = if elapsed >= CSD_THEME_POLL_INTERVAL {
+                        ws.update_csd_theme_if_changed();
+                        now + CSD_THEME_POLL_INTERVAL
+                    } else {
+                        ws.last_csd_theme_poll + CSD_THEME_POLL_INTERVAL
+                    };
+                    min_next_wake = Some(min_next_wake.map_or(next_wake, |t| t.min(next_wake)));
                 }
 
                 let mut should_prune = false;

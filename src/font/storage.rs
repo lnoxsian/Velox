@@ -88,8 +88,25 @@ impl MmapFont {
         storage: Arc<FontStorage>,
         index: u32,
     ) -> Result<Self, ab_glyph::InvalidFont> {
+        Self::try_from_storage_with_variation(storage, index, None)
+    }
+
+    /// Loads a font face from `FontStorage`, optionally setting the OpenType `wght`
+    /// variable-font axis (e.g. `500.0` for Medium).
+    pub fn try_from_storage_with_variation(
+        storage: Arc<FontStorage>,
+        index: u32,
+        weight: Option<f32>,
+    ) -> Result<Self, ab_glyph::InvalidFont> {
         let slice = storage.as_bytes();
-        let font_ref = FontRef::try_from_slice_and_index(slice, index)?;
+        #[allow(unused_mut)]
+        let mut font_ref = FontRef::try_from_slice_and_index(slice, index)?;
+        if let Some(wght) = weight {
+            use ab_glyph::VariableFont;
+            if !font_ref.set_variation(b"wght", wght) {
+                log::debug!("Font face {index} did not apply variable 'wght' axis value {wght}");
+            }
+        }
         let font_ref_static: FontRef<'static> = unsafe { std::mem::transmute(font_ref) };
         Ok(Self {
             _storage: storage,

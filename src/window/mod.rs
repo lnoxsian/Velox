@@ -1,4 +1,5 @@
 pub mod csd;
+pub mod csd_icons;
 pub mod desktop;
 pub mod event;
 pub mod wayland;
@@ -371,6 +372,51 @@ impl PlatformWindow {
         match self {
             Self::X11(_) | Self::Dummy { .. } => 0,
             Self::Wayland(w) => w.csd_title_bar_height(),
+        }
+    }
+
+    #[inline]
+    pub fn set_csd_height(&mut self, height: u32) {
+        if let Self::Wayland(w) = self {
+            w.set_csd_height(height);
+        }
+    }
+
+    #[inline]
+    pub fn set_csd_corner_radius(&mut self, radius: u32) {
+        if let Self::Wayland(w) = self {
+            w.set_csd_corner_radius(radius);
+        }
+    }
+
+    #[inline]
+    pub fn set_csd_shadow_spec(&mut self, spec: crate::window::csd::CsdShadowSpec) {
+        if let Self::Wayland(w) = self {
+            w.set_csd_shadow_spec(spec);
+        }
+    }
+
+    #[inline]
+    pub fn csd_window_state(&self) -> crate::window::csd::CsdWindowState {
+        match self {
+            Self::X11(_) | Self::Dummy { .. } => crate::window::csd::CsdWindowState::empty(),
+            Self::Wayland(w) => w.csd_window_state(),
+        }
+    }
+
+    #[inline]
+    pub fn is_fullscreen(&self) -> bool {
+        match self {
+            Self::X11(_) | Self::Dummy { .. } => false,
+            Self::Wayland(w) => w.is_fullscreen(),
+        }
+    }
+
+    #[inline]
+    pub fn scale_factor(&self) -> f64 {
+        match self {
+            Self::X11(_) | Self::Dummy { .. } => 1.0,
+            Self::Wayland(w) => w.scale_factor(),
         }
     }
 

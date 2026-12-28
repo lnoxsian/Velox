@@ -562,44 +562,60 @@ impl WindowState {
         }
 
         if self.window.uses_csd() && !self.is_mouse_down {
-            let win_size = self.window.inner_size();
-            let border_thickness = 5.0f32;
-            if let Some(edge) = crate::window::csd::detect_resize_edge(
-                self.mouse_x as f32,
-                self.mouse_y as f32,
-                win_size.width,
-                win_size.height,
-                border_thickness,
-            ) {
-                let cursor = match edge {
-                    crate::window::WindowResizeEdge::Left
-                    | crate::window::WindowResizeEdge::Right => {
-                        crate::window::event::CursorIcon::ColResize
-                    }
-                    crate::window::WindowResizeEdge::Top
-                    | crate::window::WindowResizeEdge::Bottom => {
-                        crate::window::event::CursorIcon::RowResize
-                    }
-                    crate::window::WindowResizeEdge::TopLeft
-                    | crate::window::WindowResizeEdge::BottomRight
-                    | crate::window::WindowResizeEdge::TopRight
-                    | crate::window::WindowResizeEdge::BottomLeft => {
-                        crate::window::event::CursorIcon::Default
-                    }
+            let win_state = self.window.csd_window_state();
+            if !win_state.is_maximized() && !win_state.is_fullscreen() {
+                let win_size = self.window.inner_size();
+                let scale = self.window.scale_factor() as f32;
+                let border_thickness = 5.0f32 * scale;
+                let outer_pad = if win_state.show_drop_shadow() {
+                    4.0f32 * scale
+                } else {
+                    0.0
                 };
-                self.set_cursor_cached(cursor);
-                return;
+                if let Some(edge) = crate::window::csd::detect_resize_edge_with_outer_pad(
+                    self.mouse_x as f32,
+                    self.mouse_y as f32,
+                    win_size.width,
+                    win_size.height,
+                    border_thickness,
+                    outer_pad,
+                ) {
+                    let cursor = match edge {
+                        crate::window::WindowResizeEdge::Left
+                        | crate::window::WindowResizeEdge::Right => {
+                            crate::window::event::CursorIcon::ColResize
+                        }
+                        crate::window::WindowResizeEdge::Top
+                        | crate::window::WindowResizeEdge::Bottom => {
+                            crate::window::event::CursorIcon::RowResize
+                        }
+                        crate::window::WindowResizeEdge::TopLeft => {
+                            crate::window::event::CursorIcon::NwResize
+                        }
+                        crate::window::WindowResizeEdge::TopRight => {
+                            crate::window::event::CursorIcon::NeResize
+                        }
+                        crate::window::WindowResizeEdge::BottomLeft => {
+                            crate::window::event::CursorIcon::SwResize
+                        }
+                        crate::window::WindowResizeEdge::BottomRight => {
+                            crate::window::event::CursorIcon::SeResize
+                        }
+                    };
+                    self.set_cursor_cached(cursor);
+                    return;
+                }
             }
         }
 
         let csd_h = self.window.csd_title_bar_height() as f64;
         if csd_h > 0.0 && self.mouse_y < csd_h {
             let win_w = self.window.width();
-            let hit = self.csd_button_layout.hit_test(
+            let hit = self.csd_button_layout.hit_test_with_metrics(
                 self.mouse_x as f32,
                 self.mouse_y as f32,
                 win_w,
-                csd_h as u32,
+                &self.csd_metrics,
             );
             if hit != self.hovered_csd_button {
                 self.hovered_csd_button = hit;
@@ -1141,61 +1157,84 @@ impl WindowState {
         self.unhide_mouse();
 
         if state == ElementState::Pressed {
+            // Check unmaximized/unfullscreen resize edges BEFORE titlebar hit-testing so the top
+            // border, top corners, and 4px outer Wayland shadow resize pad match hover cursors.
+            if self.window.uses_csd() && button == MouseButton::Left {
+                let win_state = self.window.csd_window_state();
+                if !win_state.is_maximized() && !win_state.is_fullscreen() {
+                    let win_size = self.window.inner_size();
+                    let scale = self.window.scale_factor() as f32;
+                    let border_thickness = 5.0f32 * scale;
+                    let outer_pad = if win_state.show_drop_shadow() {
+                        4.0f32 * scale
+                    } else {
+                        0.0
+                    };
+                    if let Some(edge) = crate::window::csd::detect_resize_edge_with_outer_pad(
+                        self.mouse_x as f32,
+                        self.mouse_y as f32,
+                        win_size.width,
+                        win_size.height,
+                        border_thickness,
+                        outer_pad,
+                    ) {
+                        self.last_click_instant = None;
+                        self.last_click_target = None;
+                        self.window.start_interactive_resize(edge);
+                        return;
+                    }
+                }
+            }
+
             let csd_h = self.window.csd_title_bar_height() as f64;
             if csd_h > 0.0 && self.mouse_y < csd_h {
                 if button == MouseButton::Right {
+                    self.pressed_csd_button = None;
+                    self.last_click_instant = None;
+                    self.last_click_target = None;
                     self.window
                         .show_window_menu(self.mouse_x as i32, self.mouse_y as i32);
                     return;
                 }
                 if button == MouseButton::Left {
                     let win_w = self.window.width();
-                    let hit = self.csd_button_layout.hit_test(
+                    let hit = self.csd_button_layout.hit_test_with_metrics(
                         self.mouse_x as f32,
                         self.mouse_y as f32,
                         win_w,
-                        csd_h as u32,
+                        &self.csd_metrics,
                     );
                     if let Some(btn_type) = hit {
                         self.pressed_csd_button = Some(btn_type);
+                        self.last_click_instant = None;
+                        self.last_click_target = None;
                         self.needs_redraw = true;
                     } else {
                         let now = std::time::Instant::now();
-                        let is_double_click = if let Some(last_time) = self.last_click_instant {
-                            self.last_click_pos == (usize::MAX, usize::MAX)
-                                && self.last_click_pane_id.is_none()
-                                && last_time.elapsed().as_millis() < 400
-                        } else {
-                            false
-                        };
-                        self.last_click_instant = Some(now);
-                        self.last_click_pos = (usize::MAX, usize::MAX);
-                        self.last_click_pane_id = None;
+                        let max_dist = 5.0 * self.window.scale_factor();
+                        let dx = self.mouse_x - self.last_click_px.0;
+                        let dy = self.mouse_y - self.last_click_px.1;
+                        let close_enough = dx * dx + dy * dy <= max_dist * max_dist;
+                        let is_double_click = self.last_click_instant.is_some_and(|last_time| {
+                            self.last_click_target == Some(super::app::ClickTarget::TitleBar)
+                                && close_enough
+                                && last_time.elapsed().as_millis() < self.double_click_timeout_ms
+                        });
 
                         if is_double_click {
+                            self.last_click_instant = None;
+                            self.last_click_target = None;
                             self.window.toggle_maximize();
                             self.needs_redraw = true;
                         } else {
+                            self.last_click_instant = Some(now);
+                            self.last_click_target = Some(super::app::ClickTarget::TitleBar);
+                            self.last_click_px = (self.mouse_x, self.mouse_y);
                             self.window.start_interactive_move();
                         }
                     }
                 }
                 return;
-            }
-
-            if self.window.uses_csd() && button == MouseButton::Left {
-                let win_size = self.window.inner_size();
-                let border_thickness = 5.0f32;
-                if let Some(edge) = crate::window::csd::detect_resize_edge(
-                    self.mouse_x as f32,
-                    self.mouse_y as f32,
-                    win_size.width,
-                    win_size.height,
-                    border_thickness,
-                ) {
-                    self.window.start_interactive_resize(edge);
-                    return;
-                }
             }
 
             if self.confirm_exit_dialog.is_some() {
@@ -1279,18 +1318,21 @@ impl WindowState {
                     TabBarHitResult::EmptyArea => {
                         if button == MouseButton::Left {
                             let now = std::time::Instant::now();
-                            let is_double_click = if let Some(last_time) = self.last_click_instant {
-                                self.last_click_pos == (0, 0)
-                                    && self.last_click_pane_id.is_none()
-                                    && last_time.elapsed().as_millis() < 400
-                            } else {
-                                false
-                            };
-                            self.last_click_instant = Some(now);
-                            self.last_click_pos = (0, 0);
-                            self.last_click_pane_id = None;
+                            let is_double_click =
+                                self.last_click_instant.is_some_and(|last_time| {
+                                    self.last_click_target
+                                        == Some(super::app::ClickTarget::TabBarEmpty)
+                                        && last_time.elapsed().as_millis()
+                                            < self.double_click_timeout_ms
+                                });
                             if is_double_click {
+                                self.last_click_instant = None;
+                                self.last_click_target = None;
                                 self.create_tab(None, None, None, None);
+                            } else {
+                                self.last_click_instant = Some(now);
+                                self.last_click_target = Some(super::app::ClickTarget::TabBarEmpty);
+                                self.last_click_px = (self.mouse_x, self.mouse_y);
                             }
                         }
                     }
@@ -1456,13 +1498,15 @@ impl WindowState {
                     self.reset_selection_autoscroll();
                     if col_idx < grid_width && row_idx < grid_height {
                         let now = std::time::Instant::now();
-                        let is_double_click = if let Some(last_time) = self.last_click_instant {
-                            self.last_click_pane_id == Some(clicked_pane_id)
-                                && self.last_click_pos == (col_idx, row_idx)
-                                && last_time.elapsed().as_millis() < 400
-                        } else {
-                            false
+                        let target = super::app::ClickTarget::Pane {
+                            pane_id: clicked_pane_id,
+                            col: col_idx,
+                            row: row_idx,
                         };
+                        let is_double_click = self.last_click_instant.is_some_and(|last_time| {
+                            self.last_click_target == Some(target)
+                                && last_time.elapsed().as_millis() < self.double_click_timeout_ms
+                        });
 
                         if is_double_click {
                             self.click_count = (self.click_count % 3) + 1;
@@ -1470,8 +1514,7 @@ impl WindowState {
                             self.click_count = 1;
                         }
                         self.last_click_instant = Some(now);
-                        self.last_click_pos = (col_idx, row_idx);
-                        self.last_click_pane_id = Some(clicked_pane_id);
+                        self.last_click_target = Some(target);
                         let click_count = self.click_count;
 
                         let mouse_y = self.mouse_y;
@@ -1535,16 +1578,18 @@ impl WindowState {
             self.is_mouse_down = false;
             self.reset_selection_autoscroll();
 
-            if let Some(pressed_btn) = self.pressed_csd_button.take() {
+            if button == MouseButton::Left
+                && let Some(pressed_btn) = self.pressed_csd_button.take()
+            {
                 self.needs_redraw = true;
                 let csd_h = self.window.csd_title_bar_height() as f64;
                 if csd_h > 0.0 && self.mouse_y < csd_h {
                     let win_w = self.window.width();
-                    let hit = self.csd_button_layout.hit_test(
+                    let hit = self.csd_button_layout.hit_test_with_metrics(
                         self.mouse_x as f32,
                         self.mouse_y as f32,
                         win_w,
-                        csd_h as u32,
+                        &self.csd_metrics,
                     );
                     if hit == Some(pressed_btn) {
                         match pressed_btn {

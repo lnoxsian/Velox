@@ -54,6 +54,11 @@ fn test_desktop_cache_roundtrip_and_invalidation() {
         button_layout: Some(":minimize,maximize,close".to_string()),
         is_dark: Some(true),
         gtk_theme_name: Some("Adwaita-dark".to_string()),
+        wm_theme_name: None,
+        titlebar_font: None,
+        titlebar_font_file: None,
+        text_scaling_factor: None,
+        double_click_ms: None,
         cursor_theme: Some("Adwaita".to_string()),
         cursor_size: Some(24),
     };

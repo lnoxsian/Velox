@@ -86,6 +86,7 @@ pub mod framebuffer;
 pub mod glyph;
 pub mod primitives;
 pub mod raster;
+pub mod title_font;
 
 pub use backend::{RendererInitError, WindowAndRenderer, create_window_and_renderer};
 pub use color::{PackedColor, PrecomputedPalette};
@@ -377,6 +378,13 @@ pub struct CpuRenderer {
     last_target_len: usize,
     pub csd_height: u32,
     pub prev_csd_hash: u64,
+    csd_corner_mask: CornerMask,
+    csd_circle_mask: CircleMask,
+    pub csd_title_font: Option<title_font::CsdTitleFont>,
+    pub csd_icons: Option<crate::window::csd_icons::CsdIconSet>,
+    pub dpi_scale: f64,
+    base_font_scale_multiplier: f32,
+    tab_font_size_base: f32,
     pub active_search_matches: Vec<crate::screen::search::SearchMatch>,
     pub active_search_index: Option<usize>,
     pub scratch_resolved: Vec<ResolvedCell>,
@@ -447,70 +455,80 @@ fn is_column_selected(
     }
 }
 
-// Precomputed 10x10 corner masks for GTK Adwaita 10px radius top window corners.
-// 0: inside (retains title bar bg), 1: 1px border arc, 2: outside (transparent 0x00000000).
-#[rustfmt::skip]
-const CORNER_TL_10PX: [u8; 100] = [
-    2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
-    2, 2, 2, 2, 2, 1, 1, 1, 0, 0,
-    2, 2, 2, 1, 1, 0, 0, 0, 0, 0,
-    2, 2, 1, 1, 0, 0, 0, 0, 0, 0,
-    2, 2, 1, 0, 0, 0, 0, 0, 0, 0,
-    2, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-    2, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-    1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-    1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-#[rustfmt::skip]
-const CORNER_TR_10PX: [u8; 100] = [
-    1, 1, 1, 1, 2, 2, 2, 2, 2, 2,
-    0, 0, 0, 1, 1, 1, 2, 2, 2, 2,
-    0, 0, 0, 0, 0, 0, 1, 1, 2, 2,
-    0, 0, 0, 0, 0, 0, 0, 1, 1, 2,
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 2,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-struct CircleRow {
-    dy: i8,
-    inner: Option<(i8, u8)>,
-    edges: &'static [(i8, u8)],
+/// Dynamically generated corner mask for any CSD top corner radius (`0..=16`).
+/// Values: `0` = inside (title bar bg), `1` = 1px border arc, `2` = outside (transparent `0x00000000`).
+#[derive(Debug, Clone)]
+struct CornerMask {
+    radius: u32,
+    tl: Vec<u8>,
 }
 
-#[rustfmt::skip]
-const CIRCLE_24PX_SCANLINES: [CircleRow; 25] = [
-    CircleRow { dy: -12, inner: None, edges: &[] },
-    CircleRow { dy: -11, inner: Some((0, 1)), edges: &[(-4, 77), (-3, 155), (-2, 210), (-1, 243), (1, 243), (2, 210), (3, 155), (4, 77)] },
-    CircleRow { dy: -10, inner: Some((-4, 9)), edges: &[(-6, 88), (-5, 210), (5, 210), (6, 88)] },
-    CircleRow { dy: -9, inner: Some((-6, 13)), edges: &[(-7, 155), (7, 155)] },
-    CircleRow { dy: -8, inner: Some((-7, 15)), edges: &[(-8, 177), (8, 177)] },
-    CircleRow { dy: -7, inner: Some((-8, 17)), edges: &[(-9, 155), (9, 155)] },
-    CircleRow { dy: -6, inner: Some((-9, 19)), edges: &[(-10, 88), (10, 88)] },
-    CircleRow { dy: -5, inner: Some((-9, 19)), edges: &[(-10, 210), (10, 210)] },
-    CircleRow { dy: -4, inner: Some((-10, 21)), edges: &[(-11, 77), (11, 77)] },
-    CircleRow { dy: -3, inner: Some((-10, 21)), edges: &[(-11, 155), (11, 155)] },
-    CircleRow { dy: -2, inner: Some((-10, 21)), edges: &[(-11, 210), (11, 210)] },
-    CircleRow { dy: -1, inner: Some((-10, 21)), edges: &[(-11, 243), (11, 243)] },
-    CircleRow { dy: 0, inner: Some((-11, 23)), edges: &[] },
-    CircleRow { dy: 1, inner: Some((-10, 21)), edges: &[(-11, 243), (11, 243)] },
-    CircleRow { dy: 2, inner: Some((-10, 21)), edges: &[(-11, 210), (11, 210)] },
-    CircleRow { dy: 3, inner: Some((-10, 21)), edges: &[(-11, 155), (11, 155)] },
-    CircleRow { dy: 4, inner: Some((-10, 21)), edges: &[(-11, 77), (11, 77)] },
-    CircleRow { dy: 5, inner: Some((-9, 19)), edges: &[(-10, 210), (10, 210)] },
-    CircleRow { dy: 6, inner: Some((-9, 19)), edges: &[(-10, 88), (10, 88)] },
-    CircleRow { dy: 7, inner: Some((-8, 17)), edges: &[(-9, 155), (9, 155)] },
-    CircleRow { dy: 8, inner: Some((-7, 15)), edges: &[(-8, 177), (8, 177)] },
-    CircleRow { dy: 9, inner: Some((-6, 13)), edges: &[(-7, 155), (7, 155)] },
-    CircleRow { dy: 10, inner: Some((-4, 9)), edges: &[(-6, 88), (-5, 210), (5, 210), (6, 88)] },
-    CircleRow { dy: 11, inner: Some((0, 1)), edges: &[(-4, 77), (-3, 155), (-2, 210), (-1, 243), (1, 243), (2, 210), (3, 155), (4, 77)] },
-    CircleRow { dy: 12, inner: None, edges: &[] },
-];
+impl CornerMask {
+    fn for_radius(radius: u32) -> Self {
+        let r = radius.min(32);
+        let mut tl = vec![0u8; (r * r) as usize];
+        if r > 0 {
+            let rf = r as f32;
+            let cx = rf;
+            let cy = rf;
+            for py in 0..r {
+                for px in 0..r {
+                    let dx = cx - (px as f32 + 0.5);
+                    let dy = cy - (py as f32 + 0.5);
+                    let dist = dx.hypot(dy);
+                    let val = if dist > rf + 0.35 {
+                        2
+                    } else if dist >= rf - 0.75 {
+                        1
+                    } else {
+                        0
+                    };
+                    tl[(py * r + px) as usize] = val;
+                }
+            }
+        }
+        Self { radius: r, tl }
+    }
+}
+
+/// Supersampled antialiased circle mask cached per button diameter (`12..=64`).
+#[derive(Debug, Clone)]
+struct CircleMask {
+    diameter: u32,
+    pixels: Vec<(i16, i16, u8)>,
+}
+
+impl CircleMask {
+    fn for_diameter(diameter: u32) -> Self {
+        let d = diameter.clamp(12, 64);
+        let rad = d as f32 * 0.5;
+        let rad_sq = rad * rad;
+        let half = (d as i32 + 1) / 2;
+        let mut pixels = Vec::with_capacity((d * d) as usize);
+        for dy in -half..=half {
+            for dx in -half..=half {
+                let mut inside = 0u32;
+                for sy in 0..4 {
+                    let py = dy as f32 + (sy as f32 + 0.5) * 0.25;
+                    for sx in 0..4 {
+                        let px = dx as f32 + (sx as f32 + 0.5) * 0.25;
+                        if px * px + py * py <= rad_sq {
+                            inside += 1;
+                        }
+                    }
+                }
+                if inside > 0 {
+                    let alpha = ((inside * 255) / 16).min(255) as u8;
+                    pixels.push((dx as i16, dy as i16, alpha));
+                }
+            }
+        }
+        Self {
+            diameter: d,
+            pixels,
+        }
+    }
+}
 
 impl CpuRenderer {
     #[allow(clippy::too_many_arguments)]
@@ -525,6 +543,7 @@ impl CpuRenderer {
         opacity: f32,
     ) -> Self {
         let font_size = glyph_cache.font_size;
+        let base_font_scale_multiplier = glyph_cache.font_scale_multiplier;
         let tab_glyph_cache =
             glyph_cache.create_tab_cache_with_preload(tab_font_size, preload_tab_glyphs);
         let framebuffer = Framebuffer::new(width, height);
@@ -564,6 +583,13 @@ impl CpuRenderer {
             last_target_len: 0,
             csd_height: 0,
             prev_csd_hash: 0,
+            csd_corner_mask: CornerMask::for_radius(8),
+            csd_circle_mask: CircleMask::for_diameter(18),
+            csd_title_font: None,
+            csd_icons: None,
+            dpi_scale: 1.0,
+            base_font_scale_multiplier,
+            tab_font_size_base: tab_font_size,
             active_search_matches: Vec::new(),
             active_search_index: None,
             scratch_resolved: Vec::new(),
@@ -719,6 +745,52 @@ impl CpuRenderer {
         self.last_target_len = 0;
     }
 
+    /// Reloads the CSD titlebar font and SVG/PNG button icon set for `dpi_scale`.
+    pub fn sync_csd_assets(&mut self, dpi_scale: f64) {
+        let safe_scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        self.csd_title_font = title_font::CsdTitleFont::from_system_with_dpi(safe_scale as f32);
+        self.csd_icons = crate::window::desktop::detect_wm_theme_name()
+            .and_then(|t| crate::window::csd_icons::CsdIconSet::load_scaled(&t, safe_scale));
+        self.prev_csd_hash = 0;
+    }
+
+    /// Updates renderer DPI scale factor in memory (rescaling terminal, tab, and title fonts
+    /// without mutating user config `font_size`). Exact no-op when unchanged.
+    pub fn set_dpi_scale(&mut self, scale: f64) {
+        let clamped = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        if (self.dpi_scale - clamped).abs() < 1e-3 {
+            return;
+        }
+        self.dpi_scale = clamped;
+        let new_mult = self.base_font_scale_multiplier * clamped as f32;
+        self.glyph_cache.font_scale_multiplier = new_mult;
+        self.glyph_cache = self.glyph_cache.create_pane_cache(self.default_font_size);
+        self.tab_glyph_cache = self
+            .glyph_cache
+            .create_tab_cache_with_preload(self.tab_font_size_base, true);
+        self.default_cell_height = self.glyph_cache.cell_height as f32;
+        self.pane_glyph_caches.clear();
+        if self.csd_title_font.is_some() || self.csd_icons.is_some() {
+            self.sync_csd_assets(clamped);
+        }
+        self.prev_csd_hash = 0;
+        self.prev_tab_bar_hash = 0;
+        self.damage.mark_all();
+        for state in self.pane_states.values_mut() {
+            state.mark_full_redraw();
+        }
+    }
+
+    /// Re-syncs the CSD corner mask/button circle diameter against physical pixels.
+    #[inline]
     pub fn resize(&mut self, width: u32, height: u32) {
         let width = width.max(1);
         let height = height.max(1);
@@ -1405,27 +1477,82 @@ impl CpuRenderer {
         button_layout: &crate::window::csd::CsdButtonLayout,
         csd_palette: &crate::window::csd::CsdPalette,
     ) -> bool {
-        if csd_height == 0 {
+        let metrics = crate::window::csd::CsdMetrics {
+            height: csd_height,
+            ..crate::window::csd::CsdMetrics::adwaita()
+        };
+        let mut win_state = crate::window::csd::CsdWindowState::empty();
+        if is_focused {
+            win_state |= crate::window::csd::CsdWindowState::ACTIVATED;
+        }
+        if is_maximized {
+            win_state |= crate::window::csd::CsdWindowState::MAXIMIZED;
+        }
+        self.render_csd_title_bar_with_metrics(
+            title,
+            is_focused,
+            win_state,
+            hovered_button,
+            pressed_button,
+            button_layout,
+            csd_palette,
+            &metrics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_csd_title_bar_with_metrics(
+        &mut self,
+        title: &str,
+        is_focused: bool,
+        win_state: crate::window::csd::CsdWindowState,
+        hovered_button: Option<crate::window::csd::CsdButtonType>,
+        pressed_button: Option<crate::window::csd::CsdButtonType>,
+        button_layout: &crate::window::csd::CsdButtonLayout,
+        csd_palette: &crate::window::csd::CsdPalette,
+        metrics: &crate::window::csd::CsdMetrics,
+    ) -> bool {
+        let csd_height = metrics.height;
+        if csd_height == 0 || win_state.is_fullscreen() {
             return false;
         }
 
         use std::hash::{Hash, Hasher};
         let mut hasher = ahash::AHasher::default();
         title.hash(&mut hasher);
-        csd_height.hash(&mut hasher);
+        metrics.hash(&mut hasher);
         is_focused.hash(&mut hasher);
-        is_maximized.hash(&mut hasher);
+        win_state.hash(&mut hasher);
         hovered_button.hash(&mut hasher);
         pressed_button.hash(&mut hasher);
         self.viewport_width.hash(&mut hasher);
+        self.viewport_height.hash(&mut hasher);
         button_layout.hash(&mut hasher);
         csd_palette.hash(&mut hasher);
+        self.csd_title_font.as_ref().map(|f| f.cache_key()).hash(&mut hasher);
+        self.csd_icons
+            .as_ref()
+            .map(|i| (i.theme.as_str(), i.scale_milli))
+            .hash(&mut hasher);
+        (self.tab_glyph_cache.cell_width, self.tab_glyph_cache.cell_height).hash(&mut hasher);
         let new_hash = hasher.finish();
 
         if !self.damage.full_redraw && self.prev_csd_hash == new_hash {
             return false;
         }
         self.prev_csd_hash = new_hash;
+
+        let clamped_radius = metrics.corner_radius.min(32);
+        if self.csd_corner_mask.radius != clamped_radius {
+            self.csd_corner_mask = CornerMask::for_radius(clamped_radius);
+        }
+        let clamped_diam = metrics
+            .button_diameter
+            .clamp(12, 64)
+            .min(csd_height.saturating_sub(2).max(12));
+        if self.csd_circle_mask.diameter != clamped_diam {
+            self.csd_circle_mask = CircleMask::for_diameter(clamped_diam);
+        }
 
         let bar_bg = if is_focused {
             csd_palette.bg
@@ -1434,27 +1561,49 @@ impl CpuRenderer {
         };
 
         let w = self.viewport_width;
-        let border_color = csd_palette.border;
+        let bar_h = csd_height.min(self.viewport_height);
+        let border_color = if is_focused {
+            csd_palette.border
+        } else {
+            csd_palette.inactive_border
+        };
+        let r = self.csd_corner_mask.radius as usize;
+        let rounded_top = win_state.is_rounded_top() && r > 0;
+        let drew_rounded_corners = rounded_top
+            && w >= (r as u32) * 2 + 4
+            && bar_h >= (r as u32) + 2
+            && self.framebuffer.height >= r as u32
+            && self.framebuffer.width >= w
+            && self.framebuffer.stride >= w as usize;
 
         // 1. Fill title bar background
-        self.framebuffer.fill_span(0, 0, w, csd_height, bar_bg);
+        self.framebuffer.fill_span(0, 0, w, bar_h, bar_bg);
 
-        // 2. Render rounded top corners when not maximized (GTK Adwaita 10px radius)
-        if !is_maximized
-            && w >= 24
-            && csd_height >= 12
-            && self.framebuffer.height >= 10
-            && self.framebuffer.width >= w
-            && self.framebuffer.stride >= w as usize
-        {
+        // 2. Top inner highlight (Cinnamon / Mint-Y `wm_highlight` / GTK `inset 0 1px`)
+        if metrics.draw_top_highlight && csd_palette.top_highlight != 0 && bar_h >= 3 && w > 2 {
+            let hl_color = csd_palette.top_highlight;
+            let start_x = if drew_rounded_corners {
+                (r as u32).min(w / 2)
+            } else {
+                0
+            };
+            let span_w = w.saturating_sub(start_x * 2);
+            if span_w > 0 {
+                self.framebuffer.fill_span(start_x, 1, span_w, 1, hl_color);
+            }
+        }
+
+        // 3. Render rounded top corners when floating (squared when maximized/tiled)
+        if drew_rounded_corners {
             let stride = self.framebuffer.stride;
+            let tl = &self.csd_corner_mask.tl;
 
-            // Top-left corner (precomputed mask lookup)
-            for py in 0..10 {
+            // Top-left corner
+            for py in 0..r {
                 let row_offset = py * stride;
-                let table_offset = py * 10;
-                for px in 0..10 {
-                    match CORNER_TL_10PX[table_offset + px] {
+                let table_offset = py * r;
+                for px in 0..r {
+                    match tl[table_offset + px] {
                         2 => self.framebuffer.pixels[row_offset + px] = 0x00000000,
                         1 => self.framebuffer.pixels[row_offset + px] = border_color,
                         _ => {}
@@ -1462,13 +1611,13 @@ impl CpuRenderer {
                 }
             }
 
-            // Top-right corner (precomputed mask lookup)
-            let tr_start_x = (w - 10) as usize;
-            for py in 0..10 {
+            // Top-right corner (mirrored horizontally from TL mask)
+            let tr_start_x = (w as usize) - r;
+            for py in 0..r {
                 let row_offset = py * stride + tr_start_x;
-                let table_offset = py * 10;
-                for rx in 0..10 {
-                    match CORNER_TR_10PX[table_offset + rx] {
+                let table_offset = py * r;
+                for rx in 0..r {
+                    match tl[table_offset + (r - 1 - rx)] {
                         2 => self.framebuffer.pixels[row_offset + rx] = 0x00000000,
                         1 => self.framebuffer.pixels[row_offset + rx] = border_color,
                         _ => {}
@@ -1477,24 +1626,41 @@ impl CpuRenderer {
             }
 
             // Top border line between corners
-            let top_border_span = w.saturating_sub(20);
+            let top_border_span = w.saturating_sub((r as u32) * 2);
             if top_border_span > 0 {
                 self.framebuffer
-                    .fill_span(10, 0, top_border_span, 1, border_color);
+                    .fill_span(r as u32, 0, top_border_span, 1, border_color);
             }
         } else {
-            // Maximized: square 1px top border line
+            // Maximized / tiled / narrow top: square 1px top border line
             self.framebuffer.fill_span(0, 0, w, 1, border_color);
         }
 
-        // 3. Draw 1px bottom border line separating title bar from tab bar or panes (omit in seamless terminal mode)
-        if csd_palette.border != csd_palette.bg {
+        // 4. Draw 1px side borders along titlebar height when un-snapped
+        let side_start_y = if drew_rounded_corners { r as u32 } else { 0 };
+        if win_state.show_left_border() && bar_h > side_start_y {
             self.framebuffer
-                .fill_span(0, csd_height.saturating_sub(1), w, 1, border_color);
+                .fill_span(0, side_start_y, 1, bar_h.saturating_sub(side_start_y), border_color);
+        }
+        if win_state.show_right_border() && bar_h > side_start_y && w > 0 {
+            self.framebuffer.fill_span(
+                w.saturating_sub(1),
+                side_start_y,
+                1,
+                bar_h.saturating_sub(side_start_y),
+                border_color,
+            );
         }
 
-        // 4. Render GTK Window Control Buttons
-        let button_rects = button_layout.compute_button_rects(w, csd_height);
+        // 5. Draw 1px bottom border line separating title bar from tab bar or panes
+        if border_color != bar_bg && bar_h > 0 {
+            self.framebuffer
+                .fill_span(0, bar_h.saturating_sub(1), w, 1, border_color);
+        }
+
+        // 6. Render GTK / Cinnamon Window Control Buttons
+        let button_rects = button_layout.compute_button_rects_with_metrics(w, metrics);
+        let is_maximized = win_state.is_maximized();
         for rect in &button_rects {
             let cx = rect.center_x.round() as i32;
             let cy = rect.center_y.round() as i32;
@@ -1511,41 +1677,97 @@ impl CpuRenderer {
                 is_maximized,
                 bar_bg,
                 csd_palette,
+                metrics,
             );
         }
 
-        // 5. Render Centered Title Text with Safe Bounds
-        let (safe_min_x, safe_max_x) = button_layout.safe_title_bounds(w, csd_height);
+        // 7. Render Centered Title Text with Safe Bounds
+        let (safe_min_x, safe_max_x) = button_layout.safe_title_bounds_with_metrics(w, metrics);
         let safe_width = (safe_max_x - safe_min_x).max(0.0);
 
         let tab_cw = self.tab_glyph_cache.cell_width;
         let tab_ch = self.tab_glyph_cache.cell_height;
 
-        if safe_width > tab_cw as f32 && !title.is_empty() {
-            let max_chars = (safe_width / tab_cw as f32).floor() as usize;
-            let display_len = title.chars().count().min(max_chars);
-
-            let title_pixel_width = display_len as u32 * tab_cw;
-            let ideal_x = (w.saturating_sub(title_pixel_width)) / 2;
-            let text_x = (ideal_x as f32).clamp(
-                safe_min_x,
-                (safe_max_x - title_pixel_width as f32).max(safe_min_x),
-            ) as u32;
-            let text_y = (csd_height.saturating_sub(tab_ch)) / 2;
-
+        if !title.is_empty() && safe_width > 4.0 {
             let text_fg = if is_focused {
                 csd_palette.fg
             } else {
                 csd_palette.inactive_fg
             };
 
-            self.blit_truncated_text(title, text_x, text_y, max_chars, tab_cw, text_fg);
+            if let Some(mut title_font) = self.csd_title_font.take() {
+                let tab_cache = &mut self.tab_glyph_cache;
+                title_font.draw_centered_truncated(
+                    &mut self.framebuffer,
+                    title,
+                    w,
+                    csd_height,
+                    safe_min_x,
+                    safe_max_x,
+                    text_fg,
+                    tab_cw as f32,
+                    |fb, ch, px, bar_clip_h, clip_x_max, clip_y_max, color| {
+                        let key = GlyphKey::with_overflow(ch, false, false, false, false);
+                        if let Some(glyph_ref) = tab_cache.get_or_rasterize(key) {
+                            let mask = tab_cache.atlas.get_alpha(&glyph_ref);
+                            let lb = glyph_ref.left_bleed as u32;
+                            let raw_x = px as i32 - lb as i32;
+                            let dst_x = raw_x.max(0) as u32;
+                            let src_x = (dst_x as i32 - raw_x).max(0) as u32;
+                            let py = bar_clip_h.saturating_sub(tab_ch) / 2;
+                            let clip_w = clip_x_max.saturating_sub(dst_x);
+                            let clip_h = clip_y_max.saturating_sub(py);
+                            if clip_w > 0 && clip_h > 0 && src_x < glyph_ref.width as u32 {
+                                blit_alpha_glyph_rect_clipped(
+                                    fb,
+                                    dst_x,
+                                    py,
+                                    mask,
+                                    glyph_ref.width,
+                                    glyph_ref.height,
+                                    src_x,
+                                    0,
+                                    color,
+                                    clip_w,
+                                    clip_h,
+                                );
+                            }
+                        }
+                    },
+                );
+                self.csd_title_font = Some(title_font);
+            } else if safe_width > tab_cw as f32 {
+                // Fallback to terminal tab font when no system titlebar font is available
+                let max_chars = (safe_width / tab_cw as f32).floor() as usize;
+                let display_len = title.chars().count().min(max_chars);
+
+                let title_pixel_width = display_len as u32 * tab_cw;
+                let ideal_x = (w.saturating_sub(title_pixel_width)) / 2;
+                let text_x = (ideal_x as f32).clamp(
+                    safe_min_x,
+                    (safe_max_x - title_pixel_width as f32).max(safe_min_x),
+                ) as u32;
+                let text_y = (csd_height.saturating_sub(tab_ch)) / 2;
+
+                self.blit_truncated_text(title, text_x, text_y, max_chars, tab_cw, text_fg);
+            }
         }
         true
     }
 
     pub fn render_csd_window_borders(&mut self, border_color: u32) {
-        if self.csd_height == 0 {
+        self.render_csd_window_borders_for_state(
+            border_color,
+            crate::window::csd::CsdWindowState::ACTIVATED,
+        );
+    }
+
+    pub fn render_csd_window_borders_for_state(
+        &mut self,
+        border_color: u32,
+        win_state: crate::window::csd::CsdWindowState,
+    ) {
+        if self.csd_height == 0 || win_state.is_fullscreen() {
             return;
         }
         let w = self.viewport_width;
@@ -1555,24 +1777,30 @@ impl CpuRenderer {
         }
         let color = 0xFF000000 | (border_color & 0x00FFFFFF);
         // Left border
-        self.framebuffer.fill_span(
-            0,
-            self.csd_height,
-            1,
-            h.saturating_sub(self.csd_height),
-            color,
-        );
+        if win_state.show_left_border() {
+            self.framebuffer.fill_span(
+                0,
+                self.csd_height,
+                1,
+                h.saturating_sub(self.csd_height),
+                color,
+            );
+        }
         // Right border
-        self.framebuffer.fill_span(
-            w.saturating_sub(1),
-            self.csd_height,
-            1,
-            h.saturating_sub(self.csd_height),
-            color,
-        );
+        if win_state.show_right_border() {
+            self.framebuffer.fill_span(
+                w.saturating_sub(1),
+                self.csd_height,
+                1,
+                h.saturating_sub(self.csd_height),
+                color,
+            );
+        }
         // Bottom border
-        self.framebuffer
-            .fill_span(0, h.saturating_sub(1), w, 1, color);
+        if win_state.show_bottom_border() {
+            self.framebuffer
+                .fill_span(0, h.saturating_sub(1), w, 1, color);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1587,77 +1815,82 @@ impl CpuRenderer {
         is_maximized: bool,
         bar_bg: u32,
         csd_palette: &crate::window::csd::CsdPalette,
+        metrics: &crate::window::csd::CsdMetrics,
     ) {
         use crate::renderer::raster::blend_alpha;
         use crate::window::csd::CsdButtonType;
 
         let width = self.viewport_width as i32;
-        let height = self.viewport_height as i32;
+        let height = metrics.height.min(self.viewport_height) as i32;
         let stride = self.framebuffer.stride;
 
-        // 1. Draw circular background button pill (diameter = 24px, radius = 12px)
-        let bg_color = if is_hovered || is_pressed {
+        // 1. Optional circular button background pill (transparent at idle on Mint-Y min/max/menu)
+        let bg_color: Option<u32> = if is_hovered || is_pressed {
             match btn_type {
-                CsdButtonType::Close => {
-                    if is_pressed {
-                        csd_palette.close_pressed_bg
+                CsdButtonType::Close => Some(if is_pressed {
+                    csd_palette.close_pressed_bg
+                } else {
+                    csd_palette.close_hover_bg
+                }),
+                CsdButtonType::Maximize | CsdButtonType::Minimize | CsdButtonType::Menu => {
+                    if is_pressed && csd_palette.button_pressed_bg_solid != 0 {
+                        Some(csd_palette.button_pressed_bg_solid)
+                    } else if !is_pressed && csd_palette.button_hover_bg_solid != 0 {
+                        Some(csd_palette.button_hover_bg_solid)
                     } else {
-                        csd_palette.close_hover_bg
+                        let alpha = if is_pressed {
+                            if csd_palette.is_light { 45 } else { 65 }
+                        } else {
+                            if csd_palette.is_light { 25 } else { 38 }
+                        };
+                        Some(blend_alpha(bar_bg, csd_palette.button_hover_bg, alpha))
                     }
                 }
-                CsdButtonType::Maximize | CsdButtonType::Minimize | CsdButtonType::Menu => {
-                    let alpha = if is_pressed {
-                        if csd_palette.is_light { 45 } else { 65 }
-                    } else {
-                        if csd_palette.is_light { 25 } else { 38 }
-                    };
-                    blend_alpha(bar_bg, csd_palette.button_hover_bg, alpha)
-                }
             }
-        } else {
-            // Subtle idle circular button disk for native GTK / Mint styling
+        } else if btn_type == CsdButtonType::Close && is_focused && csd_palette.close_bg != 0 {
+            Some(csd_palette.close_bg)
+        } else if btn_type == CsdButtonType::Close
+            && !is_focused
+            && csd_palette.close_inactive_bg != 0
+        {
+            Some(csd_palette.close_inactive_bg)
+        } else if metrics.draw_idle_button_bg {
             let alpha = if is_focused {
                 if csd_palette.is_light { 10 } else { 18 }
             } else {
                 if csd_palette.is_light { 5 } else { 10 }
             };
-            blend_alpha(bar_bg, csd_palette.button_hover_bg, alpha)
+            Some(blend_alpha(bar_bg, csd_palette.button_hover_bg, alpha))
+        } else {
+            None
         };
 
-        for row in &CIRCLE_24PX_SCANLINES {
-            let py = cy + row.dy as i32;
-            if py < 0 || py >= height {
-                continue;
-            }
-            let row_offset = (py as usize) * stride;
-
-            // Fill solid inner span using slice fill
-            if let Some((start_dx, count)) = row.inner {
-                let start_x = cx + start_dx as i32;
-                let end_x = start_x + count as i32;
-                let clamped_start = start_x.clamp(0, width) as usize;
-                let clamped_end = end_x.clamp(0, width) as usize;
-                if clamped_start < clamped_end {
-                    self.framebuffer.pixels[row_offset + clamped_start..row_offset + clamped_end]
-                        .fill(bg_color);
-                }
-            }
-
-            // Blend antialiased edge pixels
-            for &(edge_dx, alpha) in row.edges {
-                let px = cx + edge_dx as i32;
-                if px >= 0 && px < width {
-                    let idx = row_offset + px as usize;
-                    let existing = self.framebuffer.pixels[idx];
-                    self.framebuffer.pixels[idx] = blend_alpha(existing, bg_color, alpha);
+        if let Some(fill) = bg_color {
+            for &(dx, dy, alpha) in &self.csd_circle_mask.pixels {
+                let px = cx + dx as i32;
+                let py = cy + dy as i32;
+                if px >= 0 && px < width && py >= 0 && py < height {
+                    let idx = (py as usize) * stride + (px as usize);
+                    if alpha == 255 {
+                        self.framebuffer.pixels[idx] = fill;
+                    } else {
+                        let existing = self.framebuffer.pixels[idx];
+                        self.framebuffer.pixels[idx] = blend_alpha(existing, fill, alpha);
+                    }
                 }
             }
         }
 
-        // 2. Icon Foreground Color
+        // 2. Icon foreground color
         let icon_fg = if is_hovered || is_pressed {
             match btn_type {
                 CsdButtonType::Close => csd_palette.close_hover_fg,
+                _ if is_pressed && csd_palette.button_icon_pressed_fg != 0 => {
+                    csd_palette.button_icon_pressed_fg
+                }
+                _ if !is_pressed && csd_palette.button_icon_hover_fg != 0 => {
+                    csd_palette.button_icon_hover_fg
+                }
                 _ => {
                     if csd_palette.is_light {
                         0xFF000000
@@ -1669,16 +1902,22 @@ impl CpuRenderer {
         } else if is_focused {
             match btn_type {
                 CsdButtonType::Close => csd_palette.close_fg,
+                _ if csd_palette.button_icon_fg != 0 => csd_palette.button_icon_fg,
                 _ => csd_palette.fg,
             }
         } else {
             match btn_type {
                 CsdButtonType::Close => {
-                    if csd_palette.close_fg != csd_palette.fg {
+                    if csd_palette.close_inactive_bg != 0 {
+                        csd_palette.close_hover_fg
+                    } else if csd_palette.close_fg != csd_palette.fg {
                         blend_alpha(bar_bg, csd_palette.close_fg, 140)
                     } else {
                         csd_palette.inactive_fg
                     }
+                }
+                _ if csd_palette.button_icon_inactive_fg != 0 => {
+                    csd_palette.button_icon_inactive_fg
                 }
                 _ => csd_palette.inactive_fg,
             }
@@ -1690,14 +1929,121 @@ impl CpuRenderer {
             }
         };
 
+        // Prefer rasterized Metacity theme SVG icon mask when available (crisp at any HiDPI scale).
+        if let Some(icon) = self
+            .csd_icons
+            .as_ref()
+            .and_then(|set| set.get(btn_type, is_maximized))
+        {
+            let half = (icon.size as i32) / 2;
+            let raw_x = cx - half;
+            let raw_y = cy - half;
+            let dst_x = raw_x.max(0) as u32;
+            let dst_y = raw_y.max(0) as u32;
+            let src_x = (dst_x as i32 - raw_x).max(0) as u32;
+            let src_y = (dst_y as i32 - raw_y).max(0) as u32;
+            let sz = icon.size as u16;
+            if dst_y < height as u32
+                && dst_x < width as u32
+                && src_x < sz as u32
+                && src_y < sz as u32
+            {
+                let clip_w = (width as u32).saturating_sub(dst_x);
+                let clip_h = (height as u32).saturating_sub(dst_y);
+                blit_alpha_glyph_rect_clipped(
+                    &mut self.framebuffer,
+                    dst_x,
+                    dst_y,
+                    &icon.alpha,
+                    sz,
+                    sz,
+                    src_x,
+                    src_y,
+                    icon_fg,
+                    clip_w,
+                    clip_h,
+                );
+            }
+            return;
+        }
+
+        if metrics.thin_icons {
+            // Crisp 1px icons matching Cinnamon / Mint-Y metacity-1/*.svg
+            match btn_type {
+                CsdButtonType::Close => {
+                    // 8x8 1px cross centered at (cx, cy), matching Minimize/Maximize and CircleMask.
+                    for i in 0..8 {
+                        put_pixel(cx - 4 + i, cy - 4 + i, icon_fg);
+                        put_pixel(cx - 4 + i, cy + 3 - i, icon_fg);
+                    }
+                }
+                CsdButtonType::Minimize => {
+                    for x in (cx - 4)..=cx + 3 {
+                        put_pixel(x, cy + 2, icon_fg);
+                    }
+                }
+                CsdButtonType::Maximize => {
+                    if !is_maximized {
+                        let x0 = cx - 4;
+                        let x1 = cx + 3;
+                        let y0 = cy - 4;
+                        let y1 = cy + 3;
+                        for x in x0..=x1 {
+                            put_pixel(x, y0, icon_fg);
+                            put_pixel(x, y1, icon_fg);
+                        }
+                        for y in y0..=y1 {
+                            put_pixel(x0, y, icon_fg);
+                            put_pixel(x1, y, icon_fg);
+                        }
+                    } else {
+                        // Overlapping 1px restore squares
+                        for x in (cx - 2)..=(cx + 4) {
+                            put_pixel(x, cy - 4, icon_fg);
+                        }
+                        for y in (cy - 4)..=(cy + 2) {
+                            put_pixel(cx + 4, y, icon_fg);
+                        }
+                        put_pixel(cx + 3, cy + 2, icon_fg);
+                        put_pixel(cx - 2, cy - 3, icon_fg);
+                        let x0 = cx - 4;
+                        let x1 = cx + 2;
+                        let y0 = cy - 2;
+                        let y1 = cy + 4;
+                        for x in x0..=x1 {
+                            put_pixel(x, y0, icon_fg);
+                            put_pixel(x, y1, icon_fg);
+                        }
+                        for y in y0..=y1 {
+                            put_pixel(x0, y, icon_fg);
+                            put_pixel(x1, y, icon_fg);
+                        }
+                    }
+                }
+                CsdButtonType::Menu => {
+                    for y in [cy - 3, cy, cy + 3] {
+                        for x in (cx - 4)..=(cx + 3) {
+                            put_pixel(x, y, icon_fg);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         match btn_type {
             CsdButtonType::Close => {
-                // GTK crisp diagonal cross (2px stroke thickness)
-                for d in -4..=4 {
-                    put_pixel(cx + d, cy + d, icon_fg);
-                    put_pixel(cx + d + 1, cy + d, icon_fg);
-                    put_pixel(cx + d, cy - d, icon_fg);
-                    put_pixel(cx + d + 1, cy - d, icon_fg);
+                // Symmetric 10x10 2px diagonal cross centered at (cx, cy),
+                // matching Adwaita Maximize (cx-5..=cx+4, cy-5..=cy+4) and CircleMask.
+                for i in 0..10 {
+                    put_pixel(cx - 5 + i, cy - 5 + i, icon_fg);
+                    put_pixel(cx - 5 + i, cy + 4 - i, icon_fg);
+                }
+                for i in 0..9 {
+                    put_pixel(cx - 5 + i, cy - 4 + i, icon_fg);
+                    put_pixel(cx - 4 + i, cy - 5 + i, icon_fg);
+                    put_pixel(cx - 5 + i, cy + 3 - i, icon_fg);
+                    put_pixel(cx - 4 + i, cy + 4 - i, icon_fg);
                 }
             }
             CsdButtonType::Minimize => {
@@ -3834,6 +4180,168 @@ mod tests {
             None,
             &layout,
             &palette,
+        );
+    }
+
+    #[test]
+    fn test_csd_corner_and_circle_masks_bounds() {
+        for r in 0..=16 {
+            let mask = CornerMask::for_radius(r);
+            assert_eq!(mask.radius, r);
+            assert_eq!(mask.tl.len(), (r * r) as usize);
+        }
+        for d in 12..=32 {
+            let mask = CircleMask::for_diameter(d);
+            assert_eq!(mask.diameter, d);
+            assert!(!mask.pixels.is_empty());
+        }
+        // CircleMask center of mass must sit at (0.0, 0.0) relative to (cx, cy) so
+        // even-sized SVG button icons (e.g. Mint-Y 16x16 close-icon.svg) align concentrically.
+        let m18 = CircleMask::for_diameter(18);
+        let (mut sum_a, mut sum_x, mut sum_y) = (0.0f64, 0.0f64, 0.0f64);
+        for &(dx, dy, a) in &m18.pixels {
+            let af = a as f64;
+            sum_a += af;
+            sum_x += af * (dx as f64 + 0.5);
+            sum_y += af * (dy as f64 + 0.5);
+        }
+        assert!((sum_x / sum_a).abs() < 1e-6);
+        assert!((sum_y / sum_a).abs() < 1e-6);
+
+        // Verify procedural GNOME/Adwaita Close X is centered concentrically on CircleMask(22).
+        let theme = Theme::default();
+        let mut renderer = CpuRenderer::new("monospace", 14.0, 1.0, &theme, 200, 60, true, 1.0);
+        let metrics = crate::window::csd::CsdMetrics::adwaita();
+        let mut pal = crate::window::csd::CsdPalette::dark();
+        pal.close_bg = 0xFF333333;
+        pal.close_fg = 0xFFFFFFFF;
+        let layout = crate::window::csd::CsdButtonLayout::parse(":close");
+        renderer.csd_icons = None;
+        renderer.csd_height = metrics.height;
+        renderer.render_csd_title_bar_with_metrics(
+            "",
+            true,
+            crate::window::csd::CsdWindowState::ACTIVATED,
+            None,
+            None,
+            &layout,
+            &pal,
+            &metrics,
+        );
+        let rect = layout.compute_button_rects_with_metrics(200, &metrics)[0];
+        let cx = rect.center_x.round() as i32;
+        let cy = rect.center_y.round() as i32;
+        let (mut gx, mut gy, mut gn) = (0.0f64, 0.0f64, 0.0f64);
+        for dy in -12..=12 {
+            for dx in -12..=12 {
+                let px = renderer.framebuffer.pixels
+                    [(cy + dy) as usize * renderer.framebuffer.stride + (cx + dx) as usize];
+                if px == 0xFFFFFFFF {
+                    gx += dx as f64 + 0.5;
+                    gy += dy as f64 + 0.5;
+                    gn += 1.0;
+                }
+            }
+        }
+        assert!(gn > 0.0);
+        assert!((gx / gn).abs() < 1e-6, "GNOME close X x-offset: {}", gx / gn);
+        assert!((gy / gn).abs() < 1e-6, "GNOME close X y-offset: {}", gy / gn);
+    }
+
+    #[test]
+    fn test_render_csd_cinnamon_mint_states_and_borders() {
+        let theme = Theme::default();
+        let mut renderer = CpuRenderer::new("monospace", 14.0, 1.0, &theme, 240, 80, true, 1.0);
+        let metrics = crate::window::csd::CsdMetrics::cinnamon_mint(None);
+        assert_eq!(metrics.height, 30);
+        assert_eq!(metrics.corner_radius, 8);
+        assert_eq!(metrics.button_diameter, 18);
+
+        let mut palette = crate::window::csd::CsdPalette::light();
+        palette.bg = 0xFFEBEBED;
+        palette.inactive_bg = 0xFFF3F3F4;
+        palette.border = 0xFFBDBDBD;
+        palette.inactive_border = 0xFFCACACA;
+        palette.top_highlight = 0xFFEEEEEE;
+        palette.close_bg = 0xFF1F9EDE;
+        palette.close_inactive_bg = 0xFFA9A9AB;
+        palette.close_fg = 0xFFFFFFFF;
+        palette.close_hover_fg = 0xFFFFFFFF;
+        let layout = crate::window::csd::CsdButtonLayout::default();
+
+        renderer.csd_height = metrics.height;
+        // 1. Floating focused: rounded top corners, wm_highlight on row 1, close circle = Aqua
+        renderer.render_csd_title_bar_with_metrics(
+            "Velox",
+            true,
+            crate::window::csd::CsdWindowState::ACTIVATED,
+            None,
+            None,
+            &layout,
+            &palette,
+            &metrics,
+        );
+        assert_eq!(renderer.framebuffer.pixels[0], 0x00000000);
+        assert_eq!(renderer.framebuffer.pixels[renderer.framebuffer.stride + 120], 0xFFEEEEEE);
+        // Min button idle pixel slightly offset from center must remain bar_bg (no idle disk)
+        let min_cx = (240 - 3 - 2 * 26 - 13) as usize;
+        let min_cy = 15usize;
+        assert_eq!(
+            renderer.framebuffer.pixels[(min_cy - 6) * renderer.framebuffer.stride + min_cx],
+            palette.bg
+        );
+        // Close button fill pixel (inside circle, off 1px X arms) must be Aqua #1F9EDE
+        let close_cx = (240 - 3 - 13) as usize;
+        let close_cy = 15usize;
+        assert_eq!(close_cx, 240 - 16);
+        assert_eq!(close_cx - min_cx, 52);
+        assert_eq!(
+            renderer.framebuffer.pixels[(close_cy - 5) * renderer.framebuffer.stride + close_cx],
+            0xFF1F9EDE
+        );
+
+        // 2. Unfocused: close button fill switches to backdrop gray #A9A9AB
+        renderer.render_csd_title_bar_with_metrics(
+            "Velox",
+            false,
+            crate::window::csd::CsdWindowState::empty(),
+            None,
+            None,
+            &layout,
+            &palette,
+            &metrics,
+        );
+        assert_eq!(
+            renderer.framebuffer.pixels[(close_cy - 5) * renderer.framebuffer.stride + close_cx],
+            0xFFA9A9AB
+        );
+
+        // 3. Tiled left: top-left corner is square border, left window border omitted
+        let tiled_left =
+            crate::window::csd::CsdWindowState::ACTIVATED | crate::window::csd::CsdWindowState::TILED_LEFT;
+        renderer.framebuffer.fill_span(0, 0, 240, 80, 0xFF112233);
+        renderer.damage.mark_all();
+        renderer.render_csd_title_bar_with_metrics(
+            "Velox",
+            true,
+            tiled_left,
+            None,
+            None,
+            &layout,
+            &palette,
+            &metrics,
+        );
+        assert_eq!(renderer.framebuffer.pixels[0], palette.border);
+        renderer.render_csd_window_borders_for_state(palette.border, tiled_left);
+        assert_eq!(
+            renderer.framebuffer.pixels[50 * renderer.framebuffer.stride],
+            0xFF112233,
+            "Left border must be omitted when tiled left"
+        );
+        assert_eq!(
+            renderer.framebuffer.pixels[50 * renderer.framebuffer.stride + 239],
+            palette.border,
+            "Right border must remain drawn when tiled left"
         );
     }
 
