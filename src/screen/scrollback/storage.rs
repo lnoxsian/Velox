@@ -195,11 +195,9 @@ impl ScrollbackStorage {
         self.last_error.as_deref()
     }
 
-    pub fn trim_memory(&mut self) {
-        self.flush_worker();
-        if let Ok(mut cache) = self.local_cache.lock() {
-            cache.clear();
-        }
+    /// Shrinks scratch I/O buffers without flushing the worker or locking `local_cache`.
+    /// Used by `Scrollback::clear()` after the worker has already been fenced.
+    pub(super) fn shrink_io_buffers_no_flush(&mut self) {
         if let Ok(mut buf) = self.serialize_buf.try_borrow_mut() {
             buf.clear();
             buf.shrink_to_fit();
@@ -213,6 +211,14 @@ impl ScrollbackStorage {
             self.pending_chunk.cells.shrink_to_fit();
             self.pending_chunk.rows.shrink_to_fit();
         }
+    }
+
+    pub fn trim_memory(&mut self) {
+        self.flush_worker();
+        if let Ok(mut cache) = self.local_cache.lock() {
+            cache.clear();
+        }
+        self.shrink_io_buffers_no_flush();
     }
 
     pub(super) fn ensure_writer_registered(&mut self) -> bool {
@@ -662,17 +668,18 @@ impl ScrollbackStorage {
             }
         };
 
+        // Release read buffer only if it grew past 2 MiB (normal 512-row chunks are ~655 KiB).
+        if read_buf.capacity() > 2 * 1024 * 1024 {
+            *read_buf = Vec::new();
+        }
+        drop(read_buf);
+
         let result = f(&chunk);
         let arc_chunk = Arc::new(chunk);
 
         // 4. Insert into global cache and local cache under the aggregate byte budget
         if let Ok(mut global_cache) = self.global_cache.lock() {
             global_cache.insert_for_storage(self.id, chunk_idx, arc_chunk, &self.local_cache);
-        }
-
-        // Release read buffer if it grew past 256 KiB
-        if read_buf.capacity() > 256 * 1024 {
-            *read_buf = Vec::new();
         }
 
         Some(result)

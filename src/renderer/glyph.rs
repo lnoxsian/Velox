@@ -710,8 +710,16 @@ impl GlyphCache {
             key.codepoint
         };
 
-        // Try extracting embedded color PNG glyph if any (e.g., color emojis)
-        let color_extract = self.extract_color_png(base_codepoint);
+        let style_glyph_id = self
+            .font_set
+            .get(key.bold, key.italic)
+            .font
+            .glyph_id(base_codepoint);
+
+        // Try extracting embedded color PNG glyph if any (e.g., color emojis), capturing any
+        // fallback font index resolved along the way so we never search twice.
+        let (color_extract, resolved_fallback_idx) =
+            self.extract_color_png(base_codepoint, style_glyph_id.0 != 0);
 
         let is_pw_sep = is_powerline(base_codepoint);
         let is_nerd_or_pua = is_nerd_font_or_pua(base_codepoint);
@@ -745,9 +753,10 @@ impl GlyphCache {
             .max(1.0);
 
         if color_extract.is_none() {
-            let mut char_glyph_id = char_font.glyph_id(base_codepoint);
+            let mut char_glyph_id = style_glyph_id;
             if char_glyph_id.0 == 0
-                && let Some(idx) = self.fallback_manager.find_fallback_for_char(base_codepoint)
+                && let Some(idx) = resolved_fallback_idx
+                    .or_else(|| self.fallback_manager.find_fallback_for_char(base_codepoint))
             {
                 let fallback = &self.fallback_manager.fallbacks[idx];
                 let id = fallback.font.glyph_id(base_codepoint);
@@ -1379,17 +1388,18 @@ impl GlyphCache {
         )
     }
 
-    fn extract_color_png(&mut self, c: char) -> Option<(u32, u32)> {
+    fn extract_color_png(&mut self, c: char, style_has_glyph: bool) -> (Option<(u32, u32)>, Option<usize>) {
         let is_emoji_char = crate::font::loader::is_emoji(c);
-        if (is_emoji_char || self.font.glyph_id(c).0 == 0)
+        if (is_emoji_char || !style_has_glyph)
             && let Some(idx) = self.fallback_manager.find_fallback_for_char(c)
         {
-            let fallback = &self.fallback_manager.fallbacks[idx];
+            let fallback = &mut self.fallback_manager.fallbacks[idx];
             if !fallback.has_color_png {
-                return None;
+                return (None, Some(idx));
             }
             let id = fallback.font.glyph_id(c);
             if id.0 != 0
+                && fallback.has_color_png_glyph(id.0)
                 && let Ok(face) =
                     owned_ttf_parser::Face::parse(fallback.storage.as_bytes(), fallback.face_index)
             {
@@ -1397,11 +1407,15 @@ impl GlyphCache {
                 if let Some(img) = face.glyph_raster_image(ttf_glyph_id, self.cell_height as u16)
                     && img.format == owned_ttf_parser::RasterImageFormat::PNG
                 {
-                    return decode_color_png_into_buf(img.data, &mut self.scratch.png_buf);
+                    return (
+                        decode_color_png_into_buf(img.data, &mut self.scratch.png_buf),
+                        Some(idx),
+                    );
                 }
             }
+            return (None, Some(idx));
         }
-        None
+        (None, None)
     }
 }
 

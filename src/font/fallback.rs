@@ -89,7 +89,7 @@ impl FallbackFont {
 pub struct FallbackManager {
     db: Option<Arc<Database>>,
     loaded_paths: AHashSet<PathBuf>,
-    non_color_faces: AHashSet<(PathBuf, u32)>,
+    non_color_faces: AHashSet<fontdb::ID>,
     pub fallbacks: Vec<FallbackFont>,
     missing_chars: AHashSet<char>,
     missing_chars_order: VecDeque<char>,
@@ -434,11 +434,12 @@ impl FallbackManager {
                     && !self.loaded_paths.contains(path)
                     && let Ok(storage) = FontStorage::from_file(path).map(Arc::new)
                     && let Ok(font) = create_font_arc(Arc::clone(&storage), face.index)
-                    && font.glyph_id(c).0 != 0
+                    && let gid = font.glyph_id(c).0
+                    && gid != 0
                     && let Ok(face_parsed) =
                         owned_ttf_parser::Face::parse(storage.as_bytes(), face.index)
                     && face_parsed
-                        .glyph_raster_image(owned_ttf_parser::GlyphId(font.glyph_id(c).0), 32)
+                        .glyph_raster_image(owned_ttf_parser::GlyphId(gid), 32)
                         .is_some_and(|img| img.format == owned_ttf_parser::RasterImageFormat::PNG)
                 {
                     let idx = self.insert_fallback(path.clone(), face.index, font, storage);
@@ -495,19 +496,20 @@ impl FallbackManager {
             for face in db.faces() {
                 if let fontdb::Source::File(path) = &face.source
                     && !self.loaded_paths.contains(path)
-                    && !self.non_color_faces.contains(&(path.clone(), face.index))
+                    && !self.non_color_faces.contains(&face.id)
                     && let Ok(storage) = FontStorage::from_file(path).map(Arc::new)
                 {
                     if !font_has_color_bitmap_tables(storage.as_bytes()) {
-                        self.non_color_faces.insert((path.clone(), face.index));
+                        self.non_color_faces.insert(face.id);
                         continue;
                     }
                     if let Ok(font) = create_font_arc(Arc::clone(&storage), face.index)
-                        && font.glyph_id(c).0 != 0
+                        && let gid = font.glyph_id(c).0
+                        && gid != 0
                         && let Ok(face_parsed) =
                             owned_ttf_parser::Face::parse(storage.as_bytes(), face.index)
                         && face_parsed
-                            .glyph_raster_image(owned_ttf_parser::GlyphId(font.glyph_id(c).0), 32)
+                            .glyph_raster_image(owned_ttf_parser::GlyphId(gid), 32)
                             .is_some_and(|img| {
                                 img.format == owned_ttf_parser::RasterImageFormat::PNG
                             })
@@ -554,6 +556,16 @@ impl FallbackManager {
         }
 
         for face in db.faces() {
+            if is_symbol_or_pua {
+                let is_mono_named = face
+                    .families
+                    .iter()
+                    .any(|(f, _)| f.ends_with("Mono") || f.ends_with(" NFM"));
+                if !is_mono_named {
+                    // Already opened and rejected in the non-mono pass above.
+                    continue;
+                }
+            }
             if let fontdb::Source::File(path) = &face.source
                 && !self.loaded_paths.contains(path)
                 && let Ok(storage) = FontStorage::from_file(path).map(Arc::new)

@@ -10,6 +10,7 @@ impl Grid {
             || self.active_prompt_start_abs_row.is_some()
             || self.resize_anchor_abs_row.is_some()
             || !self.hyperlinks.is_empty()
+            || !self.command_blocks.is_empty()
         {
             let prev_len = self.scrollback.len();
             self.scrollback.push_line(&self.cells[start..end], wrapped);
@@ -32,6 +33,7 @@ impl Grid {
                     self.resize_anchor_abs_row = a.checked_sub(evicted);
                 }
                 self.hyperlinks.shift_up(evicted);
+                self.command_blocks.shift_up(evicted);
             }
         } else {
             self.scrollback.push_line(&self.cells[start..end], wrapped);
@@ -100,7 +102,16 @@ impl Grid {
                     self.scroll_offset = (self.scroll_offset + u_delta).min(self.scrollback.len());
                 }
 
-                self.damage.mark_all();
+                if self.scroll_offset == 0
+                    && !self.selection.active
+                    && !self.damage.full_redraw
+                    && self.damage.scrolled_lines == 0
+                    && self.damage.dirty_indices().len() <= 2
+                {
+                    self.damage.shift_up_one();
+                } else {
+                    self.damage.mark_all();
+                }
                 return;
             } else {
                 for y in 0..u_delta.min(self.height) {
@@ -356,5 +367,36 @@ mod tests {
         grid.cursor.y = 3;
         grid.insert_lines(10, fg, bg);
         grid.delete_lines(10, fg, bg);
+    }
+
+    #[test]
+    fn test_scroll_one_line_uses_scrolled_damage_fast_path() {
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let mut grid = Grid::new(80, 10, fg, bg, 100, false);
+        grid.damage.clear();
+
+        // Eligible single-line scroll with one dirty row stays on the fast path.
+        grid.damage.mark_dirty(9);
+        grid.scroll(1, bg);
+        assert!(!grid.damage.full_redraw);
+        assert_eq!(grid.damage.scrolled_lines, 1);
+        assert!(grid.damage.is_dirty(8));
+        assert!(grid.damage.is_dirty(9));
+
+        // Second scroll before renderer clears damage falls back safely to full_redraw.
+        grid.scroll(1, bg);
+        assert!(grid.damage.full_redraw);
+        assert_eq!(grid.damage.scrolled_lines, 0);
+
+        // Active selection also falls back to full_redraw.
+        grid.damage.clear();
+        grid.selection.active = true;
+        grid.scroll(1, bg);
+        assert!(grid.damage.full_redraw);
     }
 }

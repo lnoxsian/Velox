@@ -20,8 +20,8 @@ pub struct SearchMatch {
 #[derive(Debug, Default, Clone)]
 pub struct SearchScratch {
     pub lower_text: String,
-    pub byte_to_col: Vec<usize>,
-    pub byte_to_end_col: Vec<usize>,
+    pub byte_to_col: Vec<u16>,
+    pub byte_to_end_col: Vec<u16>,
 }
 
 impl SearchScratch {
@@ -220,6 +220,9 @@ impl SearchState {
         self.matches.clear();
 
         let history_len = grid.scrollback.len();
+        let mut registry_guard: Option<
+            std::sync::MutexGuard<'_, crate::screen::grid::CombiningRegistry>,
+        > = None;
 
         // 1. Scan active visible screen rows first (newest to oldest)
         for grid_y in (0..grid.height).rev() {
@@ -236,7 +239,7 @@ impl SearchState {
             let is_wrapped = grid.row_wrapped.get(physical_y).copied().unwrap_or(false);
             let abs_row = history_len + grid_y;
 
-            find_matches_in_row(
+            find_matches_in_row_with_registry(
                 row_cells,
                 abs_row,
                 &lower_query,
@@ -244,6 +247,7 @@ impl SearchState {
                 grid.default_bg,
                 &mut self.scratch,
                 &mut self.matches,
+                &mut registry_guard,
             );
             if self.matches.len() >= MAX_SEARCH_MATCHES {
                 self.matches.truncate(MAX_SEARCH_MATCHES);
@@ -255,7 +259,7 @@ impl SearchState {
         if self.matches.len() < MAX_SEARCH_MATCHES && history_len > 0 {
             grid.scrollback
                 .for_each_row_with_wrapped_rev(0, history_len - 1, |hist_idx, row_cells, is_wrapped| {
-                    find_matches_in_row(
+                    find_matches_in_row_with_registry(
                         row_cells,
                         hist_idx,
                         &lower_query,
@@ -263,6 +267,7 @@ impl SearchState {
                         grid.default_bg,
                         &mut self.scratch,
                         &mut self.matches,
+                        &mut registry_guard,
                     );
                     if self.matches.len() >= MAX_SEARCH_MATCHES {
                         self.matches.truncate(MAX_SEARCH_MATCHES);
@@ -341,6 +346,30 @@ pub fn find_matches_in_row(
     scratch: &mut SearchScratch,
     matches: &mut Vec<SearchMatch>,
 ) {
+    let mut registry_guard = None;
+    find_matches_in_row_with_registry(
+        row_cells,
+        abs_row,
+        lower_query,
+        is_wrapped,
+        default_bg,
+        scratch,
+        matches,
+        &mut registry_guard,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_matches_in_row_with_registry<'a>(
+    row_cells: &[Cell],
+    abs_row: usize,
+    lower_query: &str,
+    is_wrapped: bool,
+    default_bg: crate::screen::cell::Color,
+    scratch: &mut SearchScratch,
+    matches: &mut Vec<SearchMatch>,
+    registry_guard: &mut Option<std::sync::MutexGuard<'a, crate::screen::grid::CombiningRegistry>>,
+) {
     if row_cells.is_empty() || lower_query.is_empty() {
         return;
     }
@@ -371,6 +400,40 @@ pub fn find_matches_in_row(
         None => return, // Completely blank row
     };
 
+    // Fast path: check whether all cells are simple 1-column ASCII so we can skip
+    // populating `byte_to_col` / `byte_to_end_col` entirely and early-exit on short rows.
+    let all_simple_ascii = row_cells[..search_len].iter().all(|c| {
+        c.character.is_ascii()
+            && !c
+                .flags
+                .intersects(CellFlags::WIDE | CellFlags::WIDE_CONTINUATION)
+    });
+    if all_simple_ascii {
+        if search_len < lower_query.len() {
+            return;
+        }
+        scratch.lower_text.reserve(search_len);
+        for cell in &row_cells[..search_len] {
+            scratch.lower_text.push(cell.character.to_ascii_lowercase());
+        }
+        let mut search_offset = 0;
+        while search_offset < scratch.lower_text.len() {
+            if let Some(found_idx) = scratch.lower_text[search_offset..].find(lower_query) {
+                let match_start = search_offset + found_idx;
+                let match_end = match_start + lower_query.len();
+                matches.push(SearchMatch {
+                    abs_row,
+                    start_col: match_start,
+                    end_col: match_end,
+                });
+                search_offset = match_start + lower_query.len().max(1);
+            } else {
+                break;
+            }
+        }
+        return;
+    }
+
     let mut col = 0;
     while col < search_len {
         let cell = &row_cells[col];
@@ -385,13 +448,15 @@ pub fn find_matches_in_row(
             1
         };
         let end_col = (col + cell_w).min(row_cells.len());
+        let col_u16 = col.min(u16::MAX as usize) as u16;
+        let end_col_u16 = end_col.min(u16::MAX as usize) as u16;
 
         // Fast-path: ASCII characters (covers >99% of terminal cell workloads)
         if cell.character.is_ascii() {
             let lch = cell.character.to_ascii_lowercase();
             scratch.lower_text.push(lch);
-            scratch.byte_to_col.push(col);
-            scratch.byte_to_end_col.push(end_col);
+            scratch.byte_to_col.push(col_u16);
+            scratch.byte_to_end_col.push(end_col_u16);
             col += cell_w;
             continue;
         }
@@ -399,22 +464,25 @@ pub fn find_matches_in_row(
         // Handle combining character sequence if codepoint is in PUA registry
         if ('\u{100000}'..='\u{10ffff}').contains(&cell.character) {
             let reg_idx = (cell.character as u32 - 0x100000) as usize;
-            if let Ok(reg) = crate::screen::grid::get_combining_registry().lock() {
-                if let Some(seq) = reg.get_sequence(reg_idx) {
-                    for ch in seq.chars() {
-                        for lch in ch.to_lowercase() {
-                            let b_start = scratch.lower_text.len();
-                            scratch.lower_text.push(lch);
-                            let b_end = scratch.lower_text.len();
-                            for _ in b_start..b_end {
-                                scratch.byte_to_col.push(col);
-                                scratch.byte_to_end_col.push(end_col);
-                            }
+            if registry_guard.is_none() {
+                *registry_guard = crate::screen::grid::get_combining_registry().lock().ok();
+            }
+            if let Some(reg) = registry_guard.as_ref()
+                && let Some(seq) = reg.get_sequence(reg_idx)
+            {
+                for ch in seq.chars() {
+                    for lch in ch.to_lowercase() {
+                        let b_start = scratch.lower_text.len();
+                        scratch.lower_text.push(lch);
+                        let b_end = scratch.lower_text.len();
+                        for _ in b_start..b_end {
+                            scratch.byte_to_col.push(col_u16);
+                            scratch.byte_to_end_col.push(end_col_u16);
                         }
                     }
-                    col += cell_w;
-                    continue;
                 }
+                col += cell_w;
+                continue;
             }
         }
 
@@ -423,8 +491,8 @@ pub fn find_matches_in_row(
             scratch.lower_text.push(lch);
             let b_end = scratch.lower_text.len();
             for _ in b_start..b_end {
-                scratch.byte_to_col.push(col);
-                scratch.byte_to_end_col.push(end_col);
+                scratch.byte_to_col.push(col_u16);
+                scratch.byte_to_end_col.push(end_col_u16);
             }
         }
 
@@ -441,8 +509,8 @@ pub fn find_matches_in_row(
             let match_start = search_offset + found_idx;
             let match_end = match_start + lower_query.len();
             if match_end <= scratch.byte_to_col.len() && match_start < scratch.byte_to_col.len() {
-                let start_col = scratch.byte_to_col[match_start];
-                let end_col = scratch.byte_to_end_col[match_end - 1];
+                let start_col = scratch.byte_to_col[match_start] as usize;
+                let end_col = scratch.byte_to_end_col[match_end - 1] as usize;
                 matches.push(SearchMatch {
                     abs_row,
                     start_col,
@@ -863,5 +931,26 @@ mod tests {
 
         // Strictly capped at MAX_SEARCH_MATCHES
         assert_eq!(search.matches.len(), MAX_SEARCH_MATCHES);
+    }
+
+    #[test]
+    fn test_ascii_fast_path_skips_mapping_vecs_and_matches_accurately() {
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let mut grid = Grid::new(80, 4, fg, bg, 10, false);
+        grid.put_ascii_slice(b"Hello Velox velox!", fg, bg, None, CellFlags::empty());
+
+        let mut search = SearchState::new();
+        search.query = "velox".to_string();
+        search.recompute_matches(&grid);
+        assert_eq!(search.matches.len(), 2);
+        assert_eq!((search.matches[0].start_col, search.matches[0].end_col), (6, 11));
+        assert_eq!((search.matches[1].start_col, search.matches[1].end_col), (12, 17));
+        assert!(search.scratch.byte_to_col.is_empty());
+        assert!(search.scratch.byte_to_end_col.is_empty());
     }
 }

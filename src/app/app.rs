@@ -1372,6 +1372,124 @@ impl WindowState {
         self.needs_redraw = true;
     }
 
+    /// Aligns `pane`'s viewport so `abs_row` sits at the top row (or clamps to `0` at
+    /// live bottom / `history_len` at oldest scrollback) in a single instant frame.
+    ///
+    /// Leaves `grid.damage` untouched so the renderer's `can_smooth_scroll_fast`
+    /// (`scroll_rect_vertical`) pixel-blits overlapping rows for sub-screen jumps and
+    /// automatically falls back to a full pane redraw when crossing `scroll_offset == 0`
+    /// or jumping a full screen or more.
+    #[inline]
+    fn apply_prompt_scroll_to_pane(pane: &mut Pane, abs_row: usize) -> bool {
+        let grid = pane.terminal.active_grid_mut();
+        let history_len = grid.scrollback.len();
+        let target_offset = if abs_row >= history_len {
+            0
+        } else {
+            history_len.saturating_sub(abs_row).min(history_len)
+        };
+        if grid.scroll_offset != target_offset
+            || pane.smooth_scroll.subpixel_px != 0.0
+            || pane.smooth_scroll.anim_offset_px != 0.0
+        {
+            grid.scroll_offset = target_offset;
+            pane.smooth_scroll.reset();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Steps strictly 1 scrollback prompt up (`backwards = true`) or down
+    /// (`backwards = false`) relative to the current viewport top (`view_top`) in
+    /// O(log P) time with a single pane lookup and zero animation lag.
+    #[inline]
+    pub fn navigate_command_prompt(&mut self, backwards: bool) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active_tab_index) else {
+            return false;
+        };
+        let Some(pane) = tab.tree.find_pane_mut(tab.active_pane_id) else {
+            return false;
+        };
+        if pane.terminal.is_alt_screen {
+            return false;
+        }
+        let found = {
+            let grid = &pane.terminal.grid;
+            let history_len = grid.scrollback.len();
+            let view_top = history_len.saturating_sub(grid.scroll_offset);
+            let res = if backwards {
+                grid.command_blocks
+                    .prev_prompt_before(view_top)
+                    .map(|(id, row)| (Some(id), row))
+            } else if grid.scroll_offset == 0 {
+                return false;
+            } else {
+                match grid.command_blocks.next_prompt_after(view_top) {
+                    Some((id, row)) if row < history_len => Some((Some(id), row)),
+                    _ => Some((None, history_len)),
+                }
+            };
+            if log::log_enabled!(log::Level::Debug) {
+                let (prompt_count, min_prompt, max_prompt) = grid.command_blocks.prompt_stats();
+                log::debug!(
+                    "navigate_command_prompt(backwards={backwards}): view_top={view_top} -> {res:?} (sb_len={history_len}, infinite={}, persistence={:?}, scroll_offset={}, blocks={}, prompts={prompt_count}, prompt_range={min_prompt:?}..{max_prompt:?})",
+                    grid.scrollback.infinite,
+                    grid.scrollback.persistence_state(),
+                    grid.scroll_offset,
+                    grid.command_blocks.len()
+                );
+            }
+            res
+        };
+
+        let Some((new_nav_id, abs_row)) = found else {
+            return false;
+        };
+        pane.active_command_nav_id = new_nav_id;
+        if Self::apply_prompt_scroll_to_pane(pane, abs_row) {
+            self.content_dirty = true;
+            self.needs_redraw = true;
+        }
+        true
+    }
+
+    /// Selects the half-open `[C, D)` output range of the currently navigated
+    /// command block (or the most recent block if none is selected for navigation).
+    /// Refuses missing, incomplete, evicted, or empty ranges without modifying selection.
+    pub fn select_active_command_output(&mut self) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active_tab_index) else {
+            return false;
+        };
+        let Some(pane) = tab.tree.find_pane_mut(tab.active_pane_id) else {
+            return false;
+        };
+        if pane.terminal.is_alt_screen {
+            return false;
+        }
+        let target_block = if let Some(id) = pane.active_command_nav_id {
+            pane.terminal.grid.command_blocks.block_by_id(id)
+        } else {
+            pane.terminal.grid.command_blocks.last_block()
+        };
+        let Some(block) = target_block else {
+            return false;
+        };
+        if pane.terminal.grid.select_command_output(block.id).is_none() {
+            return false;
+        }
+        let history_len = pane.terminal.grid.scrollback.len();
+        let view_top = history_len.saturating_sub(pane.terminal.grid.scroll_offset);
+        let view_bot = view_top + pane.terminal.grid.height;
+        let start_row = pane.terminal.grid.selection.start_y;
+        if start_row < view_top || start_row >= view_bot {
+            Self::apply_prompt_scroll_to_pane(pane, start_row);
+        }
+        self.content_dirty = true;
+        self.needs_redraw = true;
+        true
+    }
+
     #[inline]
     pub fn recompute_search_matches(&mut self) {
         if let Some(tab) = self.tabs.get(self.active_tab_index) {
@@ -1487,10 +1605,19 @@ impl WindowState {
             return false;
         }
         let formatted = self.active_pane().terminal.format_paste(text);
-        if self.active_pane().terminal.scroll_on_keystroke {
-            let ap = self.active_pane_mut();
-            ap.terminal.active_grid_mut().scroll_offset = 0;
-            ap.smooth_scroll.reset();
+        let ap = self.active_pane_mut();
+        ap.active_command_nav_id = None;
+        if ap.terminal.scroll_on_keystroke {
+            let grid = ap.terminal.active_grid_mut();
+            if grid.scroll_offset != 0
+                || ap.smooth_scroll.subpixel_px != 0.0
+                || ap.smooth_scroll.anim_offset_px != 0.0
+            {
+                grid.scroll_offset = 0;
+                grid.damage.mark_all();
+                ap.smooth_scroll.reset();
+                self.content_dirty = true;
+            }
         }
         self.write_to_active_pane(formatted.into_bytes());
         self.last_key_instant = std::time::Instant::now();
@@ -1623,10 +1750,12 @@ impl WindowState {
         }
     }
 
-    pub fn recalculate_panes_layout(
+    pub fn recalculate_panes_layout_into(
         &self,
         tab_index: usize,
-    ) -> (Vec<PaneRect>, Vec<SeparatorRect>) {
+        pane_rects: &mut Vec<PaneRect>,
+        sep_rects: &mut Vec<SeparatorRect>,
+    ) {
         let size = self.window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -1641,7 +1770,7 @@ impl WindowState {
         let total_h = (height as f32 - csd_h - tab_bar_h - bottom_bars_h).max(10.0);
 
         if let Some(tab) = self.tabs.get(tab_index) {
-            tab.tree.calculate_layout(
+            tab.tree.calculate_layout_into(
                 total_x,
                 total_y,
                 total_w,
@@ -1654,29 +1783,43 @@ impl WindowState {
                 self.default_font_size,
                 self.min_cols,
                 self.min_rows,
-            )
+                pane_rects,
+                sep_rects,
+            );
         } else {
-            (Vec::new(), Vec::new())
+            pane_rects.clear();
+            sep_rects.clear();
         }
+    }
+
+    pub fn recalculate_panes_layout(
+        &self,
+        tab_index: usize,
+    ) -> (Vec<PaneRect>, Vec<SeparatorRect>) {
+        let mut pane_rects = Vec::with_capacity(8);
+        let mut sep_rects = Vec::with_capacity(8);
+        self.recalculate_panes_layout_into(tab_index, &mut pane_rects, &mut sep_rects);
+        (pane_rects, sep_rects)
     }
 
     pub fn sync_tab_panes_dimensions(&mut self, tab_index: usize) {
         let (pane_rects, _) = self.recalculate_panes_layout(tab_index);
 
         if let Some(tab) = self.tabs.get_mut(tab_index) {
-            for rect in pane_rects {
-                if let Some(pane) = tab.tree.find_pane_mut(rect.pane_id) {
-                    let cw = rect.cell_width as u32;
-                    let ch = rect.cell_height as u32;
-                    pane.terminal.set_cell_dimensions(cw, ch);
-                    if pane.terminal.grid.width != rect.cols
-                        || pane.terminal.grid.height != rect.rows
-                    {
-                        pane.terminal.resize(rect.cols as u32, rect.rows as u32);
-                        crate::diagnostics::ResizeStats::record_pty_resize();
-                        let _ = pane.pty_master.resize(rect.cols as u16, rect.rows as u16);
-                        pane.terminal.active_grid_mut().mark_all_dirty();
-                    }
+            // Both `calculate_layout` and `collect_panes_mut` walk the tree in left-to-right DFS order.
+            let panes = tab.tree.collect_panes_mut();
+            for (rect, pane) in pane_rects.iter().zip(panes) {
+                debug_assert_eq!(pane.id, rect.pane_id);
+                let cw = rect.cell_width as u32;
+                let ch = rect.cell_height as u32;
+                pane.terminal.set_cell_dimensions(cw, ch);
+                if pane.terminal.grid.width != rect.cols
+                    || pane.terminal.grid.height != rect.rows
+                {
+                    pane.terminal.resize(rect.cols as u32, rect.rows as u32);
+                    crate::diagnostics::ResizeStats::record_pty_resize();
+                    let _ = pane.pty_master.resize(rect.cols as u16, rect.rows as u16);
+                    pane.terminal.active_grid_mut().mark_all_dirty();
                 }
             }
         }
@@ -2286,7 +2429,8 @@ impl WindowState {
             self.window.set_title(&active_tab.current_title);
             self.current_title = active_tab.current_title.clone();
             self.tab_bar_dirty = true;
-            self.renderer.damage.mark_all();
+            self.renderer.prev_csd_hash = 0;
+            self.needs_redraw = true;
         }
     }
 
@@ -2361,7 +2505,7 @@ impl WindowState {
 
     fn prepare_pane_render_data<'a>(
         pane_rects: &[crate::app::split::PaneRect],
-        active_tab: &'a Tab,
+        panes: &[&'a Pane],
         active_pane_id: PaneId,
         cursor_blink_enabled: bool,
         cursor_blink_on: bool,
@@ -2369,45 +2513,44 @@ impl WindowState {
     ) -> Vec<CpuPaneRenderData<'a>> {
         let mut pane_render_datas = Vec::with_capacity(pane_rects.len());
 
-        for rect in pane_rects {
-            if let Some(pane) = active_tab.tree.find_pane(rect.pane_id) {
-                let active_grid = pane.terminal.active_grid();
-                let width = active_grid.width;
-                let offset = active_grid.scroll_offset;
-                let is_active = pane.id == active_pane_id;
+        for (rect, &pane) in pane_rects.iter().zip(panes.iter()) {
+            debug_assert_eq!(pane.id, rect.pane_id);
+            let active_grid = pane.terminal.active_grid();
+            let width = active_grid.width;
+            let offset = active_grid.scroll_offset;
+            let is_active = pane.id == active_pane_id;
 
-                let cursor_visible = Self::compute_cursor_visibility(
-                    is_active,
-                    offset,
-                    active_grid.cursor.visible,
-                    cursor_blink_enabled,
-                    cursor_blink_on,
-                );
+            let cursor_visible = Self::compute_cursor_visibility(
+                is_active,
+                offset,
+                active_grid.cursor.visible,
+                cursor_blink_enabled,
+                cursor_blink_on,
+            );
 
-                let cursor_shape = if !is_focused
-                    && active_grid.cursor.shape == crate::screen::cursor::CursorShape::Block
-                {
-                    crate::screen::cursor::CursorShape::HollowBlock
-                } else {
-                    active_grid.cursor.shape
-                };
+            let cursor_shape = if !is_focused
+                && active_grid.cursor.shape == crate::screen::cursor::CursorShape::Block
+            {
+                crate::screen::cursor::CursorShape::HollowBlock
+            } else {
+                active_grid.cursor.shape
+            };
 
-                let display_cursor_x = active_grid.cursor.x.min(width.saturating_sub(1));
+            let display_cursor_x = active_grid.cursor.x.min(width.saturating_sub(1));
 
-                pane_render_datas.push(CpuPaneRenderData {
-                    pane_id: pane.id,
-                    rect: *rect,
-                    cells: &active_grid.cells,
-                    grid: active_grid,
-                    font_size: pane.font_size,
-                    theme: &pane.terminal.theme,
-                    bold_is_bright: pane.terminal.bold_is_bright,
-                    cursor_visible,
-                    cursor_shape,
-                    display_cursor_x,
-                    is_active,
-                });
-            }
+            pane_render_datas.push(CpuPaneRenderData {
+                pane_id: pane.id,
+                rect: *rect,
+                cells: &active_grid.cells,
+                grid: active_grid,
+                font_size: pane.font_size,
+                theme: &pane.terminal.theme,
+                bold_is_bright: pane.terminal.bold_is_bright,
+                cursor_visible,
+                cursor_shape,
+                display_cursor_x,
+                is_active,
+            });
         }
 
         pane_render_datas
@@ -2448,35 +2591,36 @@ impl WindowState {
         // 4. Compute layouts & active pane
         let (mut pane_rects, mut sep_rects) = self.recalculate_panes_layout(self.active_tab_index);
 
-        // Ensure all pane terminals are synchronized with the computed layout before rendering.
-        // If split ratio or window dimensions changed without a layout sync, sync now so that
-        // the grid cells and reflow are always 100% consistent with the pane bounds.
+        // Ensure all pane terminals are synchronized with the computed layout before rendering
+        // in a single left-to-right DFS pass (avoiding O(P²) `find_pane` lookups).
         let mut needs_layout_sync = false;
         if let Some(tab) = self.tabs.get(self.active_tab_index) {
-            for rect in &pane_rects {
-                if let Some(pane) = tab.tree.find_pane(rect.pane_id) {
-                    if pane.terminal.grid.width != rect.cols
-                        || pane.terminal.grid.height != rect.rows
-                        || pane.terminal.cell_width_px != rect.cell_width as u32
-                        || pane.terminal.cell_height_px != rect.cell_height as u32
-                    {
-                        needs_layout_sync = true;
-                        break;
-                    }
+            let panes = tab.tree.collect_panes();
+            for (rect, pane) in pane_rects.iter().zip(panes.iter()) {
+                debug_assert_eq!(pane.id, rect.pane_id);
+                if pane.terminal.grid.width != rect.cols
+                    || pane.terminal.grid.height != rect.rows
+                    || pane.terminal.cell_width_px != rect.cell_width as u32
+                    || pane.terminal.cell_height_px != rect.cell_height as u32
+                {
+                    needs_layout_sync = true;
+                    break;
                 }
             }
         }
         if needs_layout_sync {
             self.sync_active_tab_layout();
             self.search.matches_dirty = true;
-            let (new_pane_rects, new_sep_rects) =
-                self.recalculate_panes_layout(self.active_tab_index);
-            pane_rects = new_pane_rects;
-            sep_rects = new_sep_rects;
+            self.recalculate_panes_layout_into(
+                self.active_tab_index,
+                &mut pane_rects,
+                &mut sep_rects,
+            );
         }
 
         let active_tab = &self.tabs[self.active_tab_index];
         let active_pane_id = active_tab.active_pane_id;
+        let panes = active_tab.tree.collect_panes();
         let active_pane_rect = pane_rects
             .iter()
             .find(|r| r.pane_id == active_pane_id)
@@ -2491,9 +2635,10 @@ impl WindowState {
         );
 
         let fallback_theme;
-        let active_theme = if let Some(active_pane) = active_tab.tree.find_pane(active_pane_id) {
+        let active_theme = if let Some(active_pane) = panes.iter().find(|p| p.id == active_pane_id)
+        {
             &active_pane.terminal.theme
-        } else if let Some(first_pane) = active_tab.tree.panes().first() {
+        } else if let Some(first_pane) = panes.first() {
             &first_pane.terminal.theme
         } else {
             fallback_theme = crate::theme::theme::Theme::default();
@@ -2512,7 +2657,7 @@ impl WindowState {
 
         let cpu_pane_render_datas = Self::prepare_pane_render_data(
             &pane_rects,
-            active_tab,
+            &panes,
             active_pane_id,
             self.cursor_blink_enabled,
             self.cursor_blink_on,
@@ -2520,13 +2665,11 @@ impl WindowState {
         );
 
         if self.smooth_scroll_enabled {
-            for rect in &pane_rects {
-                if let Some(pane) = active_tab.tree.find_pane(rect.pane_id) {
-                    let cell_h = rect.cell_height.round().max(1.0) as u32;
-                    let (vis_offset, sub_y) = pane.visual_scroll_position(cell_h);
-                    self.renderer
-                        .set_pane_smooth_scroll(pane.id, vis_offset, sub_y);
-                }
+            for (rect, pane) in pane_rects.iter().zip(panes.iter()) {
+                let cell_h = rect.cell_height.round().max(1.0) as u32;
+                let (vis_offset, sub_y) = pane.visual_scroll_position(cell_h);
+                self.renderer
+                    .set_pane_smooth_scroll(pane.id, vis_offset, sub_y);
             }
         }
 
@@ -2614,11 +2757,15 @@ impl WindowState {
                 &metrics,
             );
             if csd_redrawn {
-                final_damage = Some(crate::window::DamageRect {
+                let csd_damage = crate::window::DamageRect {
                     x: 0,
                     y: 0,
                     width: self.renderer.viewport_width,
-                    height: self.renderer.viewport_height,
+                    height: csd_height.min(self.renderer.viewport_height),
+                };
+                final_damage = Some(match final_damage {
+                    Some(dmg) => dmg.union(csd_damage),
+                    None => csd_damage,
                 });
             }
 
@@ -2666,7 +2813,10 @@ impl WindowState {
             && std::time::Instant::now() < until
             && let Some(bell_damage) = self.renderer.draw_visual_bell_border()
         {
-            final_damage = Some(bell_damage);
+            final_damage = Some(match final_damage {
+                Some(dmg) => dmg.union(bell_damage),
+                None => bell_damage,
+            });
         }
 
         self.window.present_frame(
@@ -2722,10 +2872,16 @@ impl WindowState {
             height_changed = self.apply_csd_metrics(new_metrics);
             changed = true;
         }
-        self.double_click_timeout_ms =
-            crate::window::desktop::detect_double_click_timeout_ms() as u128;
+        if changed || self.double_click_timeout_ms == 0 {
+            self.double_click_timeout_ms =
+                crate::window::desktop::detect_double_click_timeout_ms() as u128;
+        }
 
-        if self.window.uses_csd() {
+        if self.window.uses_csd()
+            && (changed
+                || self.renderer.csd_title_font.is_none()
+                || self.renderer.csd_icons.is_none())
+        {
             let text_scale = crate::window::desktop::detect_text_scaling_factor() * dpi_scale as f32;
             let next_key = crate::window::desktop::detect_titlebar_font()
                 .map(|s| s.cache_key(text_scale));
@@ -2914,6 +3070,17 @@ impl WindowState {
         self.smooth_scroll_enabled = new_config.smooth_scroll();
         self.cursor_blink_enabled = new_config.cursor_blink().unwrap_or(true);
         self.hide_mouse_on_typing = new_config.hide_mouse_on_typing().unwrap_or(true);
+
+        let scroll_on_output = new_config.scroll_on_output().unwrap_or(true);
+        let scroll_on_keystroke = new_config.scroll_on_keystroke().unwrap_or(true);
+        let bold_is_bright = new_config.bold_is_bright().unwrap_or(true);
+        for tab in &mut self.tabs {
+            for pane in tab.tree.panes_mut() {
+                pane.terminal.scroll_on_output = scroll_on_output;
+                pane.terminal.scroll_on_keystroke = scroll_on_keystroke;
+                pane.terminal.bold_is_bright = bold_is_bright;
+            }
+        }
 
         if new_config.repeat_delay().is_some() || new_config.repeat_rate().is_some() {
             self.window.set_key_repeat(new_config.repeat_delay(), new_config.repeat_rate());
@@ -4331,7 +4498,7 @@ impl App {
             let mut min_next_wake: Option<std::time::Instant> = None;
 
             for ws in self.windows.values_mut() {
-                if ws.window.csd_title_bar_height() > 0 {
+                if ws.is_focused && ws.window.csd_title_bar_height() > 0 {
                     let elapsed = now.duration_since(ws.last_csd_theme_poll);
                     let next_wake = if elapsed >= CSD_THEME_POLL_INTERVAL {
                         ws.update_csd_theme_if_changed();
@@ -4942,6 +5109,37 @@ mod tests {
                 b: 0x33
             }
         );
+    }
+
+    #[test]
+    fn test_apply_config_reload_updates_scroll_behavior() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws.active_pane_mut().terminal.scroll_on_keystroke = false;
+        ws.active_pane_mut().terminal.scroll_on_output = false;
+
+        let toml_str = r##"
+            [window]
+            scroll_on_keystroke = true
+            scroll_on_output = true
+        "##;
+        let (new_cfg, diags) = crate::config::loader::load_from_str(toml_str);
+        assert!(diags.is_empty());
+
+        ws.apply_config_reload(&new_cfg, &diags);
+        assert!(ws.active_pane().terminal.scroll_on_keystroke);
+        assert!(ws.active_pane().terminal.scroll_on_output);
+
+        let toml_off = r##"
+            [window]
+            scroll_on_keystroke = false
+            scroll_on_output = false
+        "##;
+        let (off_cfg, off_diags) = crate::config::loader::load_from_str(toml_off);
+        assert!(off_diags.is_empty());
+
+        ws.apply_config_reload(&off_cfg, &off_diags);
+        assert!(!ws.active_pane().terminal.scroll_on_keystroke);
+        assert!(!ws.active_pane().terminal.scroll_on_output);
     }
 
     #[test]

@@ -819,6 +819,40 @@ impl SplitTree {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn calculate_layout_into(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        separator_size: f32,
+        padding_x: f32,
+        padding_y: f32,
+        base_cw: u32,
+        base_ch: u32,
+        base_font_size: f32,
+        min_cols: usize,
+        min_rows: usize,
+        pane_rects: &mut Vec<PaneRect>,
+        sep_rects: &mut Vec<SeparatorRect>,
+    ) {
+        pane_rects.clear();
+        sep_rects.clear();
+        let ctx = SplitLayoutContext {
+            sep_size: separator_size,
+            padding_x,
+            padding_y,
+            base_cw_f: base_cw.max(1) as f32,
+            base_ch_f: base_ch.max(1) as f32,
+            base_font_size,
+            min_cols,
+            min_rows,
+        };
+        self.root
+            .calculate_layout(x, y, width, height, &ctx, pane_rects, sep_rects);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn calculate_layout(
         &self,
         x: f32,
@@ -836,18 +870,22 @@ impl SplitTree {
     ) -> (Vec<PaneRect>, Vec<SeparatorRect>) {
         let mut pane_rects = Vec::with_capacity(8);
         let mut sep_rects = Vec::with_capacity(8);
-        let ctx = SplitLayoutContext {
-            sep_size: separator_size,
+        self.calculate_layout_into(
+            x,
+            y,
+            width,
+            height,
+            separator_size,
             padding_x,
             padding_y,
-            base_cw_f: base_cw.max(1) as f32,
-            base_ch_f: base_ch.max(1) as f32,
+            base_cw,
+            base_ch,
             base_font_size,
             min_cols,
             min_rows,
-        };
-        self.root
-            .calculate_layout(x, y, width, height, &ctx, &mut pane_rects, &mut sep_rects);
+            &mut pane_rects,
+            &mut sep_rects,
+        );
         (pane_rects, sep_rects)
     }
 

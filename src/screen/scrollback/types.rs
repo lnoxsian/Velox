@@ -111,11 +111,40 @@ impl std::ops::DerefMut for Row {
     }
 }
 
+pub const ROW_LEN_MASK: u32 = 0x7fff_ffff;
+pub const ROW_WRAPPED_BIT: u32 = 0x8000_0000;
+
+/// Compact 8-byte scrollback row metadata with `wrapped` packed into the MSB of `len`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowMeta {
     pub start: u32,
-    pub len: u32,
-    pub wrapped: bool,
+    len_and_wrapped: u32,
+}
+
+impl RowMeta {
+    #[inline(always)]
+    pub const fn new(start: u32, len: u32, wrapped: bool) -> Self {
+        let len_and_wrapped = (len & ROW_LEN_MASK) | if wrapped { ROW_WRAPPED_BIT } else { 0 };
+        Self {
+            start,
+            len_and_wrapped,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn len(self) -> u32 {
+        self.len_and_wrapped & ROW_LEN_MASK
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub const fn wrapped(self) -> bool {
+        (self.len_and_wrapped & ROW_WRAPPED_BIT) != 0
+    }
 }
 
 /// Contiguous memory storage for a chunk of serialized scrollback rows.
@@ -148,15 +177,11 @@ impl Chunk {
         let Ok(len) = u32::try_from(cells.len()) else {
             return;
         };
-        if start.checked_add(len).is_none() {
+        if len > ROW_LEN_MASK || start.checked_add(len).is_none() {
             return;
         }
         self.cells.extend_from_slice(cells);
-        self.rows.push(RowMeta {
-            start,
-            len,
-            wrapped,
-        });
+        self.rows.push(RowMeta::new(start, len, wrapped));
     }
 
     #[inline(always)]
@@ -191,12 +216,12 @@ impl Chunk {
     pub fn get_row_view(&self, row_offset: usize) -> Option<(&[Cell], bool)> {
         let meta = self.rows.get(row_offset)?;
         let start = meta.start as usize;
-        let len = meta.len as usize;
+        let len = meta.len() as usize;
         let end = start.checked_add(len)?;
         if start > self.cells.len() || end > self.cells.len() {
             return None;
         }
-        Some((&self.cells[start..end], meta.wrapped))
+        Some((&self.cells[start..end], meta.wrapped()))
     }
 }
 
@@ -225,4 +250,27 @@ pub fn trim_trailing_blank_cells(cells: &[Cell], default_bg: Option<Color>) -> &
         }
     }
     &cells[..len]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_row_meta_packed_is_8_bytes_and_roundtrips() {
+        assert_eq!(std::mem::size_of::<RowMeta>(), 8);
+        let unwrapped = RowMeta::new(12, 80, false);
+        assert_eq!(unwrapped.start, 12);
+        assert_eq!(unwrapped.len(), 80);
+        assert!(!unwrapped.wrapped());
+
+        let wrapped = RowMeta::new(100, 1024, true);
+        assert_eq!(wrapped.start, 100);
+        assert_eq!(wrapped.len(), 1024);
+        assert!(wrapped.wrapped());
+
+        let empty = RowMeta::new(0, 0, true);
+        assert!(empty.is_empty());
+        assert!(empty.wrapped());
+    }
 }

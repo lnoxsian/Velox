@@ -146,6 +146,7 @@ impl Scrollback {
     fn sync_storage_completions(&mut self) {
         if let Some(storage) = self.storage.as_mut()
             && storage.writer_registered
+            && !storage.in_flight_chunks.is_empty()
         {
             storage.drain_completions();
             if storage.state() == PersistenceState::Disabled {
@@ -464,6 +465,120 @@ impl Scrollback {
         }
     }
 
+    /// Iterates scrollback rows from `start_idx` to `end_idx` inclusive in chunk batches,
+    /// passing each row's `(abs_row, cells, wrapped)` and decompressing each disk chunk once.
+    pub fn for_each_row_with_wrapped(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+        mut f: impl FnMut(usize, &[Cell], bool),
+    ) {
+        if start_idx > end_idx {
+            return;
+        }
+        let total_len = self.len();
+        if start_idx >= total_len {
+            return;
+        }
+        let clamped_end = end_idx.min(total_len.saturating_sub(1));
+
+        if let Some(storage) = &self.storage {
+            let total_disk = storage.total_disk_lines as usize;
+            let in_flight_len = storage.in_flight_lines as usize;
+            let pending_len = storage.pending_chunk.len();
+            let mut cur = start_idx;
+
+            if cur < total_disk {
+                let disk_end = clamped_end.min(total_disk - 1);
+                if let Some(mut chunk_idx) = storage.find_disk_chunk_index(cur) {
+                    while cur <= disk_end {
+                        let Some(meta) = storage.chunks.get(chunk_idx).copied() else {
+                            break;
+                        };
+                        let chunk_start = meta.first_line as usize;
+                        let chunk_lines = meta.line_count as usize;
+                        if chunk_lines == 0 {
+                            chunk_idx += 1;
+                            continue;
+                        }
+                        let chunk_end = chunk_start.saturating_add(chunk_lines - 1);
+                        let range_end = disk_end.min(chunk_end);
+                        let loaded = storage.with_disk_chunk(chunk_idx, |chunk| {
+                            for abs_y in cur..=range_end {
+                                if let Some((cells, wrapped)) =
+                                    chunk.get_row_view(abs_y - chunk_start)
+                                {
+                                    f(abs_y, cells, wrapped);
+                                }
+                            }
+                        });
+                        if loaded.is_none() {
+                            break;
+                        }
+                        cur = range_end + 1;
+                        chunk_idx += 1;
+                    }
+                }
+            }
+
+            if cur <= clamped_end && cur < total_disk.saturating_add(in_flight_len) {
+                let mut chunk_base = total_disk;
+                for inf in &storage.in_flight_chunks {
+                    let len = inf.chunk.len();
+                    let chunk_end = chunk_base.saturating_add(len);
+                    if cur < chunk_end && cur <= clamped_end {
+                        let end_row = clamped_end.min(chunk_end - 1);
+                        for abs_y in cur..=end_row {
+                            if let Some((cells, wrapped)) =
+                                inf.chunk.get_row_view(abs_y - chunk_base)
+                            {
+                                f(abs_y, cells, wrapped);
+                            }
+                        }
+                        cur = end_row + 1;
+                    }
+                    chunk_base = chunk_end;
+                    if cur > clamped_end {
+                        break;
+                    }
+                }
+            }
+
+            let pending_base = total_disk.saturating_add(in_flight_len);
+            let pending_end = pending_base.saturating_add(pending_len);
+            if cur <= clamped_end && cur >= pending_base && cur < pending_end {
+                let end_row = clamped_end.min(pending_end - 1);
+                for abs_y in cur..=end_row {
+                    if let Some((cells, wrapped)) =
+                        storage.pending_chunk.get_row_view(abs_y - pending_base)
+                    {
+                        f(abs_y, cells, wrapped);
+                    }
+                }
+                cur = end_row + 1;
+            }
+
+            let hot_base = pending_end;
+            if cur <= clamped_end && cur >= hot_base && !self.hot_rows.is_empty() {
+                let start_hot = cur - hot_base;
+                let end_hot = (clamped_end - hot_base).min(self.hot_rows.len() - 1);
+                for h in start_hot..=end_hot {
+                    let row = &self.hot_rows[h];
+                    f(hot_base + h, &row.cells, row.wrapped);
+                }
+            }
+            return;
+        }
+
+        if !self.hot_rows.is_empty() {
+            let end_hot = clamped_end.min(self.hot_rows.len() - 1);
+            for h in start_idx..=end_hot {
+                let row = &self.hot_rows[h];
+                f(h, &row.cells, row.wrapped);
+            }
+        }
+    }
+
     /// Iterates scrollback rows from `end_idx` down to `start_idx` in chunk batches,
     /// decompressing each disk chunk at most once. Returning `false` from `f` stops early.
     pub fn for_each_row_with_wrapped_rev(
@@ -625,10 +740,7 @@ impl Scrollback {
                 storage.pending_chunk.cells.shrink_to_fit();
                 storage.pending_chunk.rows.shrink_to_fit();
                 storage.chunks.clear();
-                if let Ok(mut cache) = storage.local_cache.lock() {
-                    cache.clear();
-                }
-                storage.trim_memory();
+                storage.shrink_io_buffers_no_flush();
                 if let Ok(mut global_cache) = storage.global_cache.lock() {
                     global_cache.invalidate_storage(storage.id);
                 }

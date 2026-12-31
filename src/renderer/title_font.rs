@@ -30,6 +30,7 @@ pub struct CsdTitleFont {
     scale: PxScale,
     ascent: f32,
     descent: f32,
+    ellipsis_width: f32,
     glyphs: AHashMap<char, Option<CachedTitleGlyph>>,
 }
 
@@ -85,6 +86,12 @@ impl CsdTitleFont {
         let scaled = font.as_scaled(scale);
         let ascent = scaled.ascent();
         let descent = scaled.descent();
+        let ellipsis_gid = font.glyph_id('…');
+        let ellipsis_width = if ellipsis_gid.0 != 0 {
+            scaled.h_advance(ellipsis_gid)
+        } else {
+            0.0
+        };
 
         Some(Self {
             cache_key: spec.cache_key(safe_scale),
@@ -92,6 +99,7 @@ impl CsdTitleFont {
             scale,
             ascent,
             descent,
+            ellipsis_width,
             glyphs: AHashMap::new(),
         })
     }
@@ -106,12 +114,12 @@ impl CsdTitleFont {
         (self.ascent - self.descent).max(1.0)
     }
 
-    fn rasterize_glyph(&mut self, ch: char) -> Option<CachedTitleGlyph> {
+    fn rasterize_glyph(&mut self, ch: char) -> Option<&CachedTitleGlyph> {
         if self.glyphs.len() >= MAX_TITLE_GLYPH_CACHE {
             self.glyphs.clear();
         }
-        if let Some(entry) = self.glyphs.get(&ch) {
-            return entry.clone();
+        if self.glyphs.contains_key(&ch) {
+            return self.glyphs.get(&ch).and_then(|e| e.as_ref());
         }
 
         let gid = self.font.glyph_id(ch);
@@ -167,8 +175,7 @@ impl CsdTitleFont {
             })
         };
 
-        self.glyphs.insert(ch, cached.clone());
-        cached
+        self.glyphs.entry(ch).or_insert(cached).as_ref()
     }
 
     /// Measures exact proportional pixel width of `text` including kerning.
@@ -227,7 +234,11 @@ impl CsdTitleFont {
         }
 
         let ellipsis = '…';
-        let ellipsis_w = self.measure_width("…", safe_fb);
+        let ellipsis_w = if self.ellipsis_width > 0.0 {
+            self.ellipsis_width
+        } else {
+            safe_fb
+        };
         let full_w = self.measure_width(text, safe_fb);
 
         let (render_text, use_ellipsis, total_w) = if full_w <= safe_width {

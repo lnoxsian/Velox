@@ -2804,10 +2804,32 @@ impl CpuRenderer {
             && scroll_delta_px.unsigned_abs() < text_h
             && tile_x < max_x;
 
-        let pane_full_redraw = self.damage.full_redraw
+        let top_py = py_offset;
+        let bottom_py = py_offset
+            .saturating_add((grid_h as u32).saturating_mul(cell_h))
+            .min(max_y);
+        let base_full_redraw = self.damage.full_redraw
             || grid.damage.full_redraw
             || pane_layout_changed
             || (scroll_changed && !can_smooth_scroll_fast);
+
+        // Task 16: 1-line scroll fast path via pane-clipped vertical blit.
+        let can_scroll_optimize = !base_full_redraw
+            && !can_smooth_scroll_fast
+            && !has_subpixel
+            && effective_scroll_offset == 0
+            && grid.damage.scrolled_lines == 1
+            && grid.scroll_offset == 0
+            && !grid.selection.active
+            && self.active_search_matches.is_empty()
+            && opacity >= 0.999
+            && (state.last_dim - pane_effective_dim).abs() <= 0.001
+            && grid.damage.dirty_indices().len() <= 3
+            && tile_x < max_x
+            && bottom_py > top_py.saturating_add(cell_h);
+
+        let pane_full_redraw =
+            base_full_redraw || (grid.damage.scrolled_lines > 0 && !can_scroll_optimize);
 
         let already_cleared = self.damage.full_redraw && default_pane_bg == self.palette.default_bg;
         if pane_full_redraw && !already_cleared {
@@ -2849,31 +2871,17 @@ impl CpuRenderer {
             (text_clip_y_min, text_clip_y_max)
         };
 
-        // Task 16: 1-line scroll fast path via copy_within
-        let can_scroll_optimize = !pane_full_redraw
-            && !can_smooth_scroll_fast
-            && !has_subpixel
-            && effective_scroll_offset == 0
-            && grid.damage.scrolled_lines == 1
-            && grid.scroll_offset == 0
-            && !grid.selection.active
-            && self.active_search_matches.is_empty()
-            && !pane_layout_changed
-            && opacity >= 0.999
-            && (state.last_dim - pane_effective_dim).abs() <= 0.001
-            && grid.damage.dirty_indices().len() <= 3;
-
         if can_scroll_optimize {
-            let top_py = py_offset;
-            let bottom_py = py_offset
-                .saturating_add((grid_h as u32).saturating_mul(cell_h))
-                .min(max_y);
-            if bottom_py > top_py.saturating_add(cell_h) {
-                self.framebuffer
-                    .scroll_region_up(top_py, bottom_py, cell_h, default_pane_bg);
-                pane_min_y = pane_min_y.min(top_py);
-                pane_max_y = pane_max_y.max(bottom_py);
-            }
+            self.framebuffer.scroll_rect_vertical(
+                tile_x,
+                top_py,
+                max_x.saturating_sub(tile_x),
+                bottom_py - top_py,
+                -(cell_h as i32),
+                default_pane_bg,
+            );
+            pane_min_y = pane_min_y.min(top_py);
+            pane_max_y = pane_max_y.max(bottom_py);
         }
 
         // Task 3: Hoist pane glyph cache selection outside the row loop
@@ -2965,6 +2973,12 @@ impl CpuRenderer {
                 if grid.cursor.y + vr_offset < row_count {
                     dirty_map[grid.cursor.y + vr_offset] = true;
                 }
+                if let Some((_, _, old_y, _)) = state.last_cursor_info
+                    && old_y > 0
+                    && (old_y - 1 + vr_offset) < row_count
+                {
+                    dirty_map[old_y - 1 + vr_offset] = true;
+                }
             }
             if state.last_cursor_info != current_cursor_info {
                 if let Some((_, _, old_y, _)) = state.last_cursor_info {
@@ -2994,7 +3008,7 @@ impl CpuRenderer {
                     vis_max,
                 );
             }
-            if blink_changed {
+            if blink_changed && grid.has_blink_cells {
                 for vr in 0..row_count {
                     if !dirty_map[vr] {
                         let r_signed = if has_subpixel {
@@ -3033,6 +3047,24 @@ impl CpuRenderer {
                 .entry(font_key)
                 .or_insert_with(|| base.create_pane_cache(font_size))
         };
+
+        if dirty_rows.is_empty() {
+            state.last_rect = Some(pane.rect);
+            state.last_is_active = pane.is_active;
+            state.last_is_focused = is_focused;
+            state.last_dim = pane_effective_dim;
+            state.last_font_size = font_size;
+            state.last_cell_height = cell_h;
+            state.last_scroll_offset = grid.scroll_offset;
+            state.last_visual_scroll_px = current_visual_scroll_px;
+            state.last_cursor_info = current_cursor_info;
+            state.last_selection_bounds = selection_bounds;
+            return if pane_min_y < pane_max_y {
+                Some((pane_min_y, pane_max_y))
+            } else {
+                None
+            };
+        }
 
         let mut stack_resolved = [ResolvedCell {
             fg: 0,
@@ -3773,9 +3805,9 @@ impl CpuRenderer {
             0.0
         };
         let effective_theme = if effective_dim > 0.0 {
-            base_theme.dimmed(effective_dim)
+            std::borrow::Cow::Owned(base_theme.dimmed(effective_dim))
         } else {
-            base_theme.clone()
+            std::borrow::Cow::Borrowed(base_theme)
         };
 
         // 1. Sync theme updates
@@ -3788,6 +3820,8 @@ impl CpuRenderer {
         let blink_on = (self.start_time.elapsed().as_millis() / 500).is_multiple_of(2);
         let blink_changed = blink_on != self.prev_blink_on;
         self.prev_blink_on = blink_on;
+        let any_pane_may_blink = blink_changed
+            && panes.iter().any(|p| p.grid.has_blink_cells);
 
         let active_color = active_separator_color_override
             .map(|c| PackedColor::from_color(c).to_u32())
@@ -3810,7 +3844,7 @@ impl CpuRenderer {
 
         let force_redraw = self.damage.full_redraw
             || any_pane_damage
-            || blink_changed
+            || any_pane_may_blink
             || tab_bar_dirty
             || separators_dirty;
 
@@ -4542,5 +4576,353 @@ mod tests {
         let pane = make_single_pane_data(&grid, &theme, cw, ch);
         renderer.render_splits(&[pane], &[], 1.0, 0.0, true, Some(&mut target), None, None, None);
         assert_eq!(target, renderer.framebuffer.pixels);
+    }
+
+    fn fill_grid_distinct_rows(
+        grid: &mut Grid,
+        fg: crate::screen::cell::Color,
+        bg: crate::screen::cell::Color,
+    ) {
+        let chars = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        for y in 0..grid.height {
+            grid.cursor.x = 0;
+            grid.cursor.y = y;
+            let ch = chars[y % chars.len()];
+            let line = vec![ch; grid.width.min(6)];
+            grid.put_ascii_slice(&line, fg, bg, None, CellFlags::empty());
+        }
+    }
+
+    #[test]
+    fn test_scroll_damage_falls_back_to_full_redraw_when_more_than_three_rows_dirty() {
+        let theme = Theme::default();
+        let mut renderer = CpuRenderer::new("monospace", 14.0, 1.0, &theme, 200, 180, true, 1.0);
+        let cw = renderer.glyph_cache.cell_width as f32;
+        let ch = renderer.glyph_cache.cell_height as f32;
+        let cols = (200.0 / cw) as usize;
+        let rows = (180.0 / ch) as usize;
+        assert!(rows >= 6);
+
+        let mut grid = Grid::new(cols, rows, theme.default_fg, theme.default_bg, 100, false);
+        fill_grid_distinct_rows(&mut grid, theme.default_fg, theme.default_bg);
+
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], 1.0, 0.0, true, None, None, None, None);
+
+        // Clear damage, perform 1-line scroll (shift_up_one fast path), then dirty 3 more rows
+        // so dirty_indices().len() == 4 (> 3), making can_scroll_optimize false.
+        grid.damage.clear();
+        grid.scroll(1, theme.default_bg);
+        assert!(!grid.damage.full_redraw);
+        assert_eq!(grid.damage.scrolled_lines, 1);
+        grid.cursor.x = 0;
+        grid.cursor.y = rows - 1;
+        grid.put_ascii_slice(b"NEWROW", theme.default_fg, theme.default_bg, None, CellFlags::empty());
+        for r in [0, 1, 2] {
+            grid.cursor.x = 0;
+            grid.cursor.y = r;
+            grid.put_ascii_slice(b"UPD", theme.default_fg, theme.default_bg, None, CellFlags::empty());
+        }
+        assert!(grid.damage.dirty_indices().len() > 3);
+        assert!(!grid.damage.full_redraw);
+
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], 1.0, 0.0, true, None, None, None, None);
+        let actual = renderer.framebuffer.pixels.clone();
+
+        // Compare against a fresh full redraw of the exact same grid state.
+        let mut ref_renderer =
+            CpuRenderer::new("monospace", 14.0, 1.0, &theme, 200, 180, true, 1.0);
+        grid.damage.mark_all();
+        let ref_pane = make_single_pane_data(&grid, &theme, cw, ch);
+        ref_renderer.render_splits(&[ref_pane], &[], 1.0, 0.0, true, None, None, None, None);
+
+        assert_eq!(
+            actual, ref_renderer.framebuffer.pixels,
+            "ineligible scroll damage must fall back to full pane redraw without stale/duplicated rows"
+        );
+    }
+
+    #[test]
+    fn test_scroll_damage_falls_back_to_full_redraw_when_translucent() {
+        let theme = Theme::default();
+        let opacity = 0.85f32;
+        let mut renderer = CpuRenderer::new("monospace", 14.0, 1.0, &theme, 200, 180, true, opacity);
+        let cw = renderer.glyph_cache.cell_width as f32;
+        let ch = renderer.glyph_cache.cell_height as f32;
+        let cols = (200.0 / cw) as usize;
+        let rows = (180.0 / ch) as usize;
+        assert!(rows >= 6);
+
+        let mut grid = Grid::new(cols, rows, theme.default_fg, theme.default_bg, 100, false);
+        fill_grid_distinct_rows(&mut grid, theme.default_fg, theme.default_bg);
+
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], opacity, 0.0, true, None, None, None, None);
+
+        grid.damage.clear();
+        grid.scroll(1, theme.default_bg);
+        assert!(!grid.damage.full_redraw);
+        assert_eq!(grid.damage.scrolled_lines, 1);
+        grid.cursor.x = 0;
+        grid.cursor.y = rows - 1;
+        grid.put_ascii_slice(b"BOTTOM", theme.default_fg, theme.default_bg, None, CellFlags::empty());
+
+        let pane = make_single_pane_data(&grid, &theme, cw, ch);
+        renderer.render_splits(&[pane], &[], opacity, 0.0, true, None, None, None, None);
+        let actual = renderer.framebuffer.pixels.clone();
+
+        let mut ref_renderer =
+            CpuRenderer::new("monospace", 14.0, 1.0, &theme, 200, 180, true, opacity);
+        grid.damage.mark_all();
+        let ref_pane = make_single_pane_data(&grid, &theme, cw, ch);
+        ref_renderer.render_splits(&[ref_pane], &[], opacity, 0.0, true, None, None, None, None);
+
+        assert_eq!(
+            actual, ref_renderer.framebuffer.pixels,
+            "translucent 1-line scroll must fall back to full pane redraw"
+        );
+    }
+
+    #[test]
+    fn test_scroll_damage_fast_path_isolated_to_pane_rect_in_splits() {
+        let theme = Theme::default();
+        let mut renderer = CpuRenderer::new("monospace", 14.0, 1.0, &theme, 320, 180, true, 1.0);
+        let cw = renderer.glyph_cache.cell_width as f32;
+        let ch = renderer.glyph_cache.cell_height as f32;
+        let cols_per_pane = (160.0 / cw) as usize;
+        let rows = (180.0 / ch) as usize;
+        assert!(cols_per_pane >= 6 && rows >= 6);
+
+        let mut left_grid =
+            Grid::new(cols_per_pane, rows, theme.default_fg, theme.default_bg, 100, false);
+        let mut right_grid =
+            Grid::new(cols_per_pane, rows, theme.default_fg, theme.default_bg, 100, false);
+        fill_grid_distinct_rows(&mut left_grid, theme.default_fg, theme.default_bg);
+        fill_grid_distinct_rows(&mut right_grid, theme.default_fg, theme.default_bg);
+
+        let left_w = cols_per_pane as f32 * cw;
+        let right_x = left_w;
+        let pane_h = rows as f32 * ch;
+
+        fn make_pane<'a>(
+            id: u64,
+            x: f32,
+            w: f32,
+            h: f32,
+            cols: usize,
+            rows: usize,
+            cw: f32,
+            ch: f32,
+            g: &'a Grid,
+            theme: &'a Theme,
+            is_active: bool,
+        ) -> CpuPaneRenderData<'a> {
+            CpuPaneRenderData {
+                pane_id: id,
+                rect: PaneRect {
+                    pane_id: id,
+                    x,
+                    y: 0.0,
+                    width: w,
+                    height: h,
+                    padding_x: 0.0,
+                    padding_y: 0.0,
+                    cols,
+                    rows,
+                    cell_width: cw,
+                    cell_height: ch,
+                },
+                cells: &g.cells,
+                grid: g,
+                font_size: 14.0,
+                theme,
+                bold_is_bright: true,
+                cursor_visible: false,
+                cursor_shape: CursorShape::Block,
+                display_cursor_x: 0,
+                is_active,
+            }
+        }
+
+        renderer.render_splits(
+            &[
+                make_pane(1, 0.0, left_w, pane_h, cols_per_pane, rows, cw, ch, &left_grid, &theme, true),
+                make_pane(2, right_x, left_w, pane_h, cols_per_pane, rows, cw, ch, &right_grid, &theme, false),
+            ],
+            &[],
+            1.0,
+            0.0,
+            true,
+            None,
+            None,
+            None,
+            None,
+        );
+        let fb_before = renderer.framebuffer.pixels.clone();
+
+        // Scroll only the left pane via the 1-line scroll fast path.
+        left_grid.damage.clear();
+        right_grid.damage.clear();
+        left_grid.scroll(1, theme.default_bg);
+        assert!(!left_grid.damage.full_redraw);
+        assert_eq!(left_grid.damage.scrolled_lines, 1);
+        left_grid.cursor.x = 0;
+        left_grid.cursor.y = rows - 1;
+        left_grid.put_ascii_slice(b"SCROLL", theme.default_fg, theme.default_bg, None, CellFlags::empty());
+
+        renderer.render_splits(
+            &[
+                make_pane(1, 0.0, left_w, pane_h, cols_per_pane, rows, cw, ch, &left_grid, &theme, true),
+                make_pane(2, right_x, left_w, pane_h, cols_per_pane, rows, cw, ch, &right_grid, &theme, false),
+            ],
+            &[],
+            1.0,
+            0.0,
+            true,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let stride = renderer.framebuffer.stride;
+        let rx0 = right_x.round() as usize;
+        let rx1 = (right_x + left_w).round() as usize;
+        for y in 0..(pane_h.round() as usize) {
+            let row_off = y * stride;
+            assert_eq!(
+                &renderer.framebuffer.pixels[row_off + rx0..row_off + rx1],
+                &fb_before[row_off + rx0..row_off + rx1],
+                "right pane row {y} must not be shifted when left pane scrolls"
+            );
+        }
+
+        // Compare the entire framebuffer against a fresh full redraw.
+        let mut ref_renderer =
+            CpuRenderer::new("monospace", 14.0, 1.0, &theme, 320, 180, true, 1.0);
+        left_grid.damage.mark_all();
+        right_grid.damage.mark_all();
+        ref_renderer.render_splits(
+            &[
+                make_pane(1, 0.0, left_w, pane_h, cols_per_pane, rows, cw, ch, &left_grid, &theme, true),
+                make_pane(2, right_x, left_w, pane_h, cols_per_pane, rows, cw, ch, &right_grid, &theme, false),
+            ],
+            &[],
+            1.0,
+            0.0,
+            true,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(renderer.framebuffer.pixels, ref_renderer.framebuffer.pixels);
+    }
+
+    #[test]
+    fn test_scroll_damage_fast_path_clears_old_cursor_and_matches_full_redraw() {
+        let theme = Theme::default();
+        let mut renderer = CpuRenderer::new("monospace", 14.0, 1.0, &theme, 200, 180, true, 1.0);
+        let cw = renderer.glyph_cache.cell_width as f32;
+        let ch = renderer.glyph_cache.cell_height as f32;
+        let cols = (200.0 / cw) as usize;
+        let rows = (180.0 / ch) as usize;
+        assert!(rows >= 6);
+
+        let mut grid = Grid::new(cols, rows, theme.default_fg, theme.default_bg, 100, false);
+        fill_grid_distinct_rows(&mut grid, theme.default_fg, theme.default_bg);
+        grid.cursor.x = 2;
+        grid.cursor.y = rows - 1;
+        grid.cursor.visible = true;
+
+        fn make_pane<'a>(
+            g: &'a Grid,
+            theme: &'a Theme,
+            cols: usize,
+            rows: usize,
+            cw: f32,
+            ch: f32,
+        ) -> CpuPaneRenderData<'a> {
+            CpuPaneRenderData {
+                pane_id: 1,
+                rect: PaneRect {
+                    pane_id: 1,
+                    x: 0.0,
+                    y: 0.0,
+                    width: cols as f32 * cw,
+                    height: rows as f32 * ch,
+                    padding_x: 0.0,
+                    padding_y: 0.0,
+                    cols,
+                    rows,
+                    cell_width: cw,
+                    cell_height: ch,
+                },
+                cells: &g.cells,
+                grid: g,
+                font_size: 14.0,
+                theme,
+                bold_is_bright: true,
+                cursor_visible: true,
+                cursor_shape: CursorShape::Block,
+                display_cursor_x: g.cursor.x.min(cols.saturating_sub(1)),
+                is_active: true,
+            }
+        }
+
+        renderer.render_splits(
+            &[make_pane(&grid, &theme, cols, rows, cw, ch)],
+            &[],
+            1.0,
+            0.0,
+            true,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        // Scroll 1 line up with cursor staying on the bottom row.
+        grid.damage.clear();
+        grid.scroll(1, theme.default_bg);
+        assert!(!grid.damage.full_redraw);
+        assert_eq!(grid.damage.scrolled_lines, 1);
+        grid.cursor.x = 0;
+        grid.cursor.y = rows - 1;
+        grid.put_ascii_slice(b"NEXT", theme.default_fg, theme.default_bg, None, CellFlags::empty());
+
+        renderer.render_splits(
+            &[make_pane(&grid, &theme, cols, rows, cw, ch)],
+            &[],
+            1.0,
+            0.0,
+            true,
+            None,
+            None,
+            None,
+            None,
+        );
+        let actual = renderer.framebuffer.pixels.clone();
+
+        let mut ref_renderer =
+            CpuRenderer::new("monospace", 14.0, 1.0, &theme, 200, 180, true, 1.0);
+        grid.damage.mark_all();
+        ref_renderer.render_splits(
+            &[make_pane(&grid, &theme, cols, rows, cw, ch)],
+            &[],
+            1.0,
+            0.0,
+            true,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        assert_eq!(
+            actual, ref_renderer.framebuffer.pixels,
+            "1-line scroll fast path must erase shifted old cursor and match full redraw"
+        );
     }
 }

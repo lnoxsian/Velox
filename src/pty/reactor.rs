@@ -4,7 +4,8 @@ use crate::pty::buffer_pool::{
     acquire_pty_read_buffer_for_len, recycle_pty_buffer,
 };
 use crate::pty::master::PtyMaster;
-use std::collections::{HashMap, VecDeque};
+use ahash::AHashMap as HashMap;
+use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -325,6 +326,7 @@ struct Registration {
     in_epoll: bool,
     pending_data: Option<Vec<u8>>,
     pending_exit: bool,
+    large_read_hint: bool,
 }
 
 impl PtyReactor {
@@ -565,15 +567,46 @@ fn can_read_reg(
     }
 }
 
+#[inline]
+fn set_read_paused(reg: &mut Registration, paused: bool, paused_count: &mut usize) {
+    if reg.read_paused != paused {
+        reg.read_paused = paused;
+        if paused {
+            *paused_count += 1;
+        } else {
+            *paused_count = paused_count.saturating_sub(1);
+        }
+    }
+}
+
+#[inline]
+fn set_pending_data(
+    reg: &mut Registration,
+    data: Option<Vec<u8>>,
+    pending_data_count: &mut usize,
+) {
+    let was_some = reg.pending_data.is_some();
+    let is_some = data.is_some();
+    reg.pending_data = data;
+    if was_some != is_some {
+        if is_some {
+            *pending_data_count += 1;
+        } else {
+            *pending_data_count = pending_data_count.saturating_sub(1);
+        }
+    }
+}
+
 fn pause_non_active_panes(
     epoll_fd: RawFd,
     fds: &mut HashMap<RawFd, Registration>,
     write_buffers: &HashMap<RawFd, WriteQueue>,
     active_pane: Option<PaneKey>,
+    paused_count: &mut usize,
 ) {
     for (&fd, reg) in fds.iter_mut() {
         if active_pane != Some(reg.key) && !reg.read_paused {
-            reg.read_paused = true;
+            set_read_paused(reg, true, paused_count);
             let write_enabled = write_buffers.get(&fd).is_some_and(|q| !q.is_empty());
             update_epoll_interest(epoll_fd, fd, &mut reg.in_epoll, false, write_enabled);
         }
@@ -591,6 +624,8 @@ fn maybe_resume_paused_panes(
     global_bg_paused: &mut bool,
     channel_backpressured: bool,
     resume_rr_cursor: &mut usize,
+    paused_count: &mut usize,
+    paused_fds: &mut Vec<RawFd>,
 ) {
     if channel_backpressured {
         return;
@@ -598,17 +633,18 @@ fn maybe_resume_paused_panes(
     if *global_bg_paused && global_inflight_bytes <= PTY_GLOBAL_INFLIGHT_LOW_WATER {
         *global_bg_paused = false;
     }
+    if *paused_count == 0 {
+        return;
+    }
 
-    let mut paused_fds: Vec<RawFd> = fds
-        .iter()
-        .filter_map(|(&fd, reg)| {
-            if reg.read_paused && reg.pending_data.is_none() && !reg.pending_exit {
-                Some(fd)
-            } else {
-                None
-            }
-        })
-        .collect();
+    paused_fds.clear();
+    paused_fds.extend(fds.iter().filter_map(|(&fd, reg)| {
+        if reg.read_paused && reg.pending_data.is_none() && !reg.pending_exit {
+            Some(fd)
+        } else {
+            None
+        }
+    }));
     if paused_fds.is_empty() {
         return;
     }
@@ -631,7 +667,7 @@ fn maybe_resume_paused_panes(
             !*global_bg_paused
         };
         if per_pane_ok && global_ok {
-            reg.read_paused = false;
+            set_read_paused(reg, false, paused_count);
             let write_enabled = write_buffers.get(&fd).is_some_and(|q| !q.is_empty());
             update_epoll_interest(epoll_fd, fd, &mut reg.in_epoll, true, write_enabled);
             *resume_rr_cursor = (idx + 1) % len;
@@ -648,10 +684,18 @@ fn remove_registration(
     write_buffers: &mut HashMap<RawFd, WriteQueue>,
     has_buffered_writes: &AtomicBool,
     global_inflight_bytes: &mut usize,
+    paused_count: &mut usize,
+    pending_data_count: &mut usize,
     remove_key_mapping: bool,
 ) -> Option<Registration> {
     let removed = fds.remove(&fd);
     if let Some(ref reg) = removed {
+        if reg.read_paused {
+            *paused_count = paused_count.saturating_sub(1);
+        }
+        if reg.pending_data.is_some() {
+            *pending_data_count = pending_data_count.saturating_sub(1);
+        }
         if reg.in_epoll {
             unsafe {
                 libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
@@ -684,12 +728,21 @@ fn flush_pending_data(
     global_inflight_bytes: &mut usize,
     channel_backpressured: &mut bool,
     resume_rr_cursor: &mut usize,
+    paused_count: &mut usize,
+    pending_data_count: &mut usize,
+    pending_fds: &mut Vec<RawFd>,
 ) {
-    let mut pending_fds: Vec<RawFd> = fds
-        .iter()
-        .filter_map(|(&fd, reg)| reg.pending_data.is_some().then_some(fd))
-        .collect();
+    if *pending_data_count == 0 {
+        *channel_backpressured = false;
+        return;
+    }
+    pending_fds.clear();
+    pending_fds.extend(
+        fds.iter()
+            .filter_map(|(&fd, reg)| reg.pending_data.is_some().then_some(fd)),
+    );
     if pending_fds.is_empty() {
+        *pending_data_count = 0;
         *channel_backpressured = false;
         return;
     }
@@ -708,6 +761,7 @@ fn flush_pending_data(
         let Some(data) = reg.pending_data.take() else {
             continue;
         };
+        *pending_data_count = pending_data_count.saturating_sub(1);
         let data_len = data.len();
         let key = reg.key;
         match proxy.try_send(CustomEvent::PtyData {
@@ -724,7 +778,7 @@ fn flush_pending_data(
                 }
             }
             Err(TrySendEventError::Full(CustomEvent::PtyData { data, .. })) => {
-                reg.pending_data = Some(data);
+                set_pending_data(reg, Some(data), pending_data_count);
                 hit_full = true;
                 break;
             }
@@ -749,6 +803,8 @@ fn flush_pending_data(
             write_buffers,
             has_buffered_writes,
             global_inflight_bytes,
+            paused_count,
+            pending_data_count,
             true,
         ) {
             if let Some(data) = reg.pending_data.take() {
@@ -765,7 +821,7 @@ fn flush_pending_data(
         }
     }
 
-    if !hit_full && !fds.values().any(|r| r.pending_data.is_some()) {
+    if !hit_full && *pending_data_count == 0 {
         *channel_backpressured = false;
     } else if hit_full {
         *channel_backpressured = true;
@@ -793,6 +849,10 @@ fn run_reactor_loop(
     let mut global_bg_paused = false;
     let mut active_pane: Option<PaneKey> = None;
     let mut resume_rr_cursor: usize = 0;
+    let mut paused_count: usize = 0;
+    let mut pending_data_count: usize = 0;
+    let mut paused_fds_scratch: Vec<RawFd> = Vec::new();
+    let mut pending_fds_scratch: Vec<RawFd> = Vec::new();
     let mut channel_backpressured = false;
 
     'reactor: loop {
@@ -859,6 +919,8 @@ fn run_reactor_loop(
                                 &mut write_buffers,
                                 &has_buffered_writes,
                                 &mut global_inflight_bytes,
+                                &mut paused_count,
+                                &mut pending_data_count,
                                 false,
                             )
                         {
@@ -877,6 +939,8 @@ fn run_reactor_loop(
                             &mut write_buffers,
                             &has_buffered_writes,
                             &mut global_inflight_bytes,
+                            &mut paused_count,
+                            &mut pending_data_count,
                             true,
                         ) {
                             if let Some(data) = stale_reg.pending_data.take() {
@@ -943,6 +1007,9 @@ fn run_reactor_loop(
                             }
                         }
 
+                        if start_paused {
+                            paused_count += 1;
+                        }
                         fds.insert(
                             pty_fd,
                             Registration {
@@ -953,6 +1020,7 @@ fn run_reactor_loop(
                                 in_epoll,
                                 pending_data: None,
                                 pending_exit: false,
+                                large_read_hint: false,
                             },
                         );
                         key_to_fd.insert(key, pty_fd);
@@ -976,6 +1044,8 @@ fn run_reactor_loop(
                                 &mut write_buffers,
                                 &has_buffered_writes,
                                 &mut global_inflight_bytes,
+                                &mut paused_count,
+                                &mut pending_data_count,
                                 false,
                             )
                         {
@@ -1040,6 +1110,8 @@ fn run_reactor_loop(
                                         &mut write_buffers,
                                         &has_buffered_writes,
                                         &mut global_inflight_bytes,
+                                        &mut paused_count,
+                                        &mut pending_data_count,
                                         true,
                                     ) {
                                         if let Some(pending) = reg.pending_data.take() {
@@ -1130,7 +1202,7 @@ fn run_reactor_loop(
                                         && global_inflight_bytes < PTY_GLOBAL_INFLIGHT_HIGH_WATER
                                     || !global_bg_paused)
                             {
-                                reg.read_paused = false;
+                                set_read_paused(reg, false, &mut paused_count);
                                 let write_enabled =
                                     write_buffers.get(&pty_fd).is_some_and(|q| !q.is_empty());
                                 update_epoll_interest(
@@ -1154,7 +1226,7 @@ fn run_reactor_loop(
                                 && let Some(prev_reg) = fds.get_mut(&prev_fd)
                                 && !prev_reg.read_paused
                             {
-                                prev_reg.read_paused = true;
+                                set_read_paused(prev_reg, true, &mut paused_count);
                                 let write_enabled =
                                     write_buffers.get(&prev_fd).is_some_and(|q| !q.is_empty());
                                 update_epoll_interest(
@@ -1175,7 +1247,7 @@ fn run_reactor_loop(
                                 && new_reg.inflight_bytes < PTY_INFLIGHT_HIGH_WATER
                                 && global_inflight_bytes < PTY_GLOBAL_INFLIGHT_HIGH_WATER
                             {
-                                new_reg.read_paused = false;
+                                set_read_paused(new_reg, false, &mut paused_count);
                                 let write_enabled =
                                     write_buffers.get(&new_fd).is_some_and(|q| !q.is_empty());
                                 update_epoll_interest(
@@ -1210,6 +1282,9 @@ fn run_reactor_loop(
                     &mut global_inflight_bytes,
                     &mut channel_backpressured,
                     &mut resume_rr_cursor,
+                    &mut paused_count,
+                    &mut pending_data_count,
+                    &mut pending_fds_scratch,
                 );
                 maybe_resume_paused_panes(
                     epoll_fd,
@@ -1221,6 +1296,8 @@ fn run_reactor_loop(
                     &mut global_bg_paused,
                     channel_backpressured,
                     &mut resume_rr_cursor,
+                    &mut paused_count,
+                    &mut paused_fds_scratch,
                 );
             }
         }
@@ -1271,6 +1348,8 @@ fn run_reactor_loop(
                                 &mut write_buffers,
                                 &has_buffered_writes,
                                 &mut global_inflight_bytes,
+                                &mut paused_count,
+                                &mut pending_data_count,
                                 true,
                             ) {
                                 if let Some(pending) = reg.pending_data.take() {
@@ -1286,6 +1365,8 @@ fn run_reactor_loop(
                                     &mut global_bg_paused,
                                     channel_backpressured,
                                     &mut resume_rr_cursor,
+                                    &mut paused_count,
+                                    &mut paused_fds_scratch,
                                 );
                             }
 
@@ -1325,7 +1406,7 @@ fn run_reactor_loop(
                     && let Some(reg) = fds.get_mut(&fd)
                 {
                     let is_active = active_pane == Some(reg.key);
-                    let mut batch = acquire_pty_read_buffer_for_len(SMALL_PTY_BUFFER_SIZE);
+                    let mut batch: Option<crate::pty::PtyReadBuffer> = None;
                     let mut read_bytes_this_turn = 0usize;
                     let mut stopped_early = false;
 
@@ -1338,7 +1419,15 @@ fn run_reactor_loop(
                         channel_backpressured,
                     ) {
                         loop {
-                            match batch.read_with(|spare| reg.pty.read_uninit(spare)) {
+                            let buf = batch.get_or_insert_with(|| {
+                                let want = if reg.large_read_hint {
+                                    PTY_BUFFER_SIZE
+                                } else {
+                                    SMALL_PTY_BUFFER_SIZE
+                                };
+                                acquire_pty_read_buffer_for_len(want)
+                            });
+                            match buf.read_with(|spare| reg.pty.read_uninit(spare)) {
                                 Ok(0) => {
                                     // EOF
                                     exit_detected = true;
@@ -1346,14 +1435,20 @@ fn run_reactor_loop(
                                 }
                                 Ok(n) => {
                                     read_bytes_this_turn += n;
-                                    if batch.is_full() {
-                                        if batch.capacity() < PTY_BUFFER_SIZE {
+                                    if n < SMALL_PTY_BUFFER_SIZE && read_bytes_this_turn < SMALL_PTY_BUFFER_SIZE {
+                                        reg.large_read_hint = false;
+                                    }
+                                    if buf.is_full() {
+                                        if buf.capacity() < PTY_BUFFER_SIZE {
+                                            reg.large_read_hint = true;
                                             let mut large = acquire_pty_read_buffer();
-                                            large.extend_from_slice(batch.as_slice());
-                                            recycle_pty_buffer(batch.into_vec());
-                                            batch = large;
+                                            large.extend_from_slice(buf.as_slice());
+                                            if let Some(old) = batch.replace(large) {
+                                                recycle_pty_buffer(old.into_vec());
+                                            }
                                         } else {
-                                            let send_buf = batch.into_vec();
+                                            reg.large_read_hint = true;
+                                            let send_buf = batch.take().unwrap().into_vec();
                                             let send_len = send_buf.len();
                                             match proxy.try_send(CustomEvent::PtyData {
                                                 window_id: key.window_id,
@@ -1374,16 +1469,19 @@ fn run_reactor_loop(
                                                 Err(TrySendEventError::Full(
                                                     CustomEvent::PtyData { data, .. },
                                                 )) => {
-                                                    reg.pending_data = Some(data);
+                                                    set_pending_data(
+                                                        reg,
+                                                        Some(data),
+                                                        &mut pending_data_count,
+                                                    );
                                                     reg.inflight_bytes = reg
                                                         .inflight_bytes
                                                         .saturating_add(send_len);
                                                     global_inflight_bytes = global_inflight_bytes
                                                         .saturating_add(send_len);
                                                     channel_backpressured = true;
-                                                    reg.read_paused = true;
+                                                    set_read_paused(reg, true, &mut paused_count);
                                                     stopped_early = true;
-                                                    batch = acquire_pty_read_buffer();
                                                     break;
                                                 }
                                                 Err(TrySendEventError::Disconnected(
@@ -1391,26 +1489,25 @@ fn run_reactor_loop(
                                                 )) => {
                                                     recycle_pty_buffer(data);
                                                     stopped_early = true;
-                                                    batch = acquire_pty_read_buffer();
                                                     break;
                                                 }
                                                 Err(_) => {}
                                             }
-                                            batch = acquire_pty_read_buffer();
                                         }
                                     }
 
+                                    let cur_len = batch.as_ref().map_or(0, |b| b.len());
                                     let global_limit_hit = flow_control
                                         && if is_active {
-                                            global_inflight_bytes.saturating_add(batch.len())
+                                            global_inflight_bytes.saturating_add(cur_len)
                                                 >= PTY_GLOBAL_INFLIGHT_HIGH_WATER
                                         } else {
-                                            global_inflight_bytes.saturating_add(batch.len())
+                                            global_inflight_bytes.saturating_add(cur_len)
                                                 >= PTY_GLOBAL_BG_HIGH_WATER
                                         };
                                     if read_bytes_this_turn >= MAX_PTY_READ_BYTES_PER_TURN
                                         || (flow_control
-                                            && reg.inflight_bytes.saturating_add(batch.len())
+                                            && reg.inflight_bytes.saturating_add(cur_len)
                                                 >= PTY_INFLIGHT_HIGH_WATER)
                                         || global_limit_hit
                                     {
@@ -1443,43 +1540,53 @@ fn run_reactor_loop(
                         stopped_early = true;
                     }
 
-                    if !batch.is_empty() && reg.pending_data.is_none() {
-                        let send_buf = batch.into_vec();
-                        let send_len = send_buf.len();
-                        match proxy.try_send(CustomEvent::PtyData {
-                            window_id: key.window_id,
-                            tab_id: key.tab_id,
-                            pane_id: key.pane_id,
-                            data: send_buf,
-                        }) {
-                            Ok(()) => {
-                                if flow_control {
+                    if read_bytes_this_turn > SMALL_PTY_BUFFER_SIZE {
+                        reg.large_read_hint = true;
+                    }
+
+                    if let Some(batch) = batch {
+                        if !batch.is_empty() && reg.pending_data.is_none() {
+                            let send_buf = batch.into_vec();
+                            let send_len = send_buf.len();
+                            match proxy.try_send(CustomEvent::PtyData {
+                                window_id: key.window_id,
+                                tab_id: key.tab_id,
+                                pane_id: key.pane_id,
+                                data: send_buf,
+                            }) {
+                                Ok(()) => {
+                                    if flow_control {
+                                        reg.inflight_bytes =
+                                            reg.inflight_bytes.saturating_add(send_len);
+                                        global_inflight_bytes =
+                                            global_inflight_bytes.saturating_add(send_len);
+                                    }
+                                }
+                                Err(TrySendEventError::Full(CustomEvent::PtyData {
+                                    data,
+                                    ..
+                                })) => {
+                                    set_pending_data(reg, Some(data), &mut pending_data_count);
                                     reg.inflight_bytes =
                                         reg.inflight_bytes.saturating_add(send_len);
                                     global_inflight_bytes =
                                         global_inflight_bytes.saturating_add(send_len);
+                                    channel_backpressured = true;
+                                    set_read_paused(reg, true, &mut paused_count);
+                                    stopped_early = true;
                                 }
+                                Err(TrySendEventError::Disconnected(CustomEvent::PtyData {
+                                    data,
+                                    ..
+                                })) => {
+                                    recycle_pty_buffer(data);
+                                    stopped_early = true;
+                                }
+                                Err(_) => {}
                             }
-                            Err(TrySendEventError::Full(CustomEvent::PtyData { data, .. })) => {
-                                reg.pending_data = Some(data);
-                                reg.inflight_bytes = reg.inflight_bytes.saturating_add(send_len);
-                                global_inflight_bytes =
-                                    global_inflight_bytes.saturating_add(send_len);
-                                channel_backpressured = true;
-                                reg.read_paused = true;
-                                stopped_early = true;
-                            }
-                            Err(TrySendEventError::Disconnected(CustomEvent::PtyData {
-                                data,
-                                ..
-                            })) => {
-                                recycle_pty_buffer(data);
-                                stopped_early = true;
-                            }
-                            Err(_) => {}
+                        } else {
+                            recycle_pty_buffer(batch.into_vec());
                         }
-                    } else {
-                        recycle_pty_buffer(batch.into_vec());
                     }
 
                     if flow_control
@@ -1500,7 +1607,7 @@ fn run_reactor_loop(
                                     && global_inflight_bytes >= PTY_GLOBAL_INFLIGHT_HIGH_WATER)));
 
                     if should_pause_reg && !reg.read_paused {
-                        reg.read_paused = true;
+                        set_read_paused(reg, true, &mut paused_count);
                         let write_enabled = write_buffers.get(&fd).is_some_and(|q| !q.is_empty());
                         update_epoll_interest(
                             epoll_fd,
@@ -1530,7 +1637,13 @@ fn run_reactor_loop(
                 }
 
                 if just_triggered_global_bg_pause {
-                    pause_non_active_panes(epoll_fd, &mut fds, &write_buffers, active_pane);
+                    pause_non_active_panes(
+                        epoll_fd,
+                        &mut fds,
+                        &write_buffers,
+                        active_pane,
+                        &mut paused_count,
+                    );
                 }
 
                 if exit_detected {
@@ -1538,7 +1651,7 @@ fn run_reactor_loop(
                         && reg.pending_data.is_some()
                     {
                         reg.pending_exit = true;
-                        reg.read_paused = true;
+                        set_read_paused(reg, true, &mut paused_count);
                         let write_enabled = write_buffers.get(&fd).is_some_and(|q| !q.is_empty());
                         update_epoll_interest(
                             epoll_fd,
@@ -1561,6 +1674,8 @@ fn run_reactor_loop(
                             &mut write_buffers,
                             &has_buffered_writes,
                             &mut global_inflight_bytes,
+                            &mut paused_count,
+                            &mut pending_data_count,
                             true,
                         )
                         .and_then(|r| r.pty.child_pid);
@@ -1579,6 +1694,8 @@ fn run_reactor_loop(
                             &mut global_bg_paused,
                             channel_backpressured,
                             &mut resume_rr_cursor,
+                            &mut paused_count,
+                            &mut paused_fds_scratch,
                         );
 
                         let _ = proxy.try_send(CustomEvent::PtyExit {

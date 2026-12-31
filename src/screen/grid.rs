@@ -140,6 +140,9 @@ pub struct Grid {
     pub saved_auto_wrap: bool,
     pub active_prompt_start_abs_row: Option<usize>,
     pub resize_anchor_abs_row: Option<usize>,
+    pub command_blocks: crate::screen::command_block::CommandBlockStore,
+    /// Monotonic hint indicating whether any cell written since the last full clear may carry `CellFlags::BLINK`.
+    pub has_blink_cells: bool,
 }
 
 /// Compact bitset representing horizontal tab stops for up to 1024 terminal columns.
@@ -361,6 +364,8 @@ impl Grid {
             saved_auto_wrap: true,
             active_prompt_start_abs_row: None,
             resize_anchor_abs_row: None,
+            command_blocks: crate::screen::command_block::CommandBlockStore::new(scrollback_limit),
+            has_blink_cells: false,
         }
     }
 
@@ -412,6 +417,8 @@ impl Grid {
             saved_auto_wrap: true,
             active_prompt_start_abs_row: None,
             resize_anchor_abs_row: None,
+            command_blocks: crate::screen::command_block::CommandBlockStore::new_dormant(),
+            has_blink_cells: false,
         }
     }
 
@@ -459,6 +466,8 @@ impl Grid {
         self.scroll_offset = 0;
         self.active_prompt_start_abs_row = None;
         self.resize_anchor_abs_row = None;
+        self.command_blocks.clear();
+        self.has_blink_cells = false;
     }
 
     #[inline(always)]
@@ -832,6 +841,9 @@ impl Grid {
             self.hyperlinks.remove_cell(abs_row, self.cursor.x);
         }
 
+        if flags.contains(CellFlags::BLINK) {
+            self.has_blink_cells = true;
+        }
         let physical_y = self.physical_row(self.cursor.y);
         let idx = physical_y * self.width + self.cursor.x;
         if idx < self.cells.len() {
@@ -900,6 +912,9 @@ impl Grid {
             return;
         }
 
+        if flags.contains(CellFlags::BLINK) {
+            self.has_blink_cells = true;
+        }
         let has_hyperlinks = !self.hyperlinks.is_empty();
         let has_current_link = self.current_hyperlink.is_some();
 
@@ -984,16 +999,16 @@ impl Grid {
             if has_current_link {
                 let link = self.current_hyperlink.as_ref().unwrap();
                 let abs_row = self.scrollback.len() + self.cursor.y;
-                for col in self.cursor.x..self.cursor.x + chunk_len {
-                    self.hyperlinks.insert(abs_row, col, link.clone());
-                }
+                self.hyperlinks.insert_range(
+                    abs_row,
+                    self.cursor.x,
+                    self.cursor.x + chunk_len,
+                    link.clone(),
+                );
             } else if has_hyperlinks {
                 let abs_row = self.scrollback.len() + self.cursor.y;
-                if self.hyperlinks.contains_row(abs_row) {
-                    for col in self.cursor.x..self.cursor.x + chunk_len {
-                        self.hyperlinks.remove_cell(abs_row, col);
-                    }
-                }
+                self.hyperlinks
+                    .remove_range(abs_row, self.cursor.x, self.cursor.x + chunk_len);
             }
 
             self.cursor.x += chunk_len;
@@ -1002,23 +1017,37 @@ impl Grid {
         }
     }
 
+    #[inline]
     pub fn put_char(
         &mut self,
         c: char,
         fg: Color,
         bg: Color,
         underline_color: Option<Color>,
-        mut flags: CellFlags,
+        flags: CellFlags,
     ) {
+        let _ = self.put_char_with_width(c, fg, bg, underline_color, flags);
+    }
+
+    /// Writes `c` to the grid and returns its display width (`0`, `1`, or `2`) so callers
+    /// avoid a redundant `UnicodeWidthChar::width(c)` lookup.
+    pub fn put_char_with_width(
+        &mut self,
+        c: char,
+        fg: Color,
+        bg: Color,
+        underline_color: Option<Color>,
+        mut flags: CellFlags,
+    ) -> usize {
         let cp = c as u32;
         if (0x20..0x7f).contains(&cp) {
             self.put_ascii(c, fg, bg, underline_color, flags);
-            return;
+            return 1;
         }
 
         self.clamp_cursor();
         if self.width == 0 || self.height == 0 {
-            return;
+            return 0;
         }
         let is_combining = UnicodeWidthChar::width(c) == Some(0);
         if is_combining {
@@ -1031,7 +1060,7 @@ impl Grid {
                 || c == '\u{00ad}'
             {
                 self.damage.mark_dirty(self.cursor.y);
-                return;
+                return 0;
             }
 
             if self.cursor.x > 0 {
@@ -1077,7 +1106,7 @@ impl Grid {
                 }
             }
             self.damage.mark_dirty(self.cursor.y);
-            return;
+            return 0;
         }
 
         let mut w = UnicodeWidthChar::width(c).unwrap_or(1).max(1);
@@ -1115,6 +1144,9 @@ impl Grid {
             self.insert_characters(w, fg, bg);
         }
 
+        if flags.contains(CellFlags::BLINK) {
+            self.has_blink_cells = true;
+        }
         let physical_y = self.physical_row(self.cursor.y);
         let row_start = physical_y * self.width;
 
@@ -1214,6 +1246,7 @@ impl Grid {
             }
         }
         self.damage.mark_dirty(self.cursor.y);
+        w
     }
 
     /// Repeat the given character `n` times using current attributes (ECMA-48 REP).
@@ -1420,6 +1453,11 @@ impl Grid {
                         self.row_wrapped[prev_phys_y] = false;
                     }
                 }
+                let cutoff = crate::screen::command_block::GridAnchor {
+                    abs_row: self.scrollback.len() + cur_y,
+                    col: cur_x,
+                };
+                self.command_blocks.invalidate_after(cutoff);
                 for y in (cur_y + 1)..self.height {
                     let phys_y = self.physical_row(y);
                     let row_start = phys_y * self.width;
@@ -1435,6 +1473,13 @@ impl Grid {
             }
             1 => {
                 // Start of display to cursor
+                let history_len = self.scrollback.len();
+                let cutoff = crate::screen::command_block::GridAnchor {
+                    abs_row: history_len + cur_y,
+                    col: cur_x,
+                };
+                self.command_blocks
+                    .invalidate_screen_before(history_len, cutoff);
                 for y in 0..cur_y {
                     let phys_y = self.physical_row(y);
                     let row_start = phys_y * self.width;
@@ -1483,6 +1528,8 @@ impl Grid {
                 self.hyperlinks.clear();
                 self.active_prompt_start_abs_row = None;
                 self.resize_anchor_abs_row = None;
+                self.command_blocks.clear();
+                self.has_blink_cells = false;
             }
             _ => {}
         }
@@ -1511,10 +1558,12 @@ impl Grid {
         let mut registry_guard: Option<std::sync::MutexGuard<'_, CombiningRegistry>> = None;
 
         let grid_width = self.width;
-        let mut append_row = |y: usize, cells: &[Cell]| {
-            if y > min_y && !self.is_row_wrapped(y - 1) {
+        let mut prev_wrapped = min_y > 0 && self.is_row_wrapped(min_y - 1);
+        let mut append_row = |y: usize, cells: &[Cell], row_wrapped: bool| {
+            if y > min_y && !prev_wrapped {
                 result.push('\n');
             }
+            prev_wrapped = row_wrapped;
             let start_col = if y == min_y { min_x } else { 0 };
             let end_col = if y == max_y {
                 max_x.min(grid_width.saturating_sub(1))
@@ -1557,8 +1606,8 @@ impl Grid {
         if min_y < history_len {
             let sb_end = clamped_max_y.min(history_len - 1);
             self.scrollback
-                .for_each_row_in_range(min_y, sb_end, |y, cells| {
-                    append_row(y, cells);
+                .for_each_row_with_wrapped(min_y, sb_end, |y, cells, wrapped| {
+                    append_row(y, cells, wrapped);
                 });
         }
 
@@ -1568,13 +1617,14 @@ impl Grid {
             if grid_y < self.height {
                 let physical_y = self.physical_row(grid_y);
                 let row_start = physical_y * self.width;
+                let wrapped = self.row_wrapped.get(physical_y).copied().unwrap_or(false);
                 if row_start + self.width <= self.cells.len() {
-                    append_row(y, &self.cells[row_start..row_start + self.width]);
+                    append_row(y, &self.cells[row_start..row_start + self.width], wrapped);
                 } else {
-                    append_row(y, &[]);
+                    append_row(y, &[], false);
                 }
             } else {
-                append_row(y, &[]);
+                append_row(y, &[], false);
             }
         }
 
@@ -1764,6 +1814,24 @@ impl Grid {
         self.selection.end_x = self.width.saturating_sub(1);
         self.selection.end_y = abs_y;
         self.selection.active = true;
+    }
+
+    /// Selects the half-open `[output_start, end)` range of a completed command block
+    /// using `Grid`'s existing `Selection` and returns its extracted text.
+    /// Returns `None` without modifying `self.selection` if the block is missing,
+    /// incomplete, evicted, or produced no output.
+    pub fn select_command_output(&mut self, block_id: u64) -> Option<String> {
+        let block = self.command_blocks.block_by_id(block_id)?;
+        let total_lines = self.scrollback.len() + self.height;
+        let ((start_x, start_y), (end_x, end_y)) =
+            crate::screen::command_block::output_inclusive_bounds(&block, self.width, total_lines)?;
+        self.selection.start_x = start_x;
+        self.selection.start_y = start_y;
+        self.selection.end_x = end_x;
+        self.selection.end_y = end_y;
+        self.selection.active = true;
+        self.damage.mark_all();
+        Some(self.extract_selection_text())
     }
 }
 
@@ -2376,5 +2444,23 @@ mod tests {
         assert!(grid.width <= MAX_GRID_DIMENSION);
         assert!(grid.height <= MAX_GRID_DIMENSION);
         assert!(grid.cells.len() <= MAX_GRID_CELLS);
+    }
+
+    #[test]
+    fn test_has_blink_cells_hint_tracks_write_and_clear() {
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let mut grid = Grid::new(80, 24, fg, bg, 100, false);
+        assert!(!grid.has_blink_cells);
+        grid.put_ascii_slice(b"normal", fg, bg, None, CellFlags::empty());
+        assert!(!grid.has_blink_cells);
+        grid.put_ascii_slice(b"blink", fg, bg, None, CellFlags::BLINK);
+        assert!(grid.has_blink_cells);
+        grid.erase_display(2, fg, bg);
+        assert!(!grid.has_blink_cells);
     }
 }

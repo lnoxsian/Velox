@@ -75,11 +75,7 @@ fn test_corrupt_chunk_metadata_out_of_bounds() {
     chunk.cells = vec![make_test_cell('A', 10); 10]; // only 10 cells
 
     // RowMeta where start + len exceeds cells.len()
-    chunk.rows.push(RowMeta {
-        start: 5,
-        len: 20, // 5 + 20 = 25 > 10
-        wrapped: false,
-    });
+    chunk.rows.push(RowMeta::new(5, 20, false)); // 5 + 20 = 25 > 10
 
     assert!(
         chunk.get_row_view(0).is_none(),
@@ -87,22 +83,14 @@ fn test_corrupt_chunk_metadata_out_of_bounds() {
     );
 
     // RowMeta where start exceeds cells.len()
-    chunk.rows.push(RowMeta {
-        start: 15,
-        len: 2,
-        wrapped: false,
-    });
+    chunk.rows.push(RowMeta::new(15, 2, false));
     assert!(
         chunk.get_row_view(1).is_none(),
         "Out of bounds start offset should return None"
     );
 
     // RowMeta with arithmetic overflow
-    chunk.rows.push(RowMeta {
-        start: u32::MAX,
-        len: 10,
-        wrapped: false,
-    });
+    chunk.rows.push(RowMeta::new(u32::MAX, 10, false));
     assert!(
         chunk.get_row_view(2).is_none(),
         "Overflowing RowMeta should return None"

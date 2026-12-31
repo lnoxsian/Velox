@@ -1,44 +1,8 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowDamage {
-    pub min_col: usize,
-    pub max_col: usize,
-}
-
-impl RowDamage {
-    #[inline(always)]
-    pub const fn empty() -> Self {
-        Self {
-            min_col: usize::MAX,
-            max_col: 0,
-        }
-    }
-
-    #[inline(always)]
-    pub const fn full() -> Self {
-        Self {
-            min_col: 0,
-            max_col: usize::MAX,
-        }
-    }
-
-    #[inline(always)]
-    pub fn expand(&mut self, min: usize, max: usize) {
-        self.min_col = self.min_col.min(min);
-        self.max_col = self.max_col.max(max);
-    }
-
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.min_col > self.max_col
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DamageTracker {
     pub dirty_rows: Vec<bool>,
     dirty_indices: Vec<usize>,
     pub full_redraw: bool,
-    pub row_damage: Vec<RowDamage>,
     pub scrolled_lines: usize,
 }
 
@@ -49,7 +13,6 @@ impl DamageTracker {
             dirty_rows: vec![true; r],
             dirty_indices: Vec::new(),
             full_redraw: true,
-            row_damage: vec![RowDamage::full(); r],
             scrolled_lines: 0,
         }
     }
@@ -60,7 +23,6 @@ impl DamageTracker {
             dirty_rows: Vec::new(),
             dirty_indices: Vec::new(),
             full_redraw: false,
-            row_damage: Vec::new(),
             scrolled_lines: 0,
         }
     }
@@ -71,18 +33,13 @@ impl DamageTracker {
         self.scrolled_lines = 0;
         self.dirty_rows = Vec::new();
         self.dirty_indices = Vec::new();
-        self.row_damage = Vec::new();
     }
 
     pub fn resize(&mut self, rows: usize) {
         let r = rows.max(1);
         self.dirty_rows.resize(r, true);
-        self.row_damage.resize(r, RowDamage::full());
         if !self.full_redraw {
             self.dirty_rows.fill(true);
-            for rd in &mut self.row_damage {
-                *rd = RowDamage::full();
-            }
         }
         self.full_redraw = true;
         self.dirty_indices.clear();
@@ -91,33 +48,10 @@ impl DamageTracker {
 
     #[inline(always)]
     pub fn mark_dirty(&mut self, row: usize) {
-        if row < self.dirty_rows.len() {
-            if !self.dirty_rows[row] {
-                self.dirty_rows[row] = true;
-                self.dirty_indices.push(row);
-            }
-            if row < self.row_damage.len() {
-                self.row_damage[row] = RowDamage::full();
-            }
+        if row < self.dirty_rows.len() && !self.dirty_rows[row] {
+            self.dirty_rows[row] = true;
+            self.dirty_indices.push(row);
         }
-    }
-
-    #[inline(always)]
-    pub fn mark_range_dirty(&mut self, row: usize, min_col: usize, max_col: usize) {
-        if row < self.dirty_rows.len() {
-            if !self.dirty_rows[row] {
-                self.dirty_rows[row] = true;
-                self.dirty_indices.push(row);
-            }
-            if row < self.row_damage.len() {
-                self.row_damage[row].expand(min_col, max_col);
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub fn mark_cell_dirty(&mut self, row: usize, col: usize) {
-        self.mark_range_dirty(row, col, col);
     }
 
     #[inline(always)]
@@ -126,9 +60,6 @@ impl DamageTracker {
             self.full_redraw = true;
             self.dirty_rows.fill(true);
             self.dirty_indices.clear();
-            for rd in &mut self.row_damage {
-                *rd = RowDamage::full();
-            }
         }
         self.scrolled_lines = 0;
     }
@@ -138,15 +69,36 @@ impl DamageTracker {
         self.scrolled_lines = self.scrolled_lines.saturating_add(lines);
     }
 
+    /// Shifts row damage up by one row for a full-screen 1-line scroll, dropping row 0
+    /// and marking the newly exposed bottom row dirty.
+    #[inline]
+    pub fn shift_up_one(&mut self) {
+        if self.full_redraw || self.dirty_rows.is_empty() {
+            return;
+        }
+        let last = self.dirty_rows.len() - 1;
+        if last > 0 {
+            self.dirty_rows.copy_within(1.., 0);
+        }
+        self.dirty_rows[last] = false;
+        self.dirty_indices.retain_mut(|row| {
+            if *row == 0 {
+                false
+            } else {
+                *row -= 1;
+                true
+            }
+        });
+        self.scrolled_lines = self.scrolled_lines.saturating_add(1);
+        self.mark_dirty(last);
+    }
+
     #[inline(always)]
     pub fn clear(&mut self) {
         self.full_redraw = false;
         self.dirty_rows.fill(false);
         self.dirty_indices.clear();
         self.scrolled_lines = 0;
-        for rd in &mut self.row_damage {
-            *rd = RowDamage::empty();
-        }
     }
 
     #[inline(always)]
@@ -161,7 +113,7 @@ impl DamageTracker {
 
     #[inline(always)]
     pub fn has_damage(&self) -> bool {
-        if self.full_redraw {
+        if self.full_redraw || self.scrolled_lines > 0 {
             return true;
         }
         if !self.dirty_indices.is_empty() {
@@ -220,16 +172,6 @@ mod tests {
         tracker.clear();
         assert!(!tracker.has_damage());
         assert_eq!(tracker.dirty_indices().len(), 0);
-
-        // Column range tracking
-        tracker.mark_cell_dirty(2, 5);
-        assert!(tracker.is_dirty(2));
-        assert_eq!(tracker.row_damage[2].min_col, 5);
-        assert_eq!(tracker.row_damage[2].max_col, 5);
-
-        tracker.mark_range_dirty(2, 2, 8);
-        assert_eq!(tracker.row_damage[2].min_col, 2);
-        assert_eq!(tracker.row_damage[2].max_col, 8);
     }
 
     #[test]
@@ -242,6 +184,29 @@ mod tests {
         assert!(tracker.has_damage());
         assert!(tracker.full_redraw);
         assert_eq!(tracker.dirty_rows.len(), 20);
-        assert_eq!(tracker.row_damage.len(), 20);
+    }
+
+    #[test]
+    fn test_damage_tracker_shift_up_one() {
+        let mut tracker = DamageTracker::new(5);
+        tracker.clear();
+        tracker.mark_dirty(0);
+        tracker.mark_dirty(2);
+        tracker.mark_dirty(4);
+
+        tracker.shift_up_one();
+        assert!(!tracker.full_redraw);
+        assert_eq!(tracker.scrolled_lines, 1);
+        assert!(!tracker.is_dirty(0));
+        assert!(tracker.is_dirty(1));
+        assert!(!tracker.is_dirty(2));
+        assert!(tracker.is_dirty(3));
+        assert!(tracker.is_dirty(4));
+        assert_eq!(tracker.dirty_indices(), &[1, 3, 4]);
+
+        tracker.clear();
+        assert!(!tracker.has_damage());
+        tracker.mark_scrolled(1);
+        assert!(tracker.has_damage());
     }
 }

@@ -218,6 +218,129 @@ impl HyperlinkStore {
         }
     }
 
+    fn remove_range_from_spans(spans: &mut Vec<HyperlinkSpan>, start_col: usize, end_col: usize) {
+        let first = spans.partition_point(|s| s.end_col <= start_col);
+        if first >= spans.len() || spans[first].start_col >= end_col {
+            return;
+        }
+        let mut idx = first;
+        while idx < spans.len() && spans[idx].start_col < end_col {
+            let old_start = spans[idx].start_col;
+            let old_end = spans[idx].end_col;
+            if old_start >= start_col && old_end <= end_col {
+                spans.remove(idx);
+            } else if old_start < start_col && old_end > end_col {
+                let right_link = spans[idx].link.clone();
+                spans[idx].end_col = start_col;
+                spans.insert(
+                    idx + 1,
+                    HyperlinkSpan {
+                        start_col: end_col,
+                        end_col: old_end,
+                        link: right_link,
+                    },
+                );
+                break;
+            } else if old_start < start_col {
+                spans[idx].end_col = start_col;
+                idx += 1;
+            } else {
+                spans[idx].start_col = end_col;
+                break;
+            }
+        }
+    }
+
+    /// Sets a hyperlink over the half-open range `[start_col, end_col)` in a single row lookup
+    /// with at most one `Arc<Hyperlink>` move.
+    pub fn insert_range(
+        &mut self,
+        abs_row: usize,
+        start_col: usize,
+        end_col: usize,
+        link: Arc<Hyperlink>,
+    ) {
+        if start_col >= end_col {
+            return;
+        }
+        let key = self.raw_key(abs_row);
+        let spans = self.rows.entry(key).or_default();
+
+        if let Some(last) = spans.last_mut() {
+            if last.end_col == start_col && Self::same_link(&last.link, &link) {
+                last.end_col = end_col;
+                return;
+            }
+            if last.end_col < start_col {
+                spans.push(HyperlinkSpan {
+                    start_col,
+                    end_col,
+                    link,
+                });
+                return;
+            }
+        } else {
+            spans.push(HyperlinkSpan {
+                start_col,
+                end_col,
+                link,
+            });
+            return;
+        }
+
+        Self::remove_range_from_spans(spans, start_col, end_col);
+        let ins = spans.partition_point(|s| s.start_col < start_col);
+        let merge_left = ins > 0
+            && spans[ins - 1].end_col == start_col
+            && Self::same_link(&spans[ins - 1].link, &link);
+        let merge_right = ins < spans.len()
+            && spans[ins].start_col == end_col
+            && Self::same_link(&spans[ins].link, &link);
+
+        match (merge_left, merge_right) {
+            (true, true) => {
+                let right_end = spans[ins].end_col;
+                spans[ins - 1].end_col = right_end;
+                spans.remove(ins);
+            }
+            (true, false) => {
+                spans[ins - 1].end_col = end_col;
+            }
+            (false, true) => {
+                spans[ins].start_col = start_col;
+            }
+            (false, false) => {
+                spans.insert(
+                    ins,
+                    HyperlinkSpan {
+                        start_col,
+                        end_col,
+                        link,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Removes any explicit hyperlink covering the half-open range `[start_col, end_col)`.
+    pub fn remove_range(&mut self, abs_row: usize, start_col: usize, end_col: usize) {
+        if start_col >= end_col {
+            return;
+        }
+        let Some(key) = self.base_row.checked_add(abs_row) else {
+            return;
+        };
+        if let Some(spans) = self.rows.get_mut(&key) {
+            Self::remove_range_from_spans(spans, start_col, end_col);
+            if spans.is_empty() {
+                self.rows.remove(&key);
+                if self.rows.is_empty() {
+                    self.base_row = 0;
+                }
+            }
+        }
+    }
+
     /// Retrieve the explicit hyperlink at `(abs_row, col)` if one exists.
     pub fn get(&self, abs_row: usize, col: usize) -> Option<Arc<Hyperlink>> {
         let key = self.base_row.checked_add(abs_row)?;
@@ -440,5 +563,42 @@ mod tests {
         assert!(store.contains_row(32));
         assert_eq!(store.get(32, 1).as_deref(), Some(&*link_a));
         assert_eq!(store.base_row, 0);
+    }
+
+    #[test]
+    fn test_insert_and_remove_range_merge_and_split() {
+        let mut store = HyperlinkStore::new();
+        let a = Arc::new(Hyperlink {
+            id: "a".to_string(),
+            url: "https://a.example".to_string(),
+        });
+        let b = Arc::new(Hyperlink {
+            id: "b".to_string(),
+            url: "https://b.example".to_string(),
+        });
+
+        store.insert_range(0, 0, 10, a.clone());
+        store.insert_range(0, 10, 15, a.clone());
+        assert_eq!(store.row_spans(0).unwrap().len(), 1);
+        assert_eq!(store.row_spans(0).unwrap()[0].end_col, 15);
+
+        // Overwrite interior [4..8) with B -> splits A into [0..4), B [4..8), A [8..15)
+        store.insert_range(0, 4, 8, b.clone());
+        let spans = store.row_spans(0).unwrap();
+        assert_eq!(spans.len(), 3);
+        assert_eq!((spans[0].start_col, spans[0].end_col), (0, 4));
+        assert_eq!((spans[1].start_col, spans[1].end_col), (4, 8));
+        assert_eq!((spans[2].start_col, spans[2].end_col), (8, 15));
+
+        // Remove [2..10) -> trims left A to [0..2), drops B, trims right A to [10..15)
+        store.remove_range(0, 2, 10);
+        let spans = store.row_spans(0).unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!((spans[0].start_col, spans[0].end_col), (0, 2));
+        assert_eq!((spans[1].start_col, spans[1].end_col), (10, 15));
+
+        // Remove all -> cleans up empty row
+        store.remove_range(0, 0, 20);
+        assert!(!store.contains_row(0));
     }
 }

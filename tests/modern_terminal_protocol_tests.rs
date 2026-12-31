@@ -846,17 +846,11 @@ fn test_csi_oversized_fragmented_and_unterminated_bounded() {
     let filler = vec![b'9'; MAX_CSI_PARAM_BYTES + 256];
     for chunk in filler.chunks(64) {
         term.feed(chunk);
-        assert!(
-            term.parser.param_buf.capacity() <= MAX_CSI_PARAM_BYTES,
-            "param_buf capacity {} exceeded limit {}",
-            term.parser.param_buf.capacity(),
-            MAX_CSI_PARAM_BYTES
-        );
+        assert!(term.parser.params.capacity() <= MAX_CSI_PARAMS);
     }
     assert_eq!(term.parser.state, ParserState::CsiIgnore);
-    assert!(term.parser.param_buf.is_empty());
-    assert!(term.parser.param_buf.capacity() <= 16);
-    assert!(term.parser.params.capacity() <= 8);
+    assert!(term.parser.params.is_empty());
+    assert!(term.parser.params.capacity() <= 16);
 
     // Terminator 'm' resets state without applying partial underline (4)
     term.feed(b"m");
@@ -867,12 +861,11 @@ fn test_csi_oversized_fragmented_and_unterminated_bounded() {
     term.feed(b"\x1b[");
     for _ in 0..=MAX_CSI_PARAMS + 20 {
         term.feed(b"4;");
-        assert!(term.parser.param_buf.capacity() <= MAX_CSI_PARAM_BYTES);
         assert!(term.parser.params.capacity() <= MAX_CSI_PARAMS);
     }
     assert_eq!(term.parser.state, ParserState::CsiIgnore);
-    assert!(term.parser.param_buf.capacity() <= 16);
-    assert!(term.parser.params.capacity() <= 8);
+    assert!(term.parser.params.is_empty());
+    assert!(term.parser.params.capacity() <= 16);
     term.feed(b"m");
     assert_eq!(term.parser.state, ParserState::Ground);
     assert!(!term.current_flags.contains(CellFlags::UNDERLINE));
@@ -882,7 +875,8 @@ fn test_csi_oversized_fragmented_and_unterminated_bounded() {
     let unterminated = vec![b'0'; MAX_CSI_PARAM_BYTES * 2];
     term.feed(&unterminated);
     assert_eq!(term.parser.state, ParserState::CsiIgnore);
-    assert!(term.parser.param_buf.capacity() <= 16);
+    assert!(term.parser.params.is_empty());
+    assert!(term.parser.params.capacity() <= 16);
     assert!(!term.current_flags.contains(CellFlags::BOLD));
 
     term.feed(b"\x1b[1;1HOK");

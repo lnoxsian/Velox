@@ -61,6 +61,9 @@ impl Grid {
         let reflow_window = self.scrollback.max_lines.max(1000);
         let start_idx = len.saturating_sub(reflow_window);
         let scrollback_count = len - start_idx;
+        let cmd_anchor_refs = self
+            .command_blocks
+            .snapshot_window_anchors_for_reflow(start_idx);
 
         let mut last_used_y = self.cursor.y;
         let mut has_content = false;
@@ -78,12 +81,19 @@ impl Grid {
                 }
             }
         }
+        for r in &cmd_anchor_refs {
+            if r.anchor.abs_row >= len {
+                let grid_y = (r.anchor.abs_row - len).min(old_h.saturating_sub(1));
+                last_used_y = last_used_y.max(grid_y);
+            }
+        }
         if len == 0
             && !has_content
             && self.cursor.x == 0
             && self.cursor.y == 0
             && self.active_prompt_start_abs_row.is_none_or(|r| r == 0)
             && self.resize_anchor_abs_row.is_none_or(|r| r == 0)
+            && cmd_anchor_refs.is_empty()
         {
             let needed = new_w.saturating_mul(new_h);
             self.cells.resize(needed, default_cell);
@@ -136,6 +146,45 @@ impl Grid {
             AnchorTracker::new(self.resize_anchor_abs_row, start_idx),
         ];
 
+        struct CmdAnchorTracker {
+            ref_idx: usize,
+            row_target: Option<usize>,
+            orig_col: usize,
+            log_idx: usize,
+            log_cell_idx: usize,
+            matched_log: bool,
+            resolved: bool,
+            is_exclusive_end: bool,
+            new_row: usize,
+            new_col: usize,
+        }
+        let mut cmd_trackers: Vec<CmdAnchorTracker> = Vec::with_capacity(cmd_anchor_refs.len());
+        let mut cmd_by_row: Vec<usize> = Vec::new();
+        for (ref_idx, r) in cmd_anchor_refs.iter().enumerate() {
+            let is_exclusive_end = r.slot == crate::screen::command_block::AnchorSlot::End;
+            let rel_row = r.anchor.abs_row.saturating_sub(start_idx);
+            let row_target = (r.anchor.abs_row >= start_idx && rel_row < total_input_rows)
+                .then_some(rel_row);
+            let idx = cmd_trackers.len();
+            cmd_trackers.push(CmdAnchorTracker {
+                ref_idx,
+                row_target,
+                orig_col: r.anchor.col,
+                log_idx: 0,
+                log_cell_idx: 0,
+                matched_log: false,
+                resolved: false,
+                is_exclusive_end,
+                new_row: 0,
+                new_col: 0,
+            });
+            if row_target.is_some() {
+                cmd_by_row.push(idx);
+            }
+        }
+        cmd_by_row.sort_unstable_by_key(|&i| cmd_trackers[i].row_target.unwrap_or(usize::MAX));
+        let mut cmd_row_cursor = 0usize;
+
         struct LogicalLineSpan {
             start: usize,
             len: usize,
@@ -172,16 +221,32 @@ impl Grid {
             }
 
             let start_len = all_logical_cells.len() - current_line_start;
-
-            let mut last_non_default = 0;
-            for (i, cell) in cells.iter().enumerate() {
-                if cell.character != ' '
-                    || !cell.flags.is_empty()
-                    || cell.background != self.default_bg
-                {
-                    last_non_default = i + 1;
+            while cmd_row_cursor < cmd_by_row.len() {
+                let t_idx = cmd_by_row[cmd_row_cursor];
+                let target = cmd_trackers[t_idx].row_target.unwrap_or(usize::MAX);
+                if target < row_idx {
+                    cmd_row_cursor += 1;
+                    continue;
                 }
+                if target > row_idx {
+                    break;
+                }
+                is_anchored_row = true;
+                let tracker = &mut cmd_trackers[t_idx];
+                tracker.log_idx = logical_spans.len();
+                tracker.log_cell_idx = start_len + tracker.orig_col;
+                tracker.matched_log = true;
+                cmd_row_cursor += 1;
             }
+
+            let last_non_default = cells
+                .iter()
+                .rposition(|cell| {
+                    cell.character != ' '
+                        || !cell.flags.is_empty()
+                        || cell.background != self.default_bg
+                })
+                .map_or(0, |i| i + 1);
             let keep_len = if wrapped {
                 if last_non_default == 0 && start_len == 0 && row_idx != old_cursor_row_idx {
                     0
@@ -234,10 +299,11 @@ impl Grid {
             }
         };
 
-        for i in start_idx..len {
-            self.scrollback.with_row_slice(i, |cells, wrapped| {
-                process_row(i - start_idx, cells, wrapped);
-            });
+        if start_idx < len {
+            self.scrollback
+                .for_each_row_with_wrapped(start_idx, len - 1, |i, cells, wrapped| {
+                    process_row(i - start_idx, cells, wrapped);
+                });
         }
 
         for y in 0..active_grid_rows {
@@ -283,6 +349,16 @@ impl Grid {
 
         let active_log_target = active_screen_start_log_idx.unwrap_or(0);
         let mut current_chunk_start = 0;
+        let mut cmd_by_log: Vec<usize> = cmd_trackers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.matched_log.then_some(i))
+            .collect();
+        cmd_by_log.sort_unstable_by_key(|&i| {
+            let t = &cmd_trackers[i];
+            (t.log_idx, t.log_cell_idx)
+        });
+        let mut cmd_log_cursor = 0usize;
 
         for (log_idx, log_span) in logical_spans.iter().enumerate() {
             if !active_reflowed_found && log_idx == active_log_target {
@@ -296,6 +372,20 @@ impl Grid {
                 }
             }
 
+            while cmd_log_cursor < cmd_by_log.len()
+                && cmd_trackers[cmd_by_log[cmd_log_cursor]].log_idx < log_idx
+            {
+                cmd_log_cursor += 1;
+            }
+            let log_cmd_start = cmd_log_cursor;
+            let mut log_cmd_end = log_cmd_start;
+            while log_cmd_end < cmd_by_log.len()
+                && cmd_trackers[cmd_by_log[log_cmd_end]].log_idx == log_idx
+            {
+                log_cmd_end += 1;
+            }
+            let mut cur_cmd = log_cmd_start;
+
             let cells = &all_logical_cells[log_span.start..log_span.start + log_span.len];
 
             if cells.is_empty() {
@@ -304,6 +394,14 @@ impl Grid {
                     new_cursor_col = blank_cursor_col.unwrap_or(0).min(new_w.saturating_sub(1));
                     new_cursor_found = true;
                 }
+                while cur_cmd < log_cmd_end {
+                    let t = &mut cmd_trackers[cmd_by_log[cur_cmd]];
+                    t.new_row = reflowed_rows.len();
+                    t.new_col = 0;
+                    t.resolved = true;
+                    cur_cmd += 1;
+                }
+                cmd_log_cursor = log_cmd_end;
                 reflowed_rows.push(ReflowedRow {
                     start: reflowed_cells.len(),
                     len: 0,
@@ -330,6 +428,15 @@ impl Grid {
                             new_cursor_col = 0;
                             new_cursor_found = true;
                         }
+                        while cur_cmd < log_cmd_end
+                            && cmd_trackers[cmd_by_log[cur_cmd]].log_cell_idx <= i
+                        {
+                            let t = &mut cmd_trackers[cmd_by_log[cur_cmd]];
+                            t.new_row = reflowed_rows.len();
+                            t.new_col = 0;
+                            t.resolved = true;
+                            cur_cmd += 1;
+                        }
                         let row_start = reflowed_cells.len();
                         reflowed_cells.extend(std::iter::repeat_n(cell, new_w));
                         reflowed_rows.push(ReflowedRow {
@@ -342,6 +449,15 @@ impl Grid {
                             && cells[i + 1].flags.contains(CellFlags::WIDE_CONTINUATION)
                         {
                             i += 1;
+                            while cur_cmd < log_cmd_end
+                                && cmd_trackers[cmd_by_log[cur_cmd]].log_cell_idx <= i
+                            {
+                                let t = &mut cmd_trackers[cmd_by_log[cur_cmd]];
+                                t.new_row = reflowed_rows.len().saturating_sub(1);
+                                t.new_col = 0;
+                                t.resolved = true;
+                                cur_cmd += 1;
+                            }
                         }
                         i += 1;
                         continue;
@@ -366,6 +482,15 @@ impl Grid {
                     new_cursor_col = reflowed_cells.len() - current_chunk_start;
                     new_cursor_found = true;
                 }
+                while cur_cmd < log_cmd_end
+                    && cmd_trackers[cmd_by_log[cur_cmd]].log_cell_idx <= i
+                {
+                    let t = &mut cmd_trackers[cmd_by_log[cur_cmd]];
+                    t.new_row = reflowed_rows.len();
+                    t.new_col = reflowed_cells.len() - current_chunk_start;
+                    t.resolved = true;
+                    cur_cmd += 1;
+                }
 
                 reflowed_cells.push(cell);
                 if is_wide
@@ -373,6 +498,15 @@ impl Grid {
                     && cells[i + 1].flags.contains(CellFlags::WIDE_CONTINUATION)
                 {
                     i += 1;
+                    while cur_cmd < log_cmd_end
+                        && cmd_trackers[cmd_by_log[cur_cmd]].log_cell_idx <= i
+                    {
+                        let t = &mut cmd_trackers[cmd_by_log[cur_cmd]];
+                        t.new_row = reflowed_rows.len();
+                        t.new_col = reflowed_cells.len() - current_chunk_start;
+                        t.resolved = true;
+                        cur_cmd += 1;
+                    }
                     reflowed_cells.push(cells[i]);
                 }
 
@@ -402,6 +536,28 @@ impl Grid {
                 }
                 new_cursor_found = true;
             }
+            if cur_cmd < log_cmd_end {
+                let chunk_len = reflowed_cells.len() - current_chunk_start;
+                while cur_cmd < log_cmd_end {
+                    let t = &mut cmd_trackers[cmd_by_log[cur_cmd]];
+                    if chunk_len == 0 && !reflowed_rows.is_empty() {
+                        if t.is_exclusive_end {
+                            t.new_row = reflowed_rows.len() - 1;
+                            t.new_col = new_w;
+                        } else {
+                            t.new_row = reflowed_rows.len() - 1;
+                            t.new_col = new_w.saturating_sub(1);
+                        }
+                    } else {
+                        let extra = t.log_cell_idx.saturating_sub(cells.len());
+                        t.new_row = reflowed_rows.len();
+                        t.new_col = (chunk_len + extra).min(new_w);
+                    }
+                    t.resolved = true;
+                    cur_cmd += 1;
+                }
+            }
+            cmd_log_cursor = log_cmd_end;
 
             let chunk_len = reflowed_cells.len() - current_chunk_start;
             if chunk_len > 0 {
@@ -411,9 +567,13 @@ impl Grid {
                 });
                 let cursor_in_this_chunk =
                     log_idx == cursor_logical_line_idx && new_cursor_row_idx >= reflowed_rows.len();
+                let cmd_in_this_chunk = cmd_by_log[log_cmd_start..log_cmd_end]
+                    .iter()
+                    .any(|&idx| cmd_trackers[idx].new_row >= reflowed_rows.len());
                 if is_all_spaces
                     && reflowed_rows.len() > start_reflowed_count
                     && !cursor_in_this_chunk
+                    && !cmd_in_this_chunk
                 {
                     reflowed_cells.truncate(current_chunk_start);
                     if let Some(last_w) = reflowed_rows.last_mut() {
@@ -507,6 +667,24 @@ impl Grid {
         let evicted = (start_idx + grid_start).saturating_sub(self.scrollback.len());
         self.active_prompt_start_abs_row = anchors[0].finish(start_idx, evicted);
         self.resize_anchor_abs_row = anchors[1].finish(start_idx, evicted);
+        if !cmd_anchor_refs.is_empty() {
+            let mut mapped: Vec<Option<crate::screen::command_block::GridAnchor>> =
+                vec![None; cmd_anchor_refs.len()];
+            for t in &cmd_trackers {
+                if t.resolved {
+                    mapped[t.ref_idx] = (start_idx + t.new_row).checked_sub(evicted).map(
+                        |abs_row| crate::screen::command_block::GridAnchor {
+                            abs_row,
+                            col: t.new_col.min(new_w),
+                        },
+                    );
+                }
+            }
+            self.command_blocks
+                .apply_reflowed_window_anchors(&cmd_anchor_refs, &mapped, evicted);
+        } else if evicted > 0 {
+            self.command_blocks.shift_up(evicted);
+        }
         if evicted > 0 {
             self.hyperlinks.shift_up(evicted);
         }
@@ -751,5 +929,142 @@ mod tests {
                 .collect();
         }
         assert_eq!(row_text, "ANCHO");
+    }
+
+    #[test]
+    fn test_command_block_anchors_survive_narrow_widen_and_preserve_output() {
+        let mut term = Terminal::new(80, 12);
+        term.feed(b"\x1b]133;A\x07user@host ~> \x1b]133;B\x07echo long\r\n");
+        let payload = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        term.feed(b"\x1b]133;C\x07");
+        term.feed(format!("{}\r\n", payload).as_bytes());
+        term.feed(b"\x1b]133;D;0\x07");
+
+        term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07printf\r\n\x1b]133;C\x07NO_NEWLINE");
+        term.feed(b"\x1b]133;D;7\x07");
+
+        let blocks_before = term.grid.command_blocks.blocks();
+        assert_eq!(blocks_before.len(), 2);
+        assert_eq!(
+            term.grid.select_command_output(blocks_before[0].id).as_deref(),
+            Some(payload)
+        );
+        assert_eq!(
+            term.grid.select_command_output(blocks_before[1].id).as_deref(),
+            Some("NO_NEWLINE")
+        );
+
+        for width in [20, 5, 80] {
+            term.resize(width, 12);
+            let blocks = term.grid.command_blocks.blocks();
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(
+                term.grid.select_command_output(blocks[0].id).as_deref(),
+                Some(payload)
+            );
+            assert_eq!(
+                term.grid.select_command_output(blocks[1].id).as_deref(),
+                Some("NO_NEWLINE")
+            );
+        }
+
+        let blocks_80 = term.grid.command_blocks.blocks();
+        assert_eq!(blocks_80[0].prompt_start, blocks_before[0].prompt_start);
+        assert_eq!(blocks_80[0].output_start, blocks_before[0].output_start);
+        assert_eq!(blocks_80[0].end, blocks_before[0].end);
+    }
+
+    #[test]
+    fn test_command_block_anchor_follows_wide_char_overflow_and_flush_end() {
+        let mut term = Terminal::new(20, 10);
+        term.feed(b"\x1b]133;A\x07\x1b]133;C\x07AAAAAAAAA");
+        term.feed("\u{4E2D}".as_bytes());
+        term.feed(b"\x1b]133;D;0\x07");
+
+        term.resize(10, 10);
+        let b = term.grid.command_blocks.last_block().unwrap();
+        assert_eq!(
+            term.grid.select_command_output(b.id).as_deref(),
+            Some("AAAAAAAAA\u{4E2D}")
+        );
+
+        let mut term2 = Terminal::new(20, 10);
+        term2.feed(b"\x1b]133;A\x07\x1b]133;C\x070123456789\x1b]133;D;0\x07");
+        term2.resize(10, 10);
+        let b2 = term2.grid.command_blocks.last_block().unwrap();
+        assert_eq!(
+            term2.grid.select_command_output(b2.id).as_deref(),
+            Some("0123456789")
+        );
+    }
+
+    #[test]
+    fn test_command_block_cold_prefix_survives_infinite_scrollback_reflow() {
+        let mut config = crate::config::defaults::default_config();
+        config.window.scrollback_limit = Some(200);
+        config.window.infinite_scrollback = Some(true);
+        let mut term = Terminal::with_config(80, 24, &config);
+
+        term.feed(b"\x1b]133;A\x07FIRST\r\n\x1b]133;C\x07FIRST_OUT\r\n\x1b]133;D;0\x07");
+        for i in 0..1300 {
+            term.feed(format!("fill-{:04}\r\n", i).as_bytes());
+        }
+        assert!(term.grid.scrollback.len() > 1000);
+        let first_before = term.grid.command_blocks.blocks()[0].clone();
+        assert_eq!(
+            term.grid.select_command_output(first_before.id).as_deref(),
+            Some("FIRST_OUT")
+        );
+
+        term.resize(40, 24);
+        let first_after = term.grid.command_blocks.blocks()[0].clone();
+        assert_eq!(first_after.prompt_start, first_before.prompt_start);
+        assert_eq!(first_after.output_start, first_before.output_start);
+        assert_eq!(first_after.end, first_before.end);
+        assert_eq!(
+            term.grid.select_command_output(first_after.id).as_deref(),
+            Some("FIRST_OUT")
+        );
+    }
+
+    #[test]
+    fn test_command_block_height_shrink_eviction() {
+        let mut config = crate::config::defaults::default_config();
+        config.window.infinite_scrollback = Some(false);
+        config.window.scrollback_limit = Some(2);
+        let mut term = Terminal::with_config(40, 6, &config);
+
+        term.feed(b"\x1b]133;A\x07p0\r\n\x1b]133;C\x07out0\r\n\x1b]133;D;0\x07");
+        term.feed(b"\x1b]133;A\x07p1\r\n\x1b]133;C\x07out1\r\n\x1b]133;D;0\x07");
+        term.feed(b"\x1b]133;A\x07p2\r\n");
+
+        term.resize(40, 2);
+        let blocks = term.grid.command_blocks.blocks();
+        assert!(blocks.iter().all(|b| b.output_start.is_none()
+            || term
+                .grid
+                .select_command_output(b.id)
+                .as_deref()
+                .is_some_and(|s| s != "out0")));
+    }
+
+    #[test]
+    fn test_command_block_blank_anchored_rows_not_collapsed_on_reflow() {
+        let mut term = Terminal::new(40, 12);
+        term.feed(b"\x1b]133;A\x07p1\r\n\r\n\r\n\x1b]133;C\x07\r\n\x1b]133;D;0\x07");
+        term.resize(20, 12);
+        let after = term.grid.command_blocks.last_block().unwrap();
+        assert_eq!(
+            after.prompt_start,
+            Some(crate::screen::GridAnchor { abs_row: 0, col: 0 })
+        );
+        assert_eq!(
+            after.output_start,
+            Some(crate::screen::GridAnchor { abs_row: 2, col: 0 })
+        );
+        assert_eq!(
+            after.end,
+            Some(crate::screen::GridAnchor { abs_row: 3, col: 0 })
+        );
     }
 }

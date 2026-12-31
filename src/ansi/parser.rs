@@ -19,15 +19,17 @@ pub const MAX_DCS_BYTES: usize = 16 * 1024;
 
 pub struct AnsiParser {
     pub state: ParserState,
-    pub params: SmallVec<[u16; 8]>,
-    pub param_buf: SmallVec<[u8; 16]>,
+    pub params: SmallVec<[u16; 16]>,
     pub osc_buf: SmallVec<[u8; 64]>,
     pub dcs_buf: SmallVec<[u8; 64]>,
     pub utf8_buf: SmallVec<[u8; 4]>,
+    utf8_expected: u8,
     pub is_private: bool,
     pub prefix: Option<u8>,
     pub intermediate: Option<u8>,
-    csi_param_count: u16,
+    csi_current_val: Option<u16>,
+    csi_is_sub: bool,
+    csi_param_bytes: u16,
     osc_semicolons: u16,
     osc_is_52: bool,
     osc52_data_start: usize,
@@ -38,14 +40,16 @@ impl AnsiParser {
         Self {
             state: ParserState::Ground,
             params: SmallVec::new(),
-            param_buf: SmallVec::new(),
             osc_buf: SmallVec::new(),
             dcs_buf: SmallVec::new(),
             utf8_buf: SmallVec::new(),
+            utf8_expected: 0,
             is_private: false,
             prefix: None,
             intermediate: None,
-            csi_param_count: 0,
+            csi_current_val: None,
+            csi_is_sub: false,
+            csi_param_bytes: 0,
             osc_semicolons: 0,
             osc_is_52: false,
             osc52_data_start: 0,
@@ -53,27 +57,20 @@ impl AnsiParser {
     }
 
     fn reset_csi_buffers(&mut self, force_shrink: bool) {
-        self.param_buf.clear();
         self.params.clear();
         if force_shrink {
-            if self.param_buf.spilled() {
-                self.param_buf.shrink_to_fit();
-            }
             if self.params.spilled() {
                 self.params.shrink_to_fit();
             }
-        } else {
-            if self.param_buf.capacity() > 256 {
-                self.param_buf.shrink_to_fit();
-            }
-            if self.params.capacity() > 32 {
-                self.params.shrink_to_fit();
-            }
+        } else if self.params.capacity() > 32 {
+            self.params.shrink_to_fit();
         }
         self.is_private = false;
         self.prefix = None;
         self.intermediate = None;
-        self.csi_param_count = 0;
+        self.csi_current_val = None;
+        self.csi_is_sub = false;
+        self.csi_param_bytes = 0;
     }
 
     fn reset_osc_buffers(&mut self, force_shrink: bool) {
@@ -101,64 +98,149 @@ impl AnsiParser {
         }
     }
 
-    fn push_csi_byte(&mut self, byte: u8) -> bool {
-        if self.param_buf.len() >= MAX_CSI_PARAM_BYTES {
+    #[inline]
+    fn check_csi_byte_limit(&mut self) -> bool {
+        if (self.csi_param_bytes as usize) >= MAX_CSI_PARAM_BYTES {
             self.reset_csi_buffers(true);
             self.state = ParserState::CsiIgnore;
             return false;
         }
-        if (byte == b';' || byte == b':') && (self.csi_param_count as usize) + 1 >= MAX_CSI_PARAMS {
-            self.reset_csi_buffers(true);
-            self.state = ParserState::CsiIgnore;
-            return false;
-        }
-        if byte == b';' || byte == b':' {
-            self.csi_param_count += 1;
-        }
-        self.param_buf.push(byte);
+        self.csi_param_bytes += 1;
         true
     }
 
-    fn push_osc_byte(&mut self, byte: u8) {
-        if byte == b';' {
-            if (self.osc_semicolons as usize) + 1 >= MAX_OSC_PARAMS {
-                self.reset_osc_buffers(true);
-                self.state = ParserState::OscIgnore;
-                return;
-            }
-            self.osc_semicolons += 1;
-            if self.osc_semicolons == 1 {
-                if self.osc_buf.len() <= 32
-                    && std::str::from_utf8(&self.osc_buf).is_ok_and(|s| s.trim() == "52")
-                {
-                    self.osc_is_52 = true;
-                    self.osc52_data_start = self.osc_buf.len() + 1;
-                }
-            } else if self.osc_semicolons == 2 && self.osc_is_52 {
-                let target_len = self.osc_buf.len().saturating_sub(self.osc52_data_start);
-                if target_len > MAX_OSC52_TARGET_BYTES {
-                    self.reset_osc_buffers(true);
-                    self.state = ParserState::OscIgnore;
-                    return;
-                }
+    #[inline]
+    fn flush_csi_param(&mut self, next_is_sub: bool) -> bool {
+        if self.params.len() + 1 >= MAX_CSI_PARAMS {
+            self.reset_csi_buffers(true);
+            self.state = ParserState::CsiIgnore;
+            return false;
+        }
+        let val = self.csi_current_val.unwrap_or(0);
+        if self.csi_is_sub {
+            self.params.push(val | 0x8000);
+        } else {
+            self.params.push(val);
+        }
+        self.csi_current_val = None;
+        self.csi_is_sub = next_is_sub;
+        true
+    }
+
+    #[inline]
+    fn handle_osc_semicolon(&mut self) -> bool {
+        if (self.osc_semicolons as usize) + 1 >= MAX_OSC_PARAMS {
+            self.reset_osc_buffers(true);
+            self.state = ParserState::OscIgnore;
+            return false;
+        }
+        self.osc_semicolons += 1;
+        if self.osc_semicolons == 1 {
+            if self.osc_buf.len() <= 32
+                && std::str::from_utf8(&self.osc_buf).is_ok_and(|s| s.trim() == "52")
+            {
+                self.osc_is_52 = true;
                 self.osc52_data_start = self.osc_buf.len() + 1;
             }
+        } else if self.osc_semicolons == 2 && self.osc_is_52 {
+            let target_len = self.osc_buf.len().saturating_sub(self.osc52_data_start);
+            if target_len > MAX_OSC52_TARGET_BYTES {
+                self.reset_osc_buffers(true);
+                self.state = ParserState::OscIgnore;
+                return false;
+            }
+            self.osc52_data_start = self.osc_buf.len() + 1;
         }
+        true
+    }
 
-        let limit_exceeded = if self.osc_is_52 {
-            let data_len = self.osc_buf.len().saturating_sub(self.osc52_data_start);
-            data_len >= MAX_OSC52_DATA_BYTES
-                || self.osc_buf.len() >= MAX_OSC52_DATA_BYTES + MAX_OSC52_TARGET_BYTES + 64
+    #[inline]
+    fn osc_remaining_capacity(&self) -> usize {
+        if self.osc_is_52 {
+            let by_data =
+                MAX_OSC52_DATA_BYTES.saturating_sub(self.osc_buf.len().saturating_sub(self.osc52_data_start));
+            let by_total = (MAX_OSC52_DATA_BYTES + MAX_OSC52_TARGET_BYTES + 64)
+                .saturating_sub(self.osc_buf.len());
+            by_data.min(by_total)
         } else {
-            self.osc_buf.len() >= MAX_OSC_BYTES
-        };
+            MAX_OSC_BYTES.saturating_sub(self.osc_buf.len())
+        }
+    }
 
-        if limit_exceeded {
+    /// Bulk-appends contiguous OSC payload bytes up to the next BEL (`0x07`) or ESC (`0x1b`).
+    /// Returns the number of bytes consumed from `slice`.
+    pub(crate) fn feed_osc_slice(&mut self, slice: &[u8]) -> usize {
+        let mut i = 0;
+        while i < slice.len() {
+            let b = slice[i];
+            if b == 0x07 || b == 0x1b {
+                break;
+            }
+            if b == b';' {
+                if !self.handle_osc_semicolon() {
+                    return i + 1;
+                }
+                if self.osc_remaining_capacity() == 0 {
+                    self.reset_osc_buffers(true);
+                    self.state = ParserState::OscIgnore;
+                    return i + 1;
+                }
+                self.osc_buf.push(b';');
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            i += 1;
+            while i < slice.len() {
+                let nb = slice[i];
+                if nb == 0x07 || nb == 0x1b || nb == b';' {
+                    break;
+                }
+                i += 1;
+            }
+            let run = &slice[run_start..i];
+            let remaining = self.osc_remaining_capacity();
+            if run.len() > remaining {
+                self.reset_osc_buffers(true);
+                self.state = ParserState::OscIgnore;
+                return run_start + remaining;
+            }
+            self.osc_buf.extend_from_slice(run);
+        }
+        i
+    }
+
+    /// Bulk-appends contiguous DCS payload bytes up to the next BEL (`0x07`) or ESC (`0x1b`).
+    pub(crate) fn feed_dcs_slice(&mut self, slice: &[u8]) -> usize {
+        let mut end = 0;
+        while end < slice.len() {
+            let b = slice[end];
+            if b == 0x07 || b == 0x1b {
+                break;
+            }
+            end += 1;
+        }
+        if end == 0 {
+            return 0;
+        }
+        if self.dcs_buf.len().saturating_add(end) > MAX_DCS_BYTES {
+            self.reset_dcs_buffers(true);
+            self.state = ParserState::DcsIgnore;
+            return end;
+        }
+        self.dcs_buf.extend_from_slice(&slice[..end]);
+        end
+    }
+
+    fn push_osc_byte(&mut self, byte: u8) {
+        if byte == b';' && !self.handle_osc_semicolon() {
+            return;
+        }
+        if self.osc_remaining_capacity() == 0 {
             self.reset_osc_buffers(true);
             self.state = ParserState::OscIgnore;
             return;
         }
-
         self.osc_buf.push(byte);
     }
 
@@ -196,9 +278,6 @@ impl AnsiParser {
         if self.params.spilled() {
             self.params.shrink_to_fit();
         }
-        if self.param_buf.spilled() {
-            self.param_buf.shrink_to_fit();
-        }
     }
 
     pub fn feed(&mut self, byte: u8, terminal: &mut crate::terminal::terminal::Terminal) {
@@ -206,14 +285,17 @@ impl AnsiParser {
             ParserState::Ground => {
                 if byte == 0x1b {
                     self.utf8_buf.clear();
+                    self.utf8_expected = 0;
                     self.state = ParserState::Escape;
                     self.is_private = false;
                     self.prefix = None;
                 } else if matches!(byte, 0x07 | 0x08 | 0x09 | 0x0a | 0x0d | 0x0e | 0x0f) {
                     self.utf8_buf.clear();
+                    self.utf8_expected = 0;
                     Self::execute(byte, terminal);
                 } else if byte < 0x20 {
                     self.utf8_buf.clear();
+                    self.utf8_expected = 0;
                 } else {
                     self.handle_char_byte(byte, terminal);
                 }
@@ -278,19 +360,48 @@ impl AnsiParser {
             ParserState::CSI => {
                 if (byte == b'?' || byte == b'>' || byte == b'<' || byte == b'=' || byte == b'!')
                     && self.prefix.is_none()
-                    && self.param_buf.is_empty()
+                    && self.csi_param_bytes == 0
                 {
-                    self.is_private = true;
-                    self.prefix = Some(byte);
-                    self.push_csi_byte(byte);
+                    if self.check_csi_byte_limit() {
+                        self.is_private = true;
+                        self.prefix = Some(byte);
+                    }
                 } else if (0x20..=0x2f).contains(&byte) {
-                    if self.push_csi_byte(byte) {
+                    if self.check_csi_byte_limit() {
                         self.intermediate = Some(byte);
                     }
+                } else if (b'0'..=b'9').contains(&byte) {
+                    if self.check_csi_byte_limit() {
+                        let digit = (byte - b'0') as u16;
+                        self.csi_current_val = Some(
+                            self.csi_current_val
+                                .unwrap_or(0)
+                                .saturating_mul(10)
+                                .saturating_add(digit),
+                        );
+                    }
+                } else if byte == b';' {
+                    if self.check_csi_byte_limit() {
+                        let _ = self.flush_csi_param(false);
+                    }
+                } else if byte == b':' {
+                    if self.check_csi_byte_limit() {
+                        let _ = self.flush_csi_param(true);
+                    }
                 } else if (0x30..=0x3f).contains(&byte) {
-                    self.push_csi_byte(byte);
+                    let _ = self.check_csi_byte_limit();
                 } else if (0x40..=0x7e).contains(&byte) {
-                    self.parse_params();
+                    if self.csi_current_val.is_some()
+                        || !self.params.is_empty()
+                        || self.csi_is_sub
+                    {
+                        let val = self.csi_current_val.unwrap_or(0);
+                        if self.csi_is_sub {
+                            self.params.push(val | 0x8000);
+                        } else {
+                            self.params.push(val);
+                        }
+                    }
                     crate::ansi::csi::handle_csi(
                         byte,
                         &self.params,
@@ -487,18 +598,34 @@ impl AnsiParser {
         }
     }
 
+    pub(crate) fn utf8_seq_len(lead: u8) -> Option<u8> {
+        match lead {
+            0xC2..=0xDF => Some(2),
+            0xE0..=0xEF => Some(3),
+            0xF0..=0xF4 => Some(4),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn translate_dec_line_drawing_if_active(
+        c: char,
+        terminal: &crate::terminal::terminal::Terminal,
+    ) -> char {
+        let charset = if terminal.active_charset == 0 {
+            terminal.g0_charset
+        } else {
+            terminal.g1_charset
+        };
+        if charset == 1 {
+            Self::translate_dec_line_drawing(c)
+        } else {
+            c
+        }
+    }
+
     fn handle_char_byte(&mut self, byte: u8, terminal: &mut crate::terminal::terminal::Terminal) {
         if self.utf8_buf.is_empty() && byte < 0x80 {
-            let mut c = byte as char;
-            let active_charset = terminal.active_charset;
-            let charset = if active_charset == 0 {
-                terminal.g0_charset
-            } else {
-                terminal.g1_charset
-            };
-            if charset == 1 {
-                c = Self::translate_dec_line_drawing(c);
-            }
+            let c = Self::translate_dec_line_drawing_if_active(byte as char, terminal);
 
             terminal.last_char = Some(c);
             terminal.on_printable_output();
@@ -510,33 +637,46 @@ impl AnsiParser {
             return;
         }
 
-        self.utf8_buf.push(byte);
-        if let Ok(s) = std::str::from_utf8(&self.utf8_buf) {
-            if let Some(mut c) = s.chars().next() {
-                let active_charset = terminal.active_charset;
-                let charset = if active_charset == 0 {
-                    terminal.g0_charset
-                } else {
-                    terminal.g1_charset
-                };
-                if charset == 1 {
-                    c = Self::translate_dec_line_drawing(c);
-                }
-
-                if unicode_width::UnicodeWidthChar::width(c) != Some(0) {
-                    terminal.last_char = Some(c);
-                }
-                terminal.on_printable_output();
-                let fg = terminal.current_fg;
-                let bg = terminal.current_bg;
-                let uc = terminal.current_underline_color;
-                let flags = terminal.current_flags;
-                terminal.active_grid_mut().put_char(c, fg, bg, uc, flags);
-                self.utf8_buf.clear();
+        if self.utf8_buf.is_empty() {
+            if let Some(expected) = Self::utf8_seq_len(byte) {
+                self.utf8_expected = expected;
+                self.utf8_buf.push(byte);
             }
-        } else if self.utf8_buf.len() >= 4 {
-            self.utf8_buf.clear();
+            return;
         }
+
+        if (byte & 0xC0) != 0x80 {
+            // Invalid continuation byte: discard incomplete sequence and reprocess byte in Ground state
+            // so ASCII/control bytes following a truncated UTF-8 sequence are never swallowed.
+            self.utf8_buf.clear();
+            self.utf8_expected = 0;
+            self.feed(byte, terminal);
+            return;
+        }
+
+        self.utf8_buf.push(byte);
+        if self.utf8_buf.len() < self.utf8_expected as usize {
+            return;
+        }
+
+        if let Ok(s) = std::str::from_utf8(&self.utf8_buf)
+            && let Some(c) = s.chars().next()
+        {
+            let c = Self::translate_dec_line_drawing_if_active(c, terminal);
+            terminal.on_printable_output();
+            let fg = terminal.current_fg;
+            let bg = terminal.current_bg;
+            let uc = terminal.current_underline_color;
+            let flags = terminal.current_flags;
+            let w = terminal
+                .active_grid_mut()
+                .put_char_with_width(c, fg, bg, uc, flags);
+            if w != 0 {
+                terminal.last_char = Some(c);
+            }
+        }
+        self.utf8_buf.clear();
+        self.utf8_expected = 0;
     }
 
     fn translate_dec_line_drawing(c: char) -> char {
@@ -577,64 +717,39 @@ impl AnsiParser {
         }
     }
 
-    #[inline(always)]
-    fn parse_params(&mut self) {
-        self.params.clear();
-        if self.param_buf.is_empty() {
-            return;
-        }
-
-        let mut current_val: Option<u16> = None;
-        let mut is_sub = false;
-
-        for &b in &self.param_buf {
-            match b {
-                b';' => {
-                    let val = current_val.unwrap_or(0);
-                    if is_sub {
-                        self.params.push(val | 0x8000);
-                    } else {
-                        self.params.push(val);
-                    }
-                    current_val = None;
-                    is_sub = false;
-                }
-                b':' => {
-                    let val = current_val.unwrap_or(0);
-                    if is_sub {
-                        self.params.push(val | 0x8000);
-                    } else {
-                        self.params.push(val);
-                    }
-                    current_val = None;
-                    is_sub = true;
-                }
-                b'0'..=b'9' => {
-                    let digit = (b - b'0') as u16;
-                    current_val = Some(
-                        current_val
-                            .unwrap_or(0)
-                            .saturating_mul(10)
-                            .saturating_add(digit),
-                    );
-                }
-                _ => {}
-            }
-        }
-
-        // Push the final parameter
-        let val = current_val.unwrap_or(0);
-        if is_sub {
-            self.params.push(val | 0x8000);
-        } else {
-            self.params.push(val);
-        }
-
-        self.param_buf.clear();
-    }
-
     fn dispatch_osc(&mut self, terminal: &mut crate::terminal::terminal::Terminal) {
         if !self.osc_buf.is_empty() {
+            if self.osc_is_52
+                && self.osc_semicolons >= 2
+                && self.osc52_data_start <= self.osc_buf.len()
+                && self.osc52_data_start >= 2
+            {
+                let handled = {
+                    let buf = self.osc_buf.as_slice();
+                    if let Some(semi1) =
+                        buf[..self.osc52_data_start - 1].iter().position(|&b| b == b';')
+                    {
+                        let mut params: SmallVec<[&[u8]; 8]> = SmallVec::new();
+                        params.push(&buf[..semi1]);
+                        params.push(&buf[semi1 + 1..self.osc52_data_start - 1]);
+                        if self.osc_semicolons == 2 {
+                            params.push(&buf[self.osc52_data_start..]);
+                        } else {
+                            for part in buf[self.osc52_data_start..].split(|&b| b == b';') {
+                                params.push(part);
+                            }
+                        }
+                        crate::ansi::osc::handle_osc(&params, terminal);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if handled {
+                    self.reset_osc_buffers(false);
+                    return;
+                }
+            }
             let params: SmallVec<[&[u8]; 8]> = self.osc_buf.split(|&b| b == b';').collect();
             crate::ansi::osc::handle_osc(&params, terminal);
         }
@@ -866,5 +981,44 @@ mod tests {
         // Incomplete UTF-8 lead byte interrupted by CR (\r), then valid 'é'
         term.feed(b"\xc3\r\xc3\xa9");
         assert_eq!(term.active_grid().cells[0].character, 'é');
+    }
+
+    #[test]
+    fn test_online_csi_truecolor_and_bulk_osc52() {
+        let mut term = Terminal::new(80, 24);
+        // Combined truecolor fg + bg + bold + underline (12 params, fits in SmallVec<[u16; 16]>)
+        term.feed(b"\x1b[38;2;255;128;64;48;2;10;20;30;1;4mZ");
+        let cell = term.active_grid().cells[0];
+        assert_eq!(cell.character, 'Z');
+        assert_eq!(
+            cell.foreground,
+            crate::screen::cell::Color {
+                r: 255,
+                g: 128,
+                b: 64
+            }
+        );
+        assert_eq!(
+            cell.background,
+            crate::screen::cell::Color {
+                r: 10,
+                g: 20,
+                b: 30
+            }
+        );
+        assert!(cell.flags.contains(crate::screen::cell::CellFlags::BOLD));
+        assert!(
+            cell.flags
+                .contains(crate::screen::cell::CellFlags::UNDERLINE)
+        );
+        assert!(!term.parser.params.spilled());
+
+        // Bulk OSC title + OSC 52 direct slicing + split across chunks
+        term.feed(b"\x1b]2;fast ");
+        term.feed(b"title\x07");
+        assert_eq!(term.osc_title.as_deref(), Some("fast title"));
+
+        term.feed(b"\x1b]52;c;aGVsbG8=\x1b\\");
+        assert_eq!(term.active_grid().cells[0].character, 'Z');
     }
 }

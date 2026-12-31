@@ -99,6 +99,9 @@ struct ResidentEntry {
 pub struct GlobalScrollbackCache {
     chunks: Vec<GlobalCachedChunk>,
     local_caches: Vec<(u64, Weak<Mutex<LocalChunkCache>>)>,
+    scratch_index: AHashMap<(u64, usize), usize>,
+    scratch_entries: Vec<ResidentEntry>,
+    resident_bytes_upper_bound: usize,
     max_chunks: usize,
     max_bytes: usize,
     shared_tick: Arc<AtomicU64>,
@@ -125,6 +128,9 @@ impl GlobalScrollbackCache {
         Self {
             chunks: Vec::with_capacity(max_chunks.min(64)),
             local_caches: Vec::new(),
+            scratch_index: AHashMap::new(),
+            scratch_entries: Vec::new(),
+            resident_bytes_upper_bound: 0,
             max_chunks,
             max_bytes,
             shared_tick: Arc::new(AtomicU64::new(1)),
@@ -146,17 +152,16 @@ impl GlobalScrollbackCache {
         }
     }
 
-    fn dedup_resident_entries(&mut self) -> (Vec<ResidentEntry>, usize) {
+    fn dedup_resident_entries_into_scratch(&mut self) -> usize {
         self.local_caches.retain(|(_, w)| w.strong_count() > 0);
-
-        let mut index_by_key: AHashMap<(u64, usize), usize> =
-            AHashMap::with_capacity(self.chunks.len() + self.local_caches.len() * 2);
-        let mut entries: Vec<ResidentEntry> = Vec::with_capacity(self.chunks.len());
+        self.scratch_index.clear();
+        self.scratch_entries.clear();
 
         for c in &self.chunks {
-            let idx = entries.len();
-            index_by_key.insert((c.storage_id, c.chunk_idx), idx);
-            entries.push(ResidentEntry {
+            let idx = self.scratch_entries.len();
+            self.scratch_index
+                .insert((c.storage_id, c.chunk_idx), idx);
+            self.scratch_entries.push(ResidentEntry {
                 storage_id: c.storage_id,
                 chunk_idx: c.chunk_idx,
                 bytes: c.bytes,
@@ -174,15 +179,16 @@ impl GlobalScrollbackCache {
                 continue;
             };
             for lc in &local.entries {
-                if let Some(&idx) = index_by_key.get(&(*storage_id, lc.chunk_id)) {
-                    let entry = &mut entries[idx];
+                if let Some(&idx) = self.scratch_index.get(&(*storage_id, lc.chunk_id)) {
+                    let entry = &mut self.scratch_entries[idx];
                     entry.in_local = true;
                     entry.bytes = entry.bytes.max(lc.bytes);
                     entry.access_tick = entry.access_tick.max(lc.access_tick);
                 } else {
-                    let idx = entries.len();
-                    index_by_key.insert((*storage_id, lc.chunk_id), idx);
-                    entries.push(ResidentEntry {
+                    let idx = self.scratch_entries.len();
+                    self.scratch_index
+                        .insert((*storage_id, lc.chunk_id), idx);
+                    self.scratch_entries.push(ResidentEntry {
                         storage_id: *storage_id,
                         chunk_idx: lc.chunk_id,
                         bytes: lc.bytes,
@@ -194,8 +200,9 @@ impl GlobalScrollbackCache {
             }
         }
 
-        let total_bytes = entries.iter().map(|e| e.bytes).sum();
-        (entries, total_bytes)
+        let total_bytes = self.scratch_entries.iter().map(|e| e.bytes).sum();
+        self.resident_bytes_upper_bound = total_bytes;
+        total_bytes
     }
 
     fn evict_entry_everywhere(&mut self, storage_id: u64, chunk_idx: usize, in_global: bool, in_local: bool) {
@@ -220,31 +227,37 @@ impl GlobalScrollbackCache {
         if incoming_bytes > self.max_bytes {
             return false;
         }
+        // Fast path: skip locking every pane's local cache when the upper bound easily fits.
+        if self.resident_bytes_upper_bound.saturating_add(incoming_bytes) <= self.max_bytes {
+            return true;
+        }
 
-        let (mut entries, mut total_bytes) = self.dedup_resident_entries();
-        let existing_bytes = entries
-            .iter()
-            .find(|e| (e.storage_id, e.chunk_idx) == incoming_key)
-            .map_or(0, |e| e.bytes);
+        let mut total_bytes = self.dedup_resident_entries_into_scratch();
+        let existing_bytes = self
+            .scratch_index
+            .get(&incoming_key)
+            .map_or(0, |&idx| self.scratch_entries[idx].bytes);
         let net_additional = incoming_bytes.saturating_sub(existing_bytes);
 
-        while total_bytes.saturating_add(net_additional) > self.max_bytes {
-            let Some((victim_pos, _)) = entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| (e.storage_id, e.chunk_idx) != incoming_key)
-                .min_by_key(|(_, e)| e.access_tick)
-            else {
-                break;
-            };
-            let victim = entries.swap_remove(victim_pos);
-            total_bytes = total_bytes.saturating_sub(victim.bytes);
-            self.evict_entry_everywhere(
-                victim.storage_id,
-                victim.chunk_idx,
-                victim.in_global,
-                victim.in_local,
-            );
+        if total_bytes.saturating_add(net_additional) > self.max_bytes {
+            // Sort once (O(E log E)) instead of scanning linearly per victim (O(E²)).
+            self.scratch_entries
+                .sort_unstable_by_key(|e| e.access_tick);
+            let mut victims: Vec<(u64, usize, bool, bool, usize)> = Vec::new();
+            for e in &self.scratch_entries {
+                if total_bytes.saturating_add(net_additional) <= self.max_bytes {
+                    break;
+                }
+                if (e.storage_id, e.chunk_idx) == incoming_key {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_sub(e.bytes);
+                victims.push((e.storage_id, e.chunk_idx, e.in_global, e.in_local, e.bytes));
+            }
+            for (storage_id, chunk_idx, in_global, in_local, _) in victims {
+                self.evict_entry_everywhere(storage_id, chunk_idx, in_global, in_local);
+            }
+            self.resident_bytes_upper_bound = total_bytes;
         }
 
         total_bytes.saturating_add(net_additional) <= self.max_bytes
@@ -279,8 +292,9 @@ impl GlobalScrollbackCache {
             c.access_tick = tick;
             (Arc::clone(&c.chunk), c.bytes)
         };
+        // Chunk is already resident in `self.chunks`; pinning the shared Arc into
+        // `local_cache` adds 0 deduplicated heap bytes, so skip `evict_to_fit`.
         if bytes <= self.max_bytes
-            && self.evict_to_fit((storage_id, chunk_idx), bytes)
             && let Ok(mut local) = local_cache.lock()
         {
             local.insert(
@@ -358,9 +372,11 @@ impl GlobalScrollbackCache {
             .iter_mut()
             .find(|c| c.storage_id == storage_id && c.chunk_idx == chunk_idx)
         {
+            let added = bytes.saturating_sub(c.bytes);
             c.chunk = chunk;
             c.bytes = bytes;
             c.access_tick = tick;
+            self.resident_bytes_upper_bound = self.resident_bytes_upper_bound.saturating_add(added);
             return;
         }
 
@@ -384,10 +400,19 @@ impl GlobalScrollbackCache {
             bytes,
             access_tick: tick,
         });
+        self.resident_bytes_upper_bound = self.resident_bytes_upper_bound.saturating_add(bytes);
     }
 
     pub fn invalidate_storage(&mut self, storage_id: u64) {
-        self.chunks.retain(|c| c.storage_id != storage_id);
+        let mut removed_bytes = 0usize;
+        self.chunks.retain(|c| {
+            if c.storage_id == storage_id {
+                removed_bytes = removed_bytes.saturating_add(c.bytes);
+                false
+            } else {
+                true
+            }
+        });
         if let Some(pos) = self
             .local_caches
             .iter()
@@ -400,6 +425,11 @@ impl GlobalScrollbackCache {
                 local.clear();
             }
         }
+        // Only subtract bytes removed from `self.chunks` so we never double-subtract a chunk
+        // that lived in both global and local caches (keeping the upper bound sound).
+        self.resident_bytes_upper_bound = self
+            .resident_bytes_upper_bound
+            .saturating_sub(removed_bytes);
     }
 
     pub fn current_cached_chunks(&self) -> usize {
@@ -409,7 +439,7 @@ impl GlobalScrollbackCache {
     /// Returns the total deduplicated heap bytes currently pinned across the global cache
     /// and all live per-storage local caches.
     pub fn current_cached_bytes(&mut self) -> usize {
-        self.dedup_resident_entries().1
+        self.dedup_resident_entries_into_scratch()
     }
 
     #[inline(always)]
@@ -420,6 +450,11 @@ impl GlobalScrollbackCache {
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.chunks.shrink_to_fit();
+        self.scratch_index.clear();
+        self.scratch_index.shrink_to_fit();
+        self.scratch_entries.clear();
+        self.scratch_entries.shrink_to_fit();
+        self.resident_bytes_upper_bound = 0;
         self.local_caches.retain(|(_, w)| w.strong_count() > 0);
         for (_, weak_local) in &self.local_caches {
             if let Some(local_arc) = weak_local.upgrade()
@@ -446,6 +481,57 @@ pub fn clear_global_scrollback_cache() {
         && let Ok(mut cache) = mutex.lock()
     {
         cache.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screen::cell::{Cell, CellFlags, Color};
+
+    fn make_chunk_of_width(cols: usize) -> Arc<Chunk> {
+        let mut chunk = Chunk::empty();
+        let fg = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let bg = Color { r: 0, g: 0, b: 0 };
+        let row = vec![Cell::new('a', fg, bg, CellFlags::empty()); cols];
+        chunk.push_row(&row, false);
+        Arc::new(chunk)
+    }
+
+    #[test]
+    fn test_global_cache_hit_and_eviction_respect_byte_budget() {
+        let c0 = make_chunk_of_width(16);
+        let chunk_bytes = c0.heap_bytes();
+        assert!(chunk_bytes > 0);
+        let mut cache = GlobalScrollbackCache::with_limits(16, chunk_bytes * 2);
+        let local = Arc::new(Mutex::new(LocalChunkCache::new()));
+
+        cache.insert_for_storage(1, 0, Arc::clone(&c0), &local);
+        cache.insert_for_storage(1, 1, make_chunk_of_width(16), &local);
+        assert_eq!(cache.current_cached_chunks(), 2);
+        assert!(cache.current_cached_bytes() <= chunk_bytes * 2);
+
+        // Global hit pins into local cache without evicting existing entries.
+        let hit = cache.get_and_pin_local(1, 0, &local);
+        assert!(hit.is_some());
+        assert_eq!(cache.current_cached_chunks(), 2);
+        assert!(cache.current_cached_bytes() <= chunk_bytes * 2);
+
+        // Third chunk triggers LRU eviction; oldest un-touched chunk (1, 1) is evicted.
+        cache.insert_for_storage(1, 2, make_chunk_of_width(16), &local);
+        assert_eq!(cache.current_cached_chunks(), 2);
+        assert!(cache.current_cached_bytes() <= chunk_bytes * 2);
+        assert!(cache.get(1, 0).is_some());
+        assert!(cache.get(1, 2).is_some());
+        assert!(cache.get(1, 1).is_none());
+
+        cache.invalidate_storage(1);
+        assert_eq!(cache.current_cached_chunks(), 0);
+        assert_eq!(cache.current_cached_bytes(), 0);
     }
 }
 

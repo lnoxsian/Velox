@@ -51,8 +51,14 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
         "0" | "2" => {
             if params.len() >= 2
                 && let Ok(title) = std::str::from_utf8(params[1])
+                && terminal.osc_title.as_deref() != Some(title)
             {
-                terminal.osc_title = Some(title.to_string());
+                if let Some(existing) = terminal.osc_title.as_mut() {
+                    existing.clear();
+                    existing.push_str(title);
+                } else {
+                    terminal.osc_title = Some(title.to_string());
+                }
             }
         }
 
@@ -237,8 +243,12 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
                 }
                 let b64 = crate::clipboard::clipboard::base64_encode(text.as_bytes());
                 if !b64.is_empty() || text.is_empty() {
-                    let resp = format!("\x1b]52;{};{}\x07", target_str, b64);
-                    terminal.send_to_shell(resp.as_bytes());
+                    terminal.outgoing.reserve(6 + target_str.len() + b64.len());
+                    terminal.outgoing.extend_from_slice(b"\x1b]52;");
+                    terminal.outgoing.extend_from_slice(target_str.as_bytes());
+                    terminal.outgoing.push(b';');
+                    terminal.outgoing.extend_from_slice(b64.as_bytes());
+                    terminal.outgoing.push(0x07);
                 }
             } else {
                 // Write decoded data to system clipboard
@@ -253,9 +263,14 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
         // OSC 7: Current Working Directory notification
         "7" => {
             if params.len() >= 2 {
-                let uri_bytes = params[1..].join(&b';');
+                let uri_bytes: std::borrow::Cow<'_, [u8]> = if params.len() == 2 {
+                    std::borrow::Cow::Borrowed(params[1])
+                } else {
+                    std::borrow::Cow::Owned(params[1..].join(&b';'))
+                };
                 if let Ok(uri) = std::str::from_utf8(&uri_bytes)
                     && let Some(path) = parse_osc7_cwd(uri.trim())
+                    && terminal.current_dir.as_deref() != Some(path.as_str())
                 {
                     terminal.current_dir = Some(path);
                 }
@@ -280,29 +295,43 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
 
         // OSC 133: Shell Integration / Semantic Prompt Marking (FinalTerm / FTCS)
         "133" if params.len() >= 2 => {
+            if terminal.is_alt_screen {
+                return;
+            }
             let sub_cmd = std::str::from_utf8(params[1]).unwrap_or("").trim();
+            let current_anchor = |t: &Terminal| {
+                let grid = &t.grid;
+                crate::screen::command_block::GridAnchor {
+                    abs_row: grid.scrollback.len() + grid.cursor.y,
+                    col: grid.cursor.x.min(grid.width),
+                }
+            };
             match sub_cmd {
                 "A" => {
-                    terminal.apply_resize_prompt_sync_on_osc133_a();
+                    let resize_redraw = terminal.apply_resize_prompt_sync_on_osc133_a();
+                    let anchor = current_anchor(terminal);
+                    terminal.semantic_zone = crate::terminal::terminal::SemanticZone::Prompt;
                     terminal
-                        .mark_semantic_zone(crate::terminal::terminal::SemanticZone::Prompt, None);
-                    let abs_row =
-                        terminal.active_grid().scrollback.len() + terminal.active_grid().cursor.y;
-                    terminal.active_grid_mut().active_prompt_start_abs_row = Some(abs_row);
+                        .grid
+                        .command_blocks
+                        .record_prompt_start(anchor, resize_redraw);
+                    terminal.grid.active_prompt_start_abs_row = Some(anchor.abs_row);
                 }
                 "B" => {
-                    terminal
-                        .mark_semantic_zone(crate::terminal::terminal::SemanticZone::Input, None);
+                    let anchor = current_anchor(terminal);
+                    terminal.semantic_zone = crate::terminal::terminal::SemanticZone::Input;
+                    terminal.grid.command_blocks.record_input_start(anchor);
                 }
                 "C" => {
                     terminal.disarm_resize_prompt_sync();
-                    terminal.active_grid_mut().active_prompt_start_abs_row = None;
-                    terminal
-                        .mark_semantic_zone(crate::terminal::terminal::SemanticZone::Output, None);
+                    terminal.grid.active_prompt_start_abs_row = None;
+                    let anchor = current_anchor(terminal);
+                    terminal.semantic_zone = crate::terminal::terminal::SemanticZone::Output;
+                    terminal.grid.command_blocks.record_output_start(anchor);
                 }
                 "D" => {
                     terminal.disarm_resize_prompt_sync();
-                    terminal.active_grid_mut().active_prompt_start_abs_row = None;
+                    terminal.grid.active_prompt_start_abs_row = None;
                     let exit_code = if params.len() >= 3 {
                         std::str::from_utf8(params[2])
                             .unwrap_or("")
@@ -312,10 +341,12 @@ pub fn handle_osc(params: &[&[u8]], terminal: &mut Terminal) {
                     } else {
                         None
                     };
+                    let anchor = current_anchor(terminal);
                     terminal.last_command_exit_code = exit_code;
-                    if let Some(mark) = terminal.prompt_marks.back_mut() {
-                        mark.exit_code = exit_code;
-                    }
+                    terminal
+                        .grid
+                        .command_blocks
+                        .record_command_end(anchor, exit_code);
                     terminal.semantic_zone = crate::terminal::terminal::SemanticZone::Prompt;
                 }
                 _ => {}
@@ -450,6 +481,9 @@ fn parse_osc7_cwd(uri: &str) -> Option<String> {
 }
 
 fn percent_decode_str(s: &str) -> Option<String> {
+    if !s.as_bytes().contains(&b'%') {
+        return Some(s.to_string());
+    }
     let mut bytes = Vec::with_capacity(s.len());
     let mut chars = s.bytes().peekable();
     while let Some(b) = chars.next() {

@@ -2,21 +2,12 @@ use crate::ansi::parser::AnsiParser;
 use crate::screen::cell::{CellFlags, Color};
 use crate::screen::grid::Grid;
 use crate::theme::theme::Theme;
-use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticZone {
     Prompt,
     Input,
     Output,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PromptMark {
-    pub x: usize,
-    pub y: usize,
-    pub zone: SemanticZone,
-    pub exit_code: Option<i32>,
 }
 
 /// Compact zero-allocation bitfield for saving and restoring DEC private modes
@@ -129,7 +120,6 @@ pub struct Terminal {
     pub focus_tracking: bool,
     pub current_dir: Option<String>,
     pub semantic_zone: SemanticZone,
-    pub prompt_marks: VecDeque<PromptMark>,
     pub last_command_exit_code: Option<i32>,
     pub scroll_on_output: bool,
     pub scroll_on_keystroke: bool,
@@ -242,7 +232,6 @@ impl Terminal {
             focus_tracking: false,
             current_dir: None,
             semantic_zone: SemanticZone::Output,
-            prompt_marks: VecDeque::new(),
             last_command_exit_code: None,
             scroll_on_output,
             scroll_on_keystroke,
@@ -375,22 +364,6 @@ impl Terminal {
         }
     }
 
-    pub fn mark_semantic_zone(&mut self, zone: SemanticZone, exit_code: Option<i32>) {
-        self.semantic_zone = zone;
-        let cursor = self.active_grid().cursor;
-        self.prompt_marks.push_back(PromptMark {
-            x: cursor.x,
-            y: cursor.y,
-            zone,
-            exit_code,
-        });
-        // Cap prompt marks to prevent unbounded growth in long sessions
-        let max_marks = self.grid.scrollback.max_lines.max(1000) * 3;
-        while self.prompt_marks.len() > max_marks {
-            self.prompt_marks.pop_front();
-        }
-    }
-
     /// Releases excessive heap capacities across outgoing buffers, ANSI parser, scrollback, and inactive alternate grid.
     pub fn release_memory(&mut self) {
         if self.outgoing.capacity() > 1024 {
@@ -497,6 +470,7 @@ impl Terminal {
     pub fn feed(&mut self, data: &[u8]) {
         if self.scroll_on_output && self.grid.scroll_offset != 0 {
             self.grid.scroll_offset = 0;
+            self.grid.damage.mark_all();
         }
         if let Some(t) = self.last_width_resize_at
             && t.elapsed() >= std::time::Duration::from_millis(500)
@@ -608,6 +582,60 @@ impl Terminal {
                         grid.scroll_or_move_down(bg);
                     }
                     i += 1;
+                    continue;
+                } else if byte >= 0x80
+                    && let Some(expected) = crate::ansi::parser::AnsiParser::utf8_seq_len(byte)
+                    && i + (expected as usize) <= len
+                    && let Ok(s) = std::str::from_utf8(&data[i..i + (expected as usize)])
+                    && let Some(c) = s.chars().next()
+                {
+                    let c = crate::ansi::parser::AnsiParser::translate_dec_line_drawing_if_active(
+                        c, self,
+                    );
+                    self.on_printable_output();
+                    let fg = self.current_fg;
+                    let bg = self.current_bg;
+                    let uc = self.current_underline_color;
+                    let flags = self.current_flags;
+                    let w = self
+                        .active_grid_mut()
+                        .put_char_with_width(c, fg, bg, uc, flags);
+                    if w != 0 {
+                        self.last_char = Some(c);
+                    }
+                    i += expected as usize;
+                    continue;
+                }
+            } else if parser.state == crate::ansi::state::ParserState::OSC {
+                let consumed = parser.feed_osc_slice(&data[i..]);
+                if consumed > 0 {
+                    i += consumed;
+                    continue;
+                }
+            } else if parser.state == crate::ansi::state::ParserState::DCS {
+                let consumed = parser.feed_dcs_slice(&data[i..]);
+                if consumed > 0 {
+                    i += consumed;
+                    continue;
+                }
+            } else if matches!(
+                parser.state,
+                crate::ansi::state::ParserState::OscIgnore
+                    | crate::ansi::state::ParserState::DcsIgnore
+            ) {
+                let start = i;
+                while i < len && data[i] != 0x07 && data[i] != 0x1b {
+                    i += 1;
+                }
+                if i > start {
+                    continue;
+                }
+            } else if parser.state == crate::ansi::state::ParserState::CsiIgnore {
+                let start = i;
+                while i < len && (0x20..=0x3f).contains(&data[i]) {
+                    i += 1;
+                }
+                if i > start {
                     continue;
                 }
             }
@@ -791,7 +819,7 @@ impl Terminal {
             self.alt_grid.saved_cursor.shape = self.configured_cursor_shape;
             self.title_stack.clear();
             self.osc_title = None;
-            self.prompt_marks.clear();
+            self.semantic_zone = SemanticZone::Output;
             self.last_command_exit_code = None;
             self.last_char = None;
             self.grid.mark_all_dirty();
@@ -1025,7 +1053,9 @@ impl Terminal {
 
     /// Realigns cursor and clears stale wrapped prompt rows when a shell emits
     /// `OSC 133;A` to repaint an active prompt during a resize burst.
-    pub fn apply_resize_prompt_sync_on_osc133_a(&mut self) {
+    /// Returns `true` if a resize prompt sync cleared and rewound the active prompt.
+    pub fn apply_resize_prompt_sync_on_osc133_a(&mut self) -> bool {
+        let mut synced = false;
         if !self.is_alt_screen
             && self.semantic_zone != SemanticZone::Output
             && self.is_resize_burst_active()
@@ -1045,8 +1075,10 @@ impl Terminal {
                 .clear_rows_range(anchor_y, clear_bot, self.current_fg, self.current_bg);
             self.grid.cursor.y = anchor_y;
             self.grid.cursor.x = 0;
+            synced = true;
         }
         self.min_cuu_y = None;
+        synced
     }
 
     pub fn resize(&mut self, cols: u32, rows: u32) {
@@ -1565,30 +1597,116 @@ mod tests {
     fn test_osc133_shell_integration() {
         let mut term = Terminal::new(80, 24);
         assert_eq!(term.semantic_zone, SemanticZone::Output);
-        assert!(term.prompt_marks.is_empty());
+        assert!(term.grid.command_blocks.is_empty());
 
-        // Prompt Start: OSC 133 ; A
-        term.feed(b"\x1b]133;A\x07");
+        term.feed(b"\x1b]133;A\x07$ ");
         assert_eq!(term.semantic_zone, SemanticZone::Prompt);
-        assert_eq!(term.prompt_marks.len(), 1);
-        assert_eq!(term.prompt_marks[0].zone, SemanticZone::Prompt);
+        assert_eq!(term.grid.command_blocks.len(), 1);
+        let b = term.grid.command_blocks.last_block().unwrap();
+        assert_eq!(b.state, crate::screen::CommandBlockState::Prompt);
+        assert_eq!(
+            b.prompt_start,
+            Some(crate::screen::GridAnchor { abs_row: 0, col: 0 })
+        );
 
-        // Command Start: OSC 133 ; B
-        term.feed(b"\x1b]133;B\x07");
+        term.feed(b"\x1b]133;B\x07echo hi\r\n");
         assert_eq!(term.semantic_zone, SemanticZone::Input);
-        assert_eq!(term.prompt_marks.len(), 2);
-        assert_eq!(term.prompt_marks[1].zone, SemanticZone::Input);
+        let b = term.grid.command_blocks.last_block().unwrap();
+        assert_eq!(b.state, crate::screen::CommandBlockState::Input);
+        assert_eq!(
+            b.input_start,
+            Some(crate::screen::GridAnchor { abs_row: 0, col: 2 })
+        );
 
-        // Output Start: OSC 133 ; C
-        term.feed(b"\x1b]133;C\x07");
+        term.feed(b"\x1b]133;C\x07hi\r\n");
         assert_eq!(term.semantic_zone, SemanticZone::Output);
-        assert_eq!(term.prompt_marks.len(), 3);
-        assert_eq!(term.prompt_marks[2].zone, SemanticZone::Output);
+        let b = term.grid.command_blocks.last_block().unwrap();
+        assert_eq!(b.state, crate::screen::CommandBlockState::Output);
+        assert_eq!(
+            b.output_start,
+            Some(crate::screen::GridAnchor { abs_row: 1, col: 0 })
+        );
 
-        // Command Finished with Exit Code 0: OSC 133 ; D ; 0
         term.feed(b"\x1b]133;D;0\x07");
         assert_eq!(term.last_command_exit_code, Some(0));
-        assert_eq!(term.prompt_marks.back().unwrap().exit_code, Some(0));
+        let b = term.grid.command_blocks.last_block().unwrap();
+        assert_eq!(b.state, crate::screen::CommandBlockState::Completed);
+        assert_eq!(b.exit_code, Some(0));
+        assert_eq!(
+            b.end,
+            Some(crate::screen::GridAnchor { abs_row: 2, col: 0 })
+        );
+    }
+
+    #[test]
+    fn test_osc133_lifecycle_edges_and_clearing() {
+        let mut term = Terminal::new(80, 10);
+
+        term.feed(
+            b"\x1b]133;A;click_events=1\x1b\\$ \x1b]133;B\x1b\\ok\r\n\x1b]133;C\x07out\r\n\x1b]133;D\x07",
+        );
+        assert_eq!(term.grid.command_blocks.last_block().unwrap().exit_code, None);
+
+        term.feed(b"\x1b]133;A\x07$ \x1b]133;C\x07x\r\n\x1b]133;D;bad\x07");
+        assert_eq!(term.grid.command_blocks.last_block().unwrap().exit_code, None);
+
+        term.feed(b"\x1b]133;A\x07$ \x1b]133;C\x07y\r\n\x1b]133;D;-1;aid=42\x07");
+        assert_eq!(
+            term.grid.command_blocks.last_block().unwrap().exit_code,
+            Some(-1)
+        );
+
+        let count_before_alt = term.grid.command_blocks.len();
+        term.feed(b"\x1b[?1049h\x1b]133;A\x07vim\x1b]133;C\x07\x1b]133;D;0\x07\x1b[?1049l");
+        assert_eq!(term.grid.command_blocks.len(), count_before_alt);
+
+        term.feed(b"\x1b[2J");
+        assert!(term.grid.command_blocks.is_empty());
+
+        term.feed(b"\x1b]133;A\x07$ \x1b]133;C\x07hello\r\n\x1b]133;D;0\x07");
+        term.feed(b"\x1b[3J");
+        assert!(term.grid.command_blocks.is_empty());
+
+        term.feed(b"\x1b]133;A\x07$ \x1b]133;C\x07hello\r\n\x1b]133;D;0\x07");
+        term.feed(b"\x1bc");
+        assert!(term.grid.command_blocks.is_empty());
+        assert_eq!(term.semantic_zone, SemanticZone::Output);
+    }
+
+    #[test]
+    fn test_osc133_partial_erase_and_zero_scrollback_eviction() {
+        let mut term = Terminal::new(80, 10);
+        term.feed(b"\x1b]133;A\x07p0\r\n\x1b]133;C\x07out0\r\n\x1b]133;D;0\x07");
+        term.feed(b"\x1b]133;A\x07p1\r\n\x1b]133;C\x07out1\r\n\x1b]133;D;0\x07");
+
+        // Move to row 2 (1-indexed 3) col 0 (start of completed p1) and erase down (CSI 0J).
+        term.feed(b"\x1b[3;1H\x1b[0J");
+        let blocks = term.grid.command_blocks.blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            term.grid.select_command_output(blocks[0].id).as_deref(),
+            Some("out0")
+        );
+
+        let mut cfg = crate::config::defaults::default_config();
+        cfg.window.infinite_scrollback = Some(false);
+        cfg.window.scrollback_limit = Some(0);
+        let mut t0 = Terminal::with_config(40, 4, &cfg);
+        t0.feed(b"\x1b]133;A\x07p\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+        for i in 0..6 {
+            t0.feed(format!("line{}\r\n", i).as_bytes());
+        }
+        assert!(t0.grid.command_blocks.is_empty());
+    }
+
+    #[test]
+    fn test_osc133_resize_redraw_updates_prompt_block_in_place() {
+        let mut term = Terminal::new(80, 10);
+        term.feed(b"\x1b]133;A\x07long_prompt_text_here> \x1b]133;B\x07");
+        assert_eq!(term.grid.command_blocks.len(), 1);
+        term.resize(40, 10);
+        term.feed(b"\x1b]133;A\x07long_prompt_text_here> \x1b]133;B\x07");
+        assert_eq!(term.grid.command_blocks.len(), 1);
     }
 
     #[test]
@@ -1679,9 +1797,11 @@ mod tests {
         // Manually scroll up 3 lines
         term.grid.scroll_offset = 3;
 
-        // When scroll_on_output = true, new feed resets scroll_offset to 0
+        // When scroll_on_output = true, new feed resets scroll_offset to 0 and marks full damage
+        term.grid.clear_damage();
         term.feed(b"New output\n");
         assert_eq!(term.grid.scroll_offset, 0);
+        assert!(term.grid.damage.full_redraw);
 
         // Now set scroll_on_output = false
         term.scroll_on_output = false;
@@ -2295,5 +2415,34 @@ mod tests {
             term.take_pending_notifications().len(),
             Terminal::MAX_PENDING_NOTIFICATIONS
         );
+    }
+
+    #[test]
+    fn test_utf8_fast_path_split_and_invalid_sequences() {
+        let mut term = Terminal::new(80, 24);
+        // 2-byte (é), 3-byte (─), 4-byte (🚀), plus combining mark (́)
+        term.feed("é─🚀".as_bytes());
+        let g = term.active_grid();
+        assert_eq!(g.cells[0].character, 'é');
+        assert_eq!(g.cells[1].character, '─');
+        assert_eq!(g.cells[2].character, '🚀');
+        assert!(g.cells[2].flags.contains(crate::screen::cell::CellFlags::WIDE));
+        assert_eq!(term.last_char, Some('🚀'));
+
+        // Combining mark must not overwrite last_char
+        term.feed("\u{0301}".as_bytes());
+        assert_eq!(term.last_char, Some('🚀'));
+
+        // Split 4-byte sequence across feed calls
+        let bytes = "🎉".as_bytes();
+        term.feed(&bytes[..2]);
+        term.feed(&bytes[2..]);
+        assert_eq!(term.last_char, Some('🎉'));
+
+        // Invalid lead/continuation bytes recover cleanly to following ASCII
+        term.feed(&[0xFF, 0xE2, b'X', 0x80, b'Y']);
+        let row_str: String = (0..10).map(|x| term.active_grid().cells[x].character).collect();
+        assert!(row_str.contains('X'));
+        assert!(row_str.contains('Y'));
     }
 }

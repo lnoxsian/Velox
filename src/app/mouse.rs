@@ -1030,6 +1030,9 @@ impl WindowState {
                             {
                                 pane_mut.smooth_scroll.subpixel_px = 0.0;
                             }
+                            if actual_delta != 0 {
+                                pane_mut.active_command_nav_id = None;
+                            }
                             if smooth_enabled && actual_delta != 0 {
                                 pane_mut.smooth_scroll.anim_offset_px =
                                     (pane_mut.smooth_scroll.anim_offset_px
@@ -1132,6 +1135,7 @@ impl WindowState {
             let new_sub = (new_px - (new_lines as f64) * ch) as f32;
 
             active_grid.scroll_offset = new_lines.min(history_len);
+            pane_mut.active_command_nav_id = None;
             pane_mut.smooth_scroll.subpixel_px = if active_grid.scroll_offset >= history_len {
                 0.0
             } else {

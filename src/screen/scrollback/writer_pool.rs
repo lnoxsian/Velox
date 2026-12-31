@@ -440,7 +440,7 @@ fn serialize_and_write_chunk(
         err
     })?;
 
-    if serialize_buf.capacity() > 256 * 1024 {
+    if serialize_buf.capacity() > 2 * 1024 * 1024 {
         *serialize_buf = Vec::new();
     }
 

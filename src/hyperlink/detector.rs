@@ -27,113 +27,98 @@ pub fn open(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Internal helper to scan raw byte ranges of URLs in `text`.
+/// Internal helper to scan raw byte ranges of URLs in `text` in a single forward pass.
 /// Uses a stack-allocated `SmallVec` to avoid heap allocations for common lines.
 fn scan_raw_matches(text: &str) -> smallvec::SmallVec<[(usize, usize); 4]> {
     let bytes = text.as_bytes();
-    // Fast-exit: colon schemes require ':', and "www." requires '.'
-    let has_colon = bytes.contains(&b':');
-    let has_dot = bytes.contains(&b'.');
-    if !has_colon && !has_dot {
-        return smallvec::SmallVec::new();
-    }
+    let len = bytes.len();
+    let mut raw_matches: smallvec::SmallVec<[(usize, usize); 4]> = smallvec::SmallVec::new();
+    let mut i = 0usize;
 
-    let schemes = [
-        "https://", "http://", "file://", "mailto:", "ftp://", "git://", "ssh://", "www.",
-    ];
+    while i < len {
+        let b = bytes[i];
+        let matched = if b == b':' {
+            // Check colon-terminated schemes matching preceding bytes in priority order.
+            if i >= 5 && &bytes[i - 5..i] == b"https" && bytes[i + 1..].starts_with(b"//") {
+                Some((i - 5, 8))
+            } else if i >= 4 && &bytes[i - 4..i] == b"http" && bytes[i + 1..].starts_with(b"//") {
+                Some((i - 4, 7))
+            } else if i >= 4 && &bytes[i - 4..i] == b"file" && bytes[i + 1..].starts_with(b"//") {
+                Some((i - 4, 7))
+            } else if i >= 6 && &bytes[i - 6..i] == b"mailto" {
+                Some((i - 6, 7))
+            } else if i >= 3 && &bytes[i - 3..i] == b"ftp" && bytes[i + 1..].starts_with(b"//") {
+                Some((i - 3, 6))
+            } else if i >= 3 && &bytes[i - 3..i] == b"git" && bytes[i + 1..].starts_with(b"//") {
+                Some((i - 3, 6))
+            } else if i >= 3 && &bytes[i - 3..i] == b"ssh" && bytes[i + 1..].starts_with(b"//") {
+                Some((i - 3, 6))
+            } else {
+                None
+            }
+        } else if b == b'.' && i >= 3 && &bytes[i - 3..i] == b"www" {
+            Some((i - 3, 4))
+        } else {
+            None
+        };
 
-    let mut candidates: smallvec::SmallVec<[(usize, usize, usize); 8]> = smallvec::SmallVec::new();
-    for (scheme_idx, scheme) in schemes.iter().enumerate() {
-        if scheme_idx < 7 && !has_colon {
+        let Some((abs_start, scheme_len)) = matched else {
+            i += 1;
+            continue;
+        };
+        if raw_matches.last().is_some_and(|&(_, prev_end)| abs_start < prev_end) {
+            i += 1;
             continue;
         }
-        if scheme_idx == 7 && !has_dot {
-            continue;
+
+        // Advance to end of URL while counting balanced parens in the same pass.
+        let mut end_idx = abs_start + scheme_len;
+        let mut open_parens = 0usize;
+        let mut close_parens = 0usize;
+        while end_idx < len {
+            let ch = bytes[end_idx];
+            if ch.is_ascii_whitespace()
+                || matches!(ch, b'"' | b'\'' | b'<' | b'>' | b'`' | b'{' | b'}')
+            {
+                break;
+            }
+            if ch == b'(' {
+                open_parens += 1;
+            } else if ch == b')' {
+                close_parens += 1;
+            }
+            end_idx += 1;
         }
-        let mut start_search = 0;
-        while start_search < bytes.len() {
-            while start_search < bytes.len() && !text.is_char_boundary(start_search) {
-                start_search += 1;
-            }
-            if start_search >= bytes.len() {
-                break;
-            }
 
-            let Some(start_idx) = text[start_search..].find(scheme) else {
-                break;
-            };
-            let abs_start = start_search + start_idx;
-
-            // Find the end bound of the URL
-            let mut end_idx = abs_start + scheme.len();
-            while end_idx < bytes.len() {
-                let b = bytes[end_idx];
-                // URL characters cannot be whitespace, quotes, or angle brackets
-                if b.is_ascii_whitespace()
-                    || b == b'"'
-                    || b == b'\''
-                    || b == b'<'
-                    || b == b'>'
-                    || b == b'`'
-                    || b == b'{'
-                    || b == b'}'
-                {
-                    break;
-                }
-                end_idx += 1;
-            }
-
-            // Single-pass paren counting
-            let (open_parens, mut close_parens) = bytes[abs_start..end_idx]
-                .iter()
-                .fold((0usize, 0usize), |(o, c), &b| {
-                    (o + (b == b'(') as usize, c + (b == b')') as usize)
-                });
-
-            // Strip trailing punctuation common at the end of sentences
-            while end_idx > abs_start + scheme.len() {
-                let last_byte = bytes[end_idx - 1];
-                if matches!(
-                    last_byte,
-                    b'.' | b',' | b';' | b'?' | b'!' | b':' | b'\'' | b'"'
-                ) {
-                    end_idx -= 1;
-                } else if last_byte == b')' && close_parens > open_parens {
-                    end_idx -= 1;
-                    close_parens -= 1;
-                } else {
-                    break;
-                }
-            }
-
-            // Ensure end_idx is on a valid char boundary
-            while end_idx > abs_start && !text.is_char_boundary(end_idx) {
+        // Strip trailing punctuation common at the end of sentences.
+        while end_idx > abs_start + scheme_len {
+            let last_byte = bytes[end_idx - 1];
+            if matches!(
+                last_byte,
+                b'.' | b',' | b';' | b'?' | b'!' | b':' | b'\'' | b'"'
+            ) {
                 end_idx -= 1;
+            } else if last_byte == b')' && close_parens > open_parens {
+                end_idx -= 1;
+                close_parens -= 1;
+            } else {
+                break;
             }
+        }
 
-            if end_idx > abs_start + scheme.len() {
-                candidates.push((abs_start, end_idx, scheme_idx));
-            }
+        // Ensure end_idx is on a valid char boundary.
+        while end_idx > abs_start && !text.is_char_boundary(end_idx) {
+            end_idx -= 1;
+        }
 
-            start_search = end_idx;
+        if end_idx > abs_start + scheme_len {
+            raw_matches.push((abs_start, end_idx));
+            i = end_idx;
+        } else {
+            i += 1;
         }
     }
 
-    candidates.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| b.1.cmp(&a.1))
-    });
-
-    let mut raw_matches: smallvec::SmallVec<[(usize, usize); 4]> =
-        smallvec::SmallVec::with_capacity(candidates.len().min(4));
-    let mut last_end = 0usize;
-    for (start, end, _) in candidates {
-        if start >= last_end {
-            raw_matches.push((start, end));
-            last_end = end;
-        }
-    }
     raw_matches
 }
 
@@ -148,31 +133,22 @@ pub fn detect(text: &str) -> Vec<(usize, usize, &str)> {
         return Vec::new();
     }
 
-    // Convert byte indices to character (cell/column) indices
+    let is_ascii = text.is_ascii();
     let mut results = Vec::with_capacity(raw_matches.len());
     let mut current_byte = 0;
     let mut current_char = 0;
 
     for (b_start, b_end) in raw_matches {
-        let char_start = current_char
-            + text
-                .get(current_byte..b_start)
-                .map(|s| s.chars().count())
-                .unwrap_or(0);
-        let char_len = text
-            .get(b_start..b_end)
-            .map(|s| s.chars().count())
-            .unwrap_or(0);
-        let char_end = char_start + char_len;
-
-        current_byte = b_end;
-        current_char = char_end;
-
-        if let Some(slice) = text.as_bytes().get(b_start..b_end) {
-            if let Ok(url) = std::str::from_utf8(slice) {
-                results.push((char_start, char_end, url));
-            }
-        }
+        let (char_start, char_end) = if is_ascii {
+            (b_start, b_end)
+        } else {
+            let cs = current_char + text[current_byte..b_start].chars().count();
+            let ce = cs + text[b_start..b_end].chars().count();
+            current_byte = b_end;
+            current_char = ce;
+            (cs, ce)
+        };
+        results.push((char_start, char_end, &text[b_start..b_end]));
     }
 
     results
@@ -188,24 +164,20 @@ pub fn for_each_url(text: &str, mut f: impl FnMut(usize, usize)) {
         return;
     }
 
+    let is_ascii = text.is_ascii();
     let mut current_byte = 0;
     let mut current_char = 0;
 
     for (b_start, b_end) in raw_matches {
-        let char_start = current_char
-            + text
-                .get(current_byte..b_start)
-                .map(|s| s.chars().count())
-                .unwrap_or(0);
-        let char_len = text
-            .get(b_start..b_end)
-            .map(|s| s.chars().count())
-            .unwrap_or(0);
-        let char_end = char_start + char_len;
-
-        current_byte = b_end;
-        current_char = char_end;
-
+        let (char_start, char_end) = if is_ascii {
+            (b_start, b_end)
+        } else {
+            let cs = current_char + text[current_byte..b_start].chars().count();
+            let ce = cs + text[b_start..b_end].chars().count();
+            current_byte = b_end;
+            current_char = ce;
+            (cs, ce)
+        };
         f(char_start, char_end);
     }
 }
@@ -219,29 +191,29 @@ pub fn is_url_at(text: &str, char_col: usize) -> bool {
         return false;
     }
 
+    let is_ascii = text.is_ascii();
     let mut current_byte = 0;
     let mut current_char = 0;
 
     for (b_start, b_end) in raw_matches {
-        let char_start = current_char
-            + text
-                .get(current_byte..b_start)
-                .map(|s| s.chars().count())
-                .unwrap_or(0);
+        let (char_start, char_end) = if is_ascii {
+            (b_start, b_end)
+        } else {
+            let cs = current_char + text[current_byte..b_start].chars().count();
+            if char_col < cs {
+                return false;
+            }
+            let ce = cs + text[b_start..b_end].chars().count();
+            current_byte = b_end;
+            current_char = ce;
+            (cs, ce)
+        };
         if char_col < char_start {
             return false;
         }
-        let char_len = text
-            .get(b_start..b_end)
-            .map(|s| s.chars().count())
-            .unwrap_or(0);
-        let char_end = char_start + char_len;
         if char_col < char_end {
             return true;
         }
-
-        current_byte = b_end;
-        current_char = char_end;
     }
 
     false

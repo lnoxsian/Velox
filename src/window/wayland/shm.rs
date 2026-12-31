@@ -1,5 +1,5 @@
+use ahash::AHashMap as HashMap;
 use smallvec::SmallVec;
-use std::collections::HashMap;
 use std::os::unix::io::{BorrowedFd, RawFd};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};

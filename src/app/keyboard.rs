@@ -180,6 +180,7 @@ impl WindowState {
                     | Key::Named(NamedKey::End) => {
                         let active_pane = self.active_pane_mut();
                         active_pane.smooth_scroll.reset();
+                        active_pane.active_command_nav_id = None;
                         let active_grid = active_pane.terminal.active_grid_mut();
                         match logical_key {
                             Key::Named(NamedKey::PageUp) => {
@@ -324,6 +325,21 @@ impl WindowState {
                             b'p' => {
                                 self.focus_previous_pane();
                                 log::debug!("Velox shortcut: focus previous pane");
+                                return false;
+                            }
+                            b'z' => {
+                                let moved = self.navigate_command_prompt(true);
+                                log::debug!("Velox shortcut: previous command prompt (moved={moved})");
+                                return false;
+                            }
+                            b'x' => {
+                                let moved = self.navigate_command_prompt(false);
+                                log::debug!("Velox shortcut: next command prompt (moved={moved})");
+                                return false;
+                            }
+                            b'g' => {
+                                let selected = self.select_active_command_output();
+                                log::debug!("Velox shortcut: select command output (selected={selected})");
                                 return false;
                             }
                             b'c' => {
@@ -553,6 +569,7 @@ impl WindowState {
                 active_grid.selection.clear();
                 redraw = true;
             }
+            active_pane.active_command_nav_id = None;
             if scroll_on_keystroke
                 && (active_grid.scroll_offset > 0
                     || active_pane.smooth_scroll.subpixel_px != 0.0
@@ -571,6 +588,7 @@ impl WindowState {
                 self.hide_mouse();
             }
             if redraw {
+                self.content_dirty = true;
                 self.needs_redraw = true;
             }
             return true;
@@ -1098,5 +1116,341 @@ mod tests {
         );
         assert!(handled2);
         assert_eq!(read_pty_output(&read_end), b"b");
+    }
+
+    #[test]
+    fn test_command_navigation_steps_one_prompt_at_a_time_visibly() {
+        let (pty, _read_end) = create_test_pty_pipe();
+        let mut ws = WindowState::create_test_window_state(pty, 80, 6);
+
+        // No-op when no command blocks exist
+        let handled = ws.handle_keyboard_input(
+            &Key::Character("Z".to_string()),
+            Some("Z"),
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+        );
+        assert!(!handled);
+        assert_eq!(ws.active_pane().terminal.grid.scroll_offset, 0);
+
+        // 5 prompts: p0=row0, p1=row2, p2=row4, p3=row6, p4=row8 (active bottom prompt)
+        // history_len = 3, height = 6 -> live screen covers rows 3..9.
+        // Every Ctrl+Shift+Z must VISIBLY scroll its target prompt to the top row (not skip!).
+        {
+            let term = &mut ws.active_pane_mut().terminal;
+            for i in 0..4 {
+                term.feed(
+                    format!(
+                        "\x1b]133;A\x07p{i}> \x1b]133;B\x07cmd{i}\r\n\x1b]133;C\x07out{i}\r\n\x1b]133;D;0\x07"
+                    )
+                    .as_bytes(),
+                );
+            }
+            term.feed(b"\x1b]133;A\x07p4> \x1b]133;B\x07");
+        }
+        let sb_len = ws.active_pane().terminal.grid.scrollback.len();
+        assert_eq!(sb_len, 3);
+
+        // Step UP relative to view_top (3): zero dead presses!
+        // Press 1 -> p1 (row 2) offset=1
+        // Press 2 -> p0 (row 0) offset=3
+        // Press 3 -> clamped at p0 (offset=3)
+        let mut up_steps = Vec::new();
+        for _ in 0..3 {
+            ws.handle_keyboard_input(
+                &Key::Character("Z".to_string()),
+                Some("Z"),
+                ModifiersState::CONTROL | ModifiersState::SHIFT,
+            );
+            let p = ws.active_pane();
+            up_steps.push((p.active_command_nav_id, p.terminal.grid.scroll_offset));
+        }
+        assert_eq!(up_steps, vec![(Some(2), 1), (Some(1), 3), (Some(1), 3)]);
+
+        // Now verify scrollback prompts aligned to viewport TOP row with STRICTLY changing scroll_offset:
+        let (pty_tall, _r) = create_test_pty_pipe();
+        let mut ws_tall = WindowState::create_test_window_state(pty_tall, 80, 10);
+        {
+            let term = &mut ws_tall.active_pane_mut().terminal;
+            for i in 0..5 {
+                term.feed(
+                    format!("\x1b]133;A\x07PROMPT_{i}> \x1b]133;B\x07cmd\r\n\x1b]133;C\x07")
+                        .as_bytes(),
+                );
+                for j in 0..3 {
+                    term.feed(format!("out_{i}_{j}\r\n").as_bytes());
+                }
+                term.feed(b"\x1b]133;D;0\x07");
+            }
+            term.feed(b"\x1b]133;A\x07LIVE> \x1b]133;B\x07");
+        }
+        let sb = ws_tall.active_pane().terminal.grid.scrollback.len();
+        let mut prev_offset = 0usize;
+        let mut seen_ids = Vec::new();
+        while ws_tall.navigate_command_prompt(true) {
+            let p = ws_tall.active_pane();
+            let offset = p.terminal.grid.scroll_offset;
+            assert!(
+                offset > prev_offset,
+                "Every Ctrl+Shift+Z must strictly increase scroll_offset (prev={prev_offset}, got={offset}, sb={sb})"
+            );
+            prev_offset = offset;
+            let id = p.active_command_nav_id.unwrap();
+            let top_text = p
+                .terminal
+                .grid
+                .with_display_row_slice(0, |cells| {
+                    cells.iter().map(|c| c.character).collect::<String>()
+                })
+                .unwrap_or_default();
+            assert!(
+                top_text.starts_with(&format!("PROMPT_{}", id - 1)),
+                "Expected PROMPT_{} at top row, got {:?} (offset={offset}, sb={sb})",
+                id - 1,
+                top_text.trim_end()
+            );
+            seen_ids.push(id);
+        }
+        assert!(seen_ids.len() >= 3);
+        assert!(seen_ids.windows(2).all(|w| w[0] == w[1] + 1));
+
+        // Select output of p0 with Ctrl+Shift+G
+        ws.handle_keyboard_input(
+            &Key::Character("G".to_string()),
+            Some("G"),
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+        );
+        assert_eq!(
+            ws.active_pane().terminal.grid.extract_selection_text(),
+            "out0"
+        );
+
+        // Step DOWN to p1 with Ctrl+Shift+X and select "out1"
+        ws.handle_keyboard_input(
+            &Key::Character("X".to_string()),
+            Some("X"),
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+        );
+        assert_eq!(ws.active_pane().active_command_nav_id, Some(2));
+        assert_eq!(ws.active_pane().terminal.grid.scroll_offset, 1);
+        ws.handle_keyboard_input(
+            &Key::Character("G".to_string()),
+            Some("G"),
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+        );
+        assert_eq!(
+            ws.active_pane().terminal.grid.extract_selection_text(),
+            "out1"
+        );
+
+        // Next Ctrl+Shift+X returns straight to live bottom (offset=0, nav_id=None); extra X is no-op
+        ws.handle_keyboard_input(
+            &Key::Character("X".to_string()),
+            Some("X"),
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+        );
+        assert_eq!(ws.active_pane().terminal.grid.scroll_offset, 0);
+        assert_eq!(ws.active_pane().active_command_nav_id, None);
+        assert!(!ws.navigate_command_prompt(false));
+    }
+
+    #[test]
+    fn test_command_navigation_is_pane_local() {
+        let (pty, _read_end) = create_test_pty_pipe();
+        let mut ws = WindowState::create_test_window_state(pty, 80, 6);
+        let pane1_id = ws.active_pane().id;
+
+        {
+            let term = &mut ws.active_pane_mut().terminal;
+            for i in 0..5 {
+                term.feed(
+                    format!(
+                        "\x1b]133;A\x07p1_{i}> \x1b]133;C\x07pane1_out_{i}\r\n\x1b]133;D;0\x07"
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+
+        let (pty2, _read_end2) = create_test_pty_pipe();
+        let mut term2 = crate::terminal::terminal::Terminal::new(80, 6);
+        term2.feed(b"\x1b]133;A\x07p2_0> \x1b]133;C\x07pane2_out_0\r\n\x1b]133;D;0\x07");
+        let pane2_id = ws.next_pane_id;
+        ws.next_pane_id += 1;
+        let pane2 = crate::app::pane::Pane::new(pane2_id, pty2, term2, ws.default_font_size, false);
+        let split_id = ws.next_split_id;
+        ws.next_split_id += 1;
+        let tab = ws.active_tab_mut();
+        tab.tree.split_pane(
+            pane1_id,
+            pane2,
+            crate::app::split::SplitDirection::Vertical,
+            0.5,
+            split_id,
+        );
+        tab.active_pane_id = pane2_id;
+
+        assert!(ws.select_active_command_output());
+        let tab = &ws.tabs[ws.active_tab_index];
+        assert_eq!(
+            tab.tree
+                .find_pane(pane2_id)
+                .unwrap()
+                .terminal
+                .grid
+                .extract_selection_text(),
+            "pane2_out_0"
+        );
+        assert!(!tab.tree.find_pane(pane1_id).unwrap().terminal.grid.selection.active);
+        assert_eq!(
+            tab.tree.find_pane(pane1_id).unwrap().terminal.grid.scroll_offset,
+            0
+        );
+        assert_eq!(
+            tab.tree.find_pane(pane1_id).unwrap().active_command_nav_id,
+            None
+        );
+    }
+
+    #[test]
+    fn test_fish_eza_tree_stream_with_csi0j_redraw() {
+        let feed_fish_eza = |term: &mut crate::terminal::terminal::Terminal| {
+            term.feed(
+                b"\x1b[?u\x1b[>0q\x1b]11;?\x1b\\\x1b[?1049h\x1bP+q696e646e\x1b\\\x1bP+q71756572792d6f732d6e616d65\x1b\\\x1b[?1049l\x1b[0c",
+            );
+            term.feed(b"\x1b[?2004h\x1b[?2031h\x1b[=5u");
+            term.feed(b"\x1b]133;A;click_events=1\x1b\\\x1b[92muser\x1b[m@host ~> \x1b]133;B\x1b\\");
+            term.feed(b"\r\x1b[J\x1b[92muser\x1b[m@host ~> lt\r\n");
+            term.feed(b"\x1b]133;C;cmdline_url=eza%20--tree\x1b\\\x1b]0;eza --tree\x1b\\");
+            for i in 0..11_435 {
+                term.feed(
+                    format!(
+                        "\x1b[1;90m\u{2502}   \u{251c}\u{2500}\u{2500} \x1b[0m\x1b[38;2;100;180;255m\u{e5ff} \x1b[1mitem_{i}_\u{4e2d}\x1b[0m\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            term.feed("\x1b]133;D;0\x1b\\\x1b[?25h\x1b[2m\u{23ce}\x1b[m\r\n".as_bytes());
+            term.feed(b"\x1b]133;A;click_events=1\x1b\\\x1b[92muser\x1b[m@host ~> \x1b]133;B\x1b\\");
+        };
+
+        let (pty_inf, _r1) = create_test_pty_pipe();
+        let mut ws_inf = WindowState::create_test_window_state(pty_inf, 80, 24);
+        feed_fish_eza(&mut ws_inf.active_pane_mut().terminal);
+        assert!(ws_inf.navigate_command_prompt(true));
+        assert_eq!(ws_inf.active_pane().active_command_nav_id, Some(1));
+        assert!(ws_inf.active_pane().terminal.grid.scroll_offset > 11_400);
+        assert!(ws_inf.navigate_command_prompt(false));
+        assert_eq!(ws_inf.active_pane().terminal.grid.scroll_offset, 0);
+
+        let (pty_fin, _r2) = create_test_pty_pipe();
+        let mut ws_fin = WindowState::create_test_window_state(pty_fin, 80, 24);
+        let mut cfg = crate::config::defaults::default_config();
+        cfg.window.infinite_scrollback = Some(false);
+        cfg.window.scrollback_limit = Some(2000);
+        ws_fin.active_pane_mut().terminal =
+            crate::terminal::terminal::Terminal::with_config(80, 24, &cfg);
+        feed_fish_eza(&mut ws_fin.active_pane_mut().terminal);
+        assert_eq!(ws_fin.active_pane().terminal.grid.scrollback.len(), 2000);
+        assert!(!ws_fin.navigate_command_prompt(true));
+        assert_eq!(ws_fin.active_pane().terminal.grid.scroll_offset, 0);
+        assert_eq!(ws_fin.active_pane().active_command_nav_id, None);
+    }
+
+    #[test]
+    fn test_prompt_navigation_is_instant_and_uses_fast_blit() {
+        let (pty, _read_end) = create_test_pty_pipe();
+        let mut ws = WindowState::create_test_window_state(pty, 80, 10);
+        ws.smooth_scroll_enabled = true;
+        ws.base_cell_height = 20;
+
+        {
+            let term = &mut ws.active_pane_mut().terminal;
+            term.feed(b"\x1b]133;A\x07OLD_PROMPT> \x1b]133;C\x07");
+            for i in 0..30 {
+                term.feed(format!("fill_{i}\r\n").as_bytes());
+            }
+            term.feed(b"\x1b]133;D;0\x07");
+            term.feed(b"\x1b]133;A\x07P1> \x1b]133;C\x07a\r\nb\r\n\x1b]133;D;0\x07");
+            term.feed(b"\x1b]133;A\x07P2> \x1b]133;C\x07c\r\nd\r\n\x1b]133;D;0\x07");
+            term.feed(b"\x1b]133;A\x07P3> \x1b]133;C\x07e\r\nf\r\n\x1b]133;D;0\x07");
+            for i in 0..8 {
+                term.feed(format!("tail_{i}\r\n").as_bytes());
+            }
+            term.feed(b"\x1b]133;A\x07LIVE> \x1b]133;B\x07");
+        }
+        ws.active_pane_mut().terminal.grid.clear_damage();
+
+        // Short sub-screen jump up: instant snap (no anim lag) and no forced full_redraw.
+        assert!(ws.navigate_command_prompt(true));
+        let p = ws.active_pane();
+        assert!(!p.terminal.grid.damage.full_redraw);
+        assert_eq!(p.smooth_scroll.anim_offset_px, 0.0);
+        assert_eq!(p.smooth_scroll.subpixel_px, 0.0);
+        let first_offset = p.terminal.grid.scroll_offset;
+
+        // Rapid consecutive press advances strictly 1 prompt up with fast blit preserved.
+        assert!(ws.navigate_command_prompt(true));
+        let p2 = ws.active_pane();
+        assert!(!p2.terminal.grid.damage.full_redraw);
+        assert!(p2.terminal.grid.scroll_offset > first_offset);
+        assert_eq!(p2.smooth_scroll.anim_offset_px, 0.0);
+
+        // Long jump (>= grid.height 10) to OLD_PROMPT snaps cleanly with no forced full_redraw.
+        assert!(ws.navigate_command_prompt(true));
+        assert!(ws.navigate_command_prompt(true));
+        let p_old = ws.active_pane();
+        assert!(!p_old.terminal.grid.damage.full_redraw);
+        assert_eq!(p_old.smooth_scroll.anim_offset_px, 0.0);
+    }
+
+    #[test]
+    fn test_scroll_on_keystroke_after_prompt_navigation() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 40, 10);
+        {
+            let term = &mut ws.active_pane_mut().terminal;
+            term.scroll_on_keystroke = true;
+            term.scroll_on_output = false;
+            term.feed(b"\x1b]133;A\x07P1> \x1b]133;C\x07");
+            for i in 0..20 {
+                term.feed(format!("out_{i}\r\n").as_bytes());
+            }
+            term.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07LIVE> \x1b]133;B\x07");
+        }
+
+        // Jump up to P1 via Ctrl+Shift+Z
+        assert!(ws.navigate_command_prompt(true));
+        assert!(ws.active_pane().terminal.grid.scroll_offset > 0);
+        assert!(ws.active_pane().active_command_nav_id.is_some());
+
+        // Clear damage, then type a printable key with scroll_on_keystroke = true
+        ws.active_pane_mut().terminal.grid.clear_damage();
+        ws.needs_redraw = false;
+        ws.content_dirty = false;
+        assert!(ws.handle_keyboard_input(
+            &Key::Character("a".into()),
+            Some("a"),
+            ModifiersState::empty()
+        ));
+        let p = ws.active_pane();
+        assert_eq!(p.terminal.grid.scroll_offset, 0);
+        assert!(p.active_command_nav_id.is_none());
+        assert!(p.terminal.grid.damage.full_redraw);
+        assert_eq!(p.smooth_scroll.subpixel_px, 0.0);
+        assert_eq!(p.smooth_scroll.anim_offset_px, 0.0);
+        assert!(ws.needs_redraw);
+        assert!(ws.content_dirty);
+
+        // With scroll_on_keystroke = false, typing keeps scroll_offset pinned at P1
+        ws.active_pane_mut().terminal.scroll_on_keystroke = false;
+        assert!(ws.navigate_command_prompt(true));
+        let pinned_offset = ws.active_pane().terminal.grid.scroll_offset;
+        assert!(pinned_offset > 0);
+        assert!(ws.handle_keyboard_input(
+            &Key::Character("b".into()),
+            Some("b"),
+            ModifiersState::empty()
+        ));
+        assert_eq!(ws.active_pane().terminal.grid.scroll_offset, pinned_offset);
+        assert!(ws.active_pane().active_command_nav_id.is_none());
     }
 }
