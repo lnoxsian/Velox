@@ -495,6 +495,11 @@ impl EventLoopProxy {
         }
     }
 
+    /// Makes the event loop run once more, without sending it an event.
+    pub fn wake(&self) {
+        self.signal_wake();
+    }
+
     fn signal_wake(&self) {
         if let Some(wfd) = &self.wake_fd
             && !self
@@ -1068,6 +1073,19 @@ impl WindowState {
         } else {
             None
         }
+    }
+
+    /// Advances animated images in the visible panes. Returns when the next frame is due.
+    pub fn tick_animations(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let mut next: Option<std::time::Instant> = None;
+        let active_tab = self.tabs.get_mut(self.active_tab_index)?;
+        for pane in active_tab.tree.panes_mut() {
+            let (changed, due) = pane.terminal.active_grid_mut().tick_animations(now);
+            self.needs_redraw |= changed;
+            next = next.into_iter().chain(due).min();
+        }
+        // Never faster than the display; frames in between are skipped.
+        next.map(|due| due.max(now + self.frame_duration()))
     }
 
     #[inline]
@@ -2994,6 +3012,15 @@ impl WindowState {
             }
         }
 
+        if self.config.graphics != new_config.graphics {
+            for tab in &mut self.tabs {
+                for pane in tab.tree.panes_mut() {
+                    pane.terminal.apply_graphics_config(&new_config.graphics);
+                }
+            }
+            self.needs_redraw = true;
+        }
+
         // 3. CSD Window Decorations: only update if decorations config or palette changed
         let decorations_changed = self.config.decorations_config() != new_config.decorations_config();
         if decorations_changed || colors_changed {
@@ -4067,6 +4094,51 @@ impl App {
         }
     }
 
+    /// Takes over images decoded or scaled in the background.
+    fn process_finished_images(&mut self) {
+        if !crate::graphics::worker::take_ready() {
+            return;
+        }
+        let mut changed = Vec::new();
+        for (&window_id, ws) in &mut self.windows {
+            if ws.renderer.poll_scaled_images() {
+                ws.needs_redraw = true;
+            }
+            for tab in &mut ws.tabs {
+                for pane in tab.tree.panes_mut() {
+                    if pane.terminal.poll_graphics() {
+                        changed.push((window_id, tab.id, pane.id));
+                    }
+                }
+            }
+        }
+        for (window_id, tab_id, pane_id) in changed {
+            self.flush_pane_output_and_redraw(window_id, tab_id, pane_id);
+        }
+    }
+
+    /// Keeps the images of all tabs and windows together within the configured limit.
+    fn enforce_image_memory_limit(&mut self) {
+        let limit = self.config.graphics.total_limit_bytes();
+        if crate::graphics::live_image_bytes() <= limit {
+            return;
+        }
+        let mut terminals = Vec::new();
+        for ws in self.windows.values_mut() {
+            let active = ws.active_tab_index;
+            for (index, tab) in ws.tabs.iter_mut().enumerate() {
+                for pane in tab.tree.panes_mut() {
+                    terminals.push((&mut pane.terminal, index == active));
+                }
+            }
+        }
+        if crate::terminal::enforce_total_limit(&mut terminals, limit) {
+            for ws in self.windows.values_mut() {
+                ws.needs_redraw = true;
+            }
+        }
+    }
+
     fn flush_pane_output_and_redraw(&mut self, window_id: WindowId, tab_id: u64, pane_id: PaneId) {
         if let Some(ws) = self.windows.get_mut(&window_id)
             && let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id)
@@ -4295,6 +4367,10 @@ impl App {
     }
 
     pub fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let image_proxy = self.event_loop_proxy.clone();
+        crate::graphics::worker::enable(crate::graphics::worker::MIN_BACKGROUND_PIXELS, move || {
+            image_proxy.wake();
+        });
         self.init()?;
 
         // Initialize inotify config watcher after the first window is drawn and visible.
@@ -4487,6 +4563,8 @@ impl App {
             self.sync_active_pane_to_reactor();
             let staged_more = self.stage_custom_events(None);
             let _had_pty_data = self.process_pending_pty_queues(had_keyboard_input);
+            self.process_finished_images();
+            self.enforce_image_memory_limit();
             if !had_keyboard_input {
                 self.process_pending_ipc_events(MAX_IPC_EVENTS_PER_TICK);
                 self.sync_active_pane_to_reactor();
@@ -4586,6 +4664,10 @@ impl App {
                 if let Some(smooth_wake) = ws.tick_smooth_scroll(now) {
                     min_next_wake =
                         Some(min_next_wake.map_or(smooth_wake, |t| t.min(smooth_wake)));
+                }
+
+                if let Some(frame_wake) = ws.tick_animations(now) {
+                    min_next_wake = Some(min_next_wake.map_or(frame_wake, |t| t.min(frame_wake)));
                 }
 
                 if let Some(until) = ws.visual_bell_until {
@@ -4744,7 +4826,7 @@ impl App {
                 .store(false, std::sync::atomic::Ordering::Release);
 
             // Double check if an event arrived concurrently with draining wake_fd
-            if self.has_queued_custom_events() {
+            if self.has_queued_custom_events() || crate::graphics::worker::has_ready() {
                 continue;
             }
 
@@ -5067,6 +5149,41 @@ mod tests {
         // Clean up env
         unsafe { std::env::remove_var("VELOX_CSD_THEME") };
         crate::window::csd::CsdPalette::invalidate_system_cache();
+    }
+
+    #[test]
+    fn test_apply_config_reload_graphics_only() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws.tabs[0].active_pane_mut().terminal.feed(b"\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\");
+        assert!(ws.tabs[0].active_pane().terminal.grid.graphics.is_some());
+        ws.needs_redraw = false;
+        let mut config = ws.config.clone();
+        config.graphics.enabled = Some(false);
+        ws.apply_config_reload(&config, &[]);
+        assert!(ws.tabs[0].active_pane().terminal.grid.graphics.is_none());
+        assert!(ws.needs_redraw);
+    }
+
+    #[test]
+    fn test_animations_only_run_in_the_active_tab() {
+        let mut ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        let terminal = &mut ws.tabs[0].active_pane_mut().terminal;
+        terminal.feed(b"\x1b_Ga=T,i=1,q=2,f=24,s=1,v=1;AAAA\x1b\\");
+        terminal.feed(b"\x1b_Ga=f,i=1,q=2,f=24,s=1,v=1,z=40;AAAA\x1b\\");
+        terminal.feed(b"\x1b_Ga=a,i=1,r=1,z=40,s=3\x1b\\");
+        ws.needs_redraw = false;
+        let later = std::time::Instant::now() + std::time::Duration::from_millis(50);
+
+        let mut other =
+            WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        ws.tabs.push(other.tabs.remove(0));
+        ws.active_tab_index = 1;
+        assert_eq!(ws.tick_animations(later), None);
+        assert!(!ws.needs_redraw);
+
+        ws.active_tab_index = 0;
+        assert!(ws.tick_animations(later).is_some_and(|due| due >= later + ws.frame_duration()));
+        assert!(ws.needs_redraw);
     }
 
     #[test]

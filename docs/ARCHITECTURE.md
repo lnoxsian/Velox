@@ -99,10 +99,12 @@ Velox initializes native Linux windows and display surfaces via `create_window_a
 
 - **Byte Stream Parser (`ansi/`)**: High-performance, zero-allocation state machine decoding ANSI escape codes, CSI parameters/intermediates, OSC commands, and DCS control sequences.
 - **Kitty Graphics (`graphics/`, `terminal/graphics.rs`, `renderer/image.rs`)**:
-  - Still images sent in-band (`t=d`) as PNG, RGB or RGBA, optionally zlib-compressed and chunked. Animation, Unicode placeholders, relative placements and file or shared-memory transfer are refused with a protocol error, so output can never make Velox read or delete files.
+  - Images and animation frames sent in-band (`t=d`) as PNG, RGB or RGBA, optionally zlib-compressed and chunked. Unicode placeholders, relative placements and file or shared-memory transfer are refused with a protocol error, so output can never make Velox read or delete files.
   - Each `Grid` owns an optional `GraphicsStore`. Placements are anchored to absolute rows and follow scrollback eviction, scroll regions and reflow.
   - Images are drawn row by row while repainting text rows, so damage tracking and the scroll fast paths apply to them unchanged.
-  - Limits per screen: 128 MiB of decoded images and 4,096 placements. Limits per image: 10,000 px a side and 128 MiB decoded.
+  - Large images are decoded and scaled on one background thread (`graphics/worker.rs`). They are placed at once and their pixels follow; whatever depends on them, including replies, waits in order. At most 64 MiB of results are outstanding, after which the main thread decodes and so slows the client down.
+  - Animation frames are stored fully composed. `WindowState::tick_animations` advances only those visible in the active tab, skips late frames and never wakes more often than the display refreshes.
+  - Limits per screen: `graphics.memory_limit_mb` (128) of decoded images, 4,096 images and 4,096 placements. Limits per image: 10,000 px a side, 128 MiB decoded and 4,096 frames. Across all tabs and windows `graphics.total_memory_limit_mb` (256) applies; images that are not displayed are evicted first, then those in hidden tabs, then the oldest. Scaled copies are cached separately, up to 64 MiB per window.
 - **Terminal Modes & State Machine (`terminal/terminal.rs`, `ansi/csi.rs`)**:
   - **ANSI & DEC Private Modes**:
     - `CSI ? 1 h/l`: Application Cursor Keys (`DECCKM`)

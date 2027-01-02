@@ -9,6 +9,7 @@ use velox::config::config::{
 };
 use velox::config::defaults::default_config;
 use velox::config::loader::{atomic_write_file, config_path, load_from_str};
+use velox::graphics::{DEFAULT_SCREEN_LIMIT_MB, DEFAULT_TOTAL_LIMIT_MB};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ThemePreset {
@@ -1864,6 +1865,9 @@ fn menu_general(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut cursor = 0;
 
     loop {
+        let graphics = &config.graphics;
+        let screen_limit = graphics.memory_limit_mb.unwrap_or(DEFAULT_SCREEN_LIMIT_MB) as usize;
+        let total_limit = graphics.total_memory_limit_mb.unwrap_or(DEFAULT_TOTAL_LIMIT_MB) as usize;
         let options = vec![
             format!(
                 "Default Shell:       {}",
@@ -1889,6 +1893,12 @@ fn menu_general(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                     "OFF"
                 }
             ),
+            format!(
+                "Images:              {}",
+                if config.graphics.enabled() { "ON" } else { "OFF" }
+            ),
+            format!("Image Memory/Screen: {screen_limit} MB"),
+            format!("Image Memory, Total: {total_limit} MB"),
             "<- Return to Main Menu".to_string(),
         ];
 
@@ -1917,6 +1927,17 @@ fn menu_general(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
             3 => {
                 let cur = config.single_instance.unwrap_or(true);
                 config.single_instance = Some(!cur);
+            }
+            4 => config.graphics.enabled = Some(!config.graphics.enabled()),
+            5 => {
+                let label = "Image memory per screen (MB)";
+                let limit = prompt_stepper_usize(label, screen_limit, 32, 1, 2048);
+                config.graphics.memory_limit_mb = Some(limit as u32);
+            }
+            6 => {
+                let label = "Image memory for all tabs and windows (MB)";
+                let limit = prompt_stepper_usize(label, total_limit, 64, 1, 2048);
+                config.graphics.total_memory_limit_mb = Some(limit as u32);
             }
             _ => break,
         }

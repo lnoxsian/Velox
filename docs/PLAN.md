@@ -16,6 +16,7 @@ src/
 ├── clipboard/        # System clipboard integration (Wayland / X11 / OSC-52)
 ├── config/           # TOML configuration engine & loader
 ├── font/             # FontDB, resolved font sets, synthetic italics & fallback LRU
+├── graphics/         # Kitty graphics protocol: decoding, storage, animation & scaling
 ├── hyperlink/        # OSC-8 & regex hyperlink detector and browser opener
 ├── input/            # Keyboard translations & modifier handling
 ├── pty/              # Asynchronous PTY process streams & fork execution
@@ -35,6 +36,7 @@ src/
 - **Synthetic Italic Typography**: Dynamic glyph outline shearing (`shear_outline`) and point transformation when native italic font variants are absent.
 - **Advanced Text Styling**: Underlines (single, double, curly, dotted, dashed), SGR underline color customization, strikethrough, dimming, and bold-as-bright remapping.
 - **VT Protocols**: 24-bit TrueColor, 256 colors, OSC-7 directory tracking, OSC-8 hyperlinks, OSC-52 clipboard, OSC-133 semantic prompt markers, DECSCUSR cursor shapes, and SGR 1006 mouse tracking.
+- **Kitty Graphics Protocol**: Images and animations (PNG, RGB, RGBA) with z-index, cropping, scaling, background decoding and configurable memory limits.
 - **Visual Options**: Background opacity / transparency, unfocused window dimming (`window_dim`), and customizable cursor colors / text colors.
 
 ---
@@ -60,6 +62,10 @@ These features are planned for future releases:
 
 ### 5. Multi-Split Panes
 - Horizontal and vertical pane tiling inside individual tabs with keyboard navigation (`Ctrl + Shift + D` / `Ctrl + Shift + E`).
+
+### 6. Kitty Graphics Extensions
+- Unicode placeholders, for images inside `tmux` and previews in some file managers.
+- Relative placements.
 
 ---
 

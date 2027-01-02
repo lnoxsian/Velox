@@ -101,6 +101,39 @@ pub struct WindowConfig {
     pub decorations: Option<WindowDecorationsConfig>,
 }
 
+/// Images shown with the Kitty graphics protocol.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct GraphicsConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Memory for decoded images per screen.
+    #[serde(default)]
+    pub memory_limit_mb: Option<u32>,
+    /// Memory for decoded images across all tabs and windows.
+    #[serde(default)]
+    pub total_memory_limit_mb: Option<u32>,
+}
+
+impl GraphicsConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    pub fn total_limit_bytes(&self) -> usize {
+        limit_bytes(self.total_memory_limit_mb, crate::graphics::DEFAULT_TOTAL_LIMIT_MB)
+    }
+
+    /// Never more than the total, so that a single screen always stays within both limits.
+    pub fn screen_limit_bytes(&self) -> usize {
+        limit_bytes(self.memory_limit_mb, crate::graphics::DEFAULT_SCREEN_LIMIT_MB)
+            .min(self.total_limit_bytes())
+    }
+}
+
+fn limit_bytes(megabytes: Option<u32>, default: u32) -> usize {
+    megabytes.unwrap_or(default).clamp(1, 2048) as usize * 1024 * 1024
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct WindowDecorationsConfig {
     #[serde(default)]
@@ -339,6 +372,8 @@ pub struct Config {
     pub tabs: TabsConfig,
     #[serde(default)]
     pub panes: PanesConfig,
+    #[serde(default)]
+    pub graphics: GraphicsConfig,
     #[serde(default)]
     pub colors: Option<ConfigColors>,
     #[serde(default, alias = "colorscheme", alias = "color_scheme")]

@@ -1,9 +1,19 @@
 //! Per-screen image storage and placements.
 
+use super::animation::Animation;
 use super::command::GraphicsCommand;
-use super::{GraphicsError, ImageData, MAX_IMAGES, MAX_PLACEMENT_CELLS, MAX_PLACEMENTS, MAX_STORE_BYTES};
+use super::{
+    GraphicsError, ImageData, MAX_FRAMES, MAX_IMAGES, MAX_PLACEMENT_CELLS, MAX_PLACEMENTS,
+};
+use smallvec::SmallVec;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+const NO_SPACE: GraphicsError = GraphicsError::new("ENOSPC", "image memory limit reached");
+/// Each frame counts as at least this much, which bounds the bookkeeping for tiny ones.
+const MIN_FRAME_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SourceRect {
@@ -11,6 +21,14 @@ pub struct SourceRect {
     pub y: u32,
     pub w: u32,
     pub h: u32,
+}
+
+/// A stored image: its identity, which is never reused, and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageRef {
+    pub key: u64,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Where and how large a placement is, resolved against the cell size when it was created.
@@ -32,7 +50,7 @@ pub struct PlacementGeometry {
 impl PlacementGeometry {
     pub fn resolve(
         cmd: &GraphicsCommand,
-        image: &ImageData,
+        image: ImageRef,
         cell_w: u32,
         cell_h: u32,
     ) -> Result<Self, GraphicsError> {
@@ -96,7 +114,8 @@ impl PlacementGeometry {
 /// One displayed instance of an image.
 #[derive(Debug, Clone)]
 pub struct Placement {
-    pub image: Arc<ImageData>,
+    /// `ImageRef::key` of the image shown.
+    pub image_key: u64,
     pub image_id: u32,
     /// Client-chosen placement id, 0 when unspecified.
     pub placement_id: u32,
@@ -117,10 +136,36 @@ impl Placement {
 
 #[derive(Debug)]
 struct StoredImage {
+    /// Increases with every image stored in any grid, so the smallest is the oldest.
+    key: u64,
     /// Client id, 0 for anonymous images that live only as long as their placements.
     id: u32,
     number: u32,
-    data: Arc<ImageData>,
+    animation: Animation,
+}
+
+impl StoredImage {
+    fn frame_bytes(&self) -> usize {
+        frame_bytes(self.animation.width, self.animation.height)
+    }
+
+    /// Memory charged for the image. One still being decoded counts in full.
+    fn byte_len(&self) -> usize {
+        self.frame_bytes() * self.animation.frame_count().max(1)
+    }
+}
+
+fn frame_bytes(width: u32, height: u32) -> usize {
+    (width as usize * height as usize * size_of::<u32>()).max(MIN_FRAME_BYTES)
+}
+
+/// Result of advancing the animations of a screen.
+#[derive(Debug, Default)]
+pub struct AnimationTick {
+    /// Absolute rows showing a new frame.
+    pub damage: SmallVec<[Range<i64>; 2]>,
+    /// When the next frame is due.
+    pub next: Option<Instant>,
 }
 
 /// Images and placements belonging to one screen grid.
@@ -172,8 +217,27 @@ impl GraphicsStore {
         top + placement.visible.start..top + placement.visible.end
     }
 
-    pub fn image_by_id(&self, id: u32) -> Option<Arc<ImageData>> {
-        self.images.iter().find(|i| id != 0 && i.id == id).map(|i| Arc::clone(&i.data))
+    pub fn image_by_id(&self, id: u32) -> Option<ImageRef> {
+        self.images.iter().find(|i| id != 0 && i.id == id).map(|i| ImageRef {
+            key: i.key,
+            width: i.animation.width,
+            height: i.animation.height,
+        })
+    }
+
+    pub fn contains(&self, key: u64) -> bool {
+        self.images.iter().any(|i| i.key == key)
+    }
+
+    /// The frame currently displayed for an image, and whether the image has others. `None` while
+    /// it is still being decoded.
+    pub fn displayed_frame(&self, key: u64) -> Option<(&Arc<ImageData>, bool)> {
+        let animation = &self.images.iter().find(|i| i.key == key)?.animation;
+        Some((animation.current_frame()?, animation.frame_count() > 1))
+    }
+
+    pub fn frame_count(&self, key: u64) -> usize {
+        self.images.iter().find(|i| i.key == key).map_or(0, |i| i.animation.frame_count())
     }
 
     /// Newest image transmitted with the given `I` number.
@@ -190,39 +254,184 @@ impl GraphicsStore {
         id
     }
 
-    /// Stores an image, replacing any image with the same id and evicting old ones over quota.
-    /// Returns the absolute rows that lost a placement.
-    pub fn insert_image(&mut self, id: u32, number: u32, data: Arc<ImageData>) -> Option<Range<i64>> {
+    /// Stores an image, replacing any image with the same id and evicting old ones over `limit`
+    /// bytes. Without `data` the image is being decoded and [`Self::set_image_data`] follows.
+    /// Returns its key and the absolute rows that lost a placement.
+    pub fn insert_image(
+        &mut self,
+        id: u32,
+        number: u32,
+        (width, height): (u32, u32),
+        data: Option<Arc<ImageData>>,
+        limit: usize,
+    ) -> Result<(u64, Option<Range<i64>>), GraphicsError> {
+        static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+        let bytes = frame_bytes(width, height);
+        if bytes > limit {
+            return Err(GraphicsError::new("EFBIG", "image exceeds the memory limit"));
+        }
         let mut damage = None;
         if id != 0 && self.images.iter().any(|i| i.id == id) {
             damage = self.remove_placements(|_, p| p.image_id == id);
             self.retain_images(|i| i.id != id);
         }
-        let bytes = data.byte_len();
-        while !self.images.is_empty()
-            && (self.total_bytes + bytes > MAX_STORE_BYTES || self.images.len() >= MAX_IMAGES)
-        {
-            let placed = self.placed_uids();
-            let uid = self
-                .images
-                .iter()
-                .find(|i| placed.binary_search(&i.data.uid).is_err())
-                .unwrap_or(&self.images[0])
-                .data
-                .uid;
-            damage = union(damage, self.remove_placements(|_, p| p.image.uid == uid));
-            self.retain_images(|i| i.data.uid != uid);
-        }
+        let (_, evicted) = self.make_room(bytes, None, limit);
+        damage = union(damage, evicted);
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         self.total_bytes += bytes;
-        self.images.push(StoredImage { id, number, data });
+        let animation = Animation::new(width, height, data);
+        self.images.push(StoredImage { key, id, number, animation });
+        Ok((key, damage))
+    }
+
+    /// Supplies the pixels of an image stored while it was being decoded.
+    /// Returns the absolute rows it is shown on.
+    pub fn set_image_data(&mut self, key: u64, data: Arc<ImageData>) -> Option<Range<i64>> {
+        let image = self.images.iter_mut().find(|i| i.key == key)?;
+        debug_assert_eq!((image.animation.width, image.animation.height), (data.width, data.height));
+        image.animation.set_root(data);
+        self.rows_showing(key)
+    }
+
+    /// Removes an image and its placements. Returns the absolute rows it was shown on.
+    pub fn remove_image(&mut self, key: u64) -> Option<Range<i64>> {
+        let damage = self.remove_placements(|_, p| p.image_key == key);
+        self.retain_images(|i| i.key != key);
         damage
+    }
+
+    /// The image that should be given up first, as (is displayed, key): images without a placement
+    /// before others, then the oldest.
+    pub fn eviction_candidate(&self, keep: Option<u64>) -> Option<(bool, u64)> {
+        let placed = self.placed_keys();
+        self.images
+            .iter()
+            .filter(|i| Some(i.key) != keep)
+            .map(|i| (placed.binary_search(&i.key).is_ok(), i.key))
+            .min()
+    }
+
+    /// Evicts images until `bytes` more fit in `limit`, leaving `keep` alone. Returns whether they
+    /// fit, and the absolute rows that lost a placement.
+    pub fn make_room(
+        &mut self,
+        bytes: usize,
+        keep: Option<u64>,
+        limit: usize,
+    ) -> (bool, Option<Range<i64>>) {
+        let mut damage = None;
+        while self.total_bytes + bytes > limit || self.images.len() >= MAX_IMAGES {
+            let Some((_, key)) = self.eviction_candidate(keep) else {
+                return (false, damage);
+            };
+            damage = union(damage, self.remove_image(key));
+        }
+        (true, damage)
+    }
+
+    /// Runs `f` on the frames of an image. Returns the absolute rows to repaint, those showing the
+    /// image if `f` reports that the displayed frame changed.
+    fn with_animation(
+        &mut self,
+        key: u64,
+        f: impl FnOnce(&mut Animation) -> Result<bool, GraphicsError>,
+    ) -> Result<Option<Range<i64>>, GraphicsError> {
+        let Some(image) = self.images.iter_mut().find(|i| i.key == key) else {
+            return Err(GraphicsError::new("ENOENT", "image not found"));
+        };
+        let before = image.byte_len();
+        let result = f(&mut image.animation);
+        self.total_bytes = self.total_bytes - before + image.byte_len();
+        Ok(if result? { self.rows_showing(key) } else { None })
+    }
+
+    /// Adds or edits an animation frame (`a=f`). Other images are evicted to make room, but a
+    /// frame that still does not fit is refused. Returns the absolute rows to repaint.
+    pub fn load_frame(
+        &mut self,
+        key: u64,
+        cmd: &GraphicsCommand,
+        data: ImageData,
+        limit: usize,
+    ) -> (Result<(), GraphicsError>, Option<Range<i64>>) {
+        let needed = self
+            .images
+            .iter()
+            .find(|i| i.key == key && i.animation.adds_frame(cmd))
+            .map(|i| (i.frame_bytes(), i.animation.frame_count()));
+        let mut damage = None;
+        if let Some((bytes, frames)) = needed {
+            // Nothing else is given up for an animation that cannot fit by itself.
+            if frames >= MAX_FRAMES || bytes * (frames + 1) > limit {
+                return (Err(NO_SPACE), None);
+            }
+            damage = self.make_room(bytes, Some(key), limit).1;
+        }
+        match self.with_animation(key, |a| a.load_frame(cmd, data)) {
+            Ok(rows) => (Ok(()), union(damage, rows)),
+            Err(e) => (Err(e), damage),
+        }
+    }
+
+    /// Draws part of one frame onto another (`a=c`). Returns the absolute rows to repaint.
+    pub fn compose_frames(
+        &mut self,
+        key: u64,
+        cmd: &GraphicsCommand,
+    ) -> Result<Option<Range<i64>>, GraphicsError> {
+        self.with_animation(key, |a| a.compose_frames(cmd))
+    }
+
+    /// Controls playback (`a=a`). Returns the absolute rows to repaint.
+    pub fn control_animation(
+        &mut self,
+        key: u64,
+        cmd: &GraphicsCommand,
+        now: Instant,
+    ) -> Result<Option<Range<i64>>, GraphicsError> {
+        self.with_animation(key, |a| a.control(cmd, now))
+    }
+
+    /// Deletes an animation frame (`d=f`). With `free`, deleting the only frame deletes the image.
+    /// Returns the absolute rows to repaint.
+    pub fn delete_frame(&mut self, key: u64, number: u32, free: bool) -> Option<Range<i64>> {
+        if free && self.frame_count(key) == 1 {
+            return self.remove_image(key);
+        }
+        self.with_animation(key, |a| Ok(a.delete_frame(number))).ok()?
+    }
+
+    /// Advances the animations visible on the absolute rows `view` to `now`.
+    pub fn tick_animations(&mut self, now: Instant, view: &Range<i64>) -> AnimationTick {
+        let mut tick = AnimationTick::default();
+        for image in &mut self.images {
+            if !image.animation.is_playing() {
+                continue;
+            }
+            let rows = self.placements.iter().filter(|p| p.image_key == image.key).map(|p| {
+                let top = p.top - self.base;
+                top + p.visible.start..top + p.visible.end
+            });
+            let visible = rows.filter(|r| r.start < view.end && r.end > view.start);
+            let mut visible = visible.peekable();
+            if visible.peek().is_none() {
+                continue;
+            }
+            if image.animation.advance(now) {
+                tick.damage.extend(visible);
+            }
+            if let Some(due) = image.animation.next_due() {
+                tick.next = Some(tick.next.map_or(due, |t| t.min(due)));
+            }
+        }
+        tick
     }
 
     /// Adds a placement with its top edge at absolute row `top`. Rows above `clip_top` are hidden.
     /// Returns the absolute rows whose contents changed.
     pub fn place(
         &mut self,
-        image: Arc<ImageData>,
+        image_key: u64,
         cmd: &GraphicsCommand,
         image_id: u32,
         geometry: PlacementGeometry,
@@ -244,7 +453,7 @@ impl GraphicsStore {
         let visible = (clip_top.max(0) - top).max(0)..i64::from(geometry.rows);
         if !visible.is_empty() {
             let placement = Placement {
-                image,
+                image_key,
                 image_id,
                 placement_id: cmd.placement_id,
                 z_index: cmd.z_index,
@@ -286,22 +495,22 @@ impl GraphicsStore {
         let damage = self.remove_placements_keeping_images(|rows, p| {
             let hit = matches(rows, p);
             if hit {
-                touched.push(p.image.uid);
+                touched.push(p.image_key);
             }
             hit
         });
         touched.sort_unstable();
-        let placed = self.placed_uids();
+        let placed = self.placed_keys();
         self.retain_images(|i| {
-            touched.binary_search(&i.data.uid).is_err() || placed.binary_search(&i.data.uid).is_ok()
+            touched.binary_search(&i.key).is_err() || placed.binary_search(&i.key).is_ok()
         });
         damage
     }
 
     /// Frees images that match by id and are not placed anywhere.
     pub fn free_unplaced_images(&mut self, mut matches: impl FnMut(u32) -> bool) {
-        let placed = self.placed_uids();
-        self.retain_images(|i| !matches(i.id) || placed.binary_search(&i.data.uid).is_ok());
+        let placed = self.placed_keys();
+        self.retain_images(|i| !matches(i.id) || placed.binary_search(&i.key).is_ok());
     }
 
     /// Accounts for `evicted` rows dropped from the top of the scrollback.
@@ -368,11 +577,18 @@ impl GraphicsStore {
         self.remove_placements(|rows, _| rows.start >= total_rows as i64);
     }
 
-    /// Sorted uids of every image with at least one placement.
-    fn placed_uids(&self) -> Vec<u64> {
-        let mut uids: Vec<u64> = self.placements.iter().map(|p| p.image.uid).collect();
-        uids.sort_unstable();
-        uids
+    /// Sorted keys of every image with at least one placement.
+    fn placed_keys(&self) -> Vec<u64> {
+        let mut keys: Vec<u64> = self.placements.iter().map(|p| p.image_key).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn rows_showing(&self, key: u64) -> Option<Range<i64>> {
+        self.placements
+            .iter()
+            .filter(|p| p.image_key == key)
+            .fold(None, |rows, p| union(rows, Some(self.rows(p))))
     }
 
     fn remove_placements_keeping_images(
@@ -407,7 +623,7 @@ impl GraphicsStore {
         self.images.retain(|i| {
             let keep = keep(i);
             if !keep {
-                freed += i.data.byte_len();
+                freed += i.byte_len();
             }
             keep
         });
@@ -445,16 +661,22 @@ fn union(a: Option<Range<i64>>, b: Option<Range<i64>>) -> Option<Range<i64>> {
 mod tests {
     use super::*;
 
-    fn image(w: u32, h: u32) -> Arc<ImageData> {
-        Arc::new(ImageData::new(w, h, vec![0xFF00FF00; (w * h) as usize]))
+    const LIMIT: usize = 128 * 1024 * 1024;
+
+    fn size(width: u32, height: u32) -> ImageRef {
+        ImageRef { key: 0, width, height }
+    }
+
+    /// Stores an image without pixels, which is charged like any other.
+    fn insert(store: &mut GraphicsStore, id: u32, width: u32, height: u32) -> u64 {
+        store.insert_image(id, 0, (width, height), None, LIMIT).unwrap().0
     }
 
     fn add(store: &mut GraphicsStore, id: u32, rows: u32, top: i64) {
-        let data = image(10, rows * 20);
         let cmd = GraphicsCommand::default();
-        let geometry = PlacementGeometry::resolve(&cmd, &data, 10, 20).unwrap();
-        store.insert_image(id, 0, Arc::clone(&data));
-        store.place(data, &cmd, id, geometry, top, 0, 0);
+        let geometry = PlacementGeometry::resolve(&cmd, size(10, rows * 20), 10, 20).unwrap();
+        let key = insert(store, id, 10, rows * 20);
+        store.place(key, &cmd, id, geometry, top, 0, 0);
     }
 
     fn only_rows(store: &GraphicsStore) -> Range<i64> {
@@ -464,24 +686,24 @@ mod tests {
 
     #[test]
     fn geometry_follows_columns_rows_and_aspect_ratio() {
-        let data = image(100, 50);
-        let resolve = |cmd: GraphicsCommand| PlacementGeometry::resolve(&cmd, &data, 10, 20);
-        let size = |g: PlacementGeometry| (g.cols, g.rows, g.width, g.height);
+        let image = size(100, 50);
+        let resolve = |cmd: GraphicsCommand| PlacementGeometry::resolve(&cmd, image, 10, 20);
+        let extent = |g: PlacementGeometry| (g.cols, g.rows, g.width, g.height);
         let base = GraphicsCommand::default();
-        assert_eq!(size(resolve(base).unwrap()), (10, 3, 100, 50));
+        assert_eq!(extent(resolve(base).unwrap()), (10, 3, 100, 50));
         let cmd = GraphicsCommand { columns: 20, ..base };
-        assert_eq!(size(resolve(cmd).unwrap()), (20, 5, 200, 100));
+        assert_eq!(extent(resolve(cmd).unwrap()), (20, 5, 200, 100));
         let cmd = GraphicsCommand { rows: 5, ..base };
-        assert_eq!(size(resolve(cmd).unwrap()), (20, 5, 200, 100));
+        assert_eq!(extent(resolve(cmd).unwrap()), (20, 5, 200, 100));
         let cmd = GraphicsCommand { columns: 3, rows: 4, ..base };
-        assert_eq!(size(resolve(cmd).unwrap()), (3, 4, 30, 80));
+        assert_eq!(extent(resolve(cmd).unwrap()), (3, 4, 30, 80));
         let cmd = GraphicsCommand { cell_x_offset: 5, ..base };
-        assert_eq!(size(resolve(cmd).unwrap()), (11, 3, 100, 50));
+        assert_eq!(extent(resolve(cmd).unwrap()), (11, 3, 100, 50));
         assert!(resolve(GraphicsCommand { src_x: 100, ..base }).is_err());
         assert!(resolve(GraphicsCommand { columns: u32::MAX, ..base }).is_err());
-        let extreme = image(1, 10_000);
+        let extreme = size(1, 10_000);
         let cmd = GraphicsCommand { columns: 4096, ..base };
-        assert!(PlacementGeometry::resolve(&cmd, &extreme, 100, 1).is_err());
+        assert!(PlacementGeometry::resolve(&cmd, extreme, 100, 1).is_err());
     }
 
     #[test]
@@ -515,31 +737,91 @@ mod tests {
     #[test]
     fn quota_evicts_unplaced_images_first() {
         let mut store = GraphicsStore::default();
-        let big = || image(4096, 4096); // 64 MiB
-        let data = big();
         let cmd = GraphicsCommand::default();
-        let geometry = PlacementGeometry::resolve(&cmd, &data, 10, 20).unwrap();
-        store.insert_image(1, 0, Arc::clone(&data));
-        store.place(data, &cmd, 1, geometry, 0, 0, 0);
+        let geometry = PlacementGeometry::resolve(&cmd, size(4096, 4096), 10, 20).unwrap();
+        let first = insert(&mut store, 1, 4096, 4096); // 64 MiB
+        store.place(first, &cmd, 1, geometry, 0, 0, 0);
         for id in 2..=5 {
-            store.insert_image(id, 0, big());
-            assert!(store.total_bytes() <= MAX_STORE_BYTES);
+            insert(&mut store, id, 4096, 4096);
+            assert!(store.total_bytes() <= LIMIT);
         }
         assert!(store.image_by_id(1).is_some());
         assert!(store.image_by_id(2).is_none());
         assert!(store.image_by_id(5).is_some());
+        let too_big = store.insert_image(6, 0, (10_000, 10_000), None, LIMIT);
+        assert_eq!(too_big.unwrap_err().code, "EFBIG");
+        assert_eq!(store.image_count(), 2, "nothing is evicted for an image that cannot fit");
     }
 
     #[test]
     fn placement_count_is_bounded() {
         let mut store = GraphicsStore::default();
-        let data = image(1, 1);
         let cmd = GraphicsCommand::default();
-        let geometry = PlacementGeometry::resolve(&cmd, &data, 10, 20).unwrap();
-        store.insert_image(1, 0, Arc::clone(&data));
+        let geometry = PlacementGeometry::resolve(&cmd, size(1, 1), 10, 20).unwrap();
+        let key = insert(&mut store, 1, 1, 1);
         for row in 0..MAX_PLACEMENTS as i64 + 100 {
-            store.place(Arc::clone(&data), &cmd, 1, geometry, row, 0, 0);
+            store.place(key, &cmd, 1, geometry, row, 0, 0);
         }
         assert!(store.placements().len() <= MAX_PLACEMENTS);
+    }
+
+    fn frame(w: u32, h: u32) -> ImageData {
+        ImageData::new(w, h, vec![0xFF00FF00; (w * h) as usize])
+    }
+
+    #[test]
+    fn frames_count_towards_the_limit() {
+        let mut store = GraphicsStore::default();
+        let limit = 4 * 20 * 20 * 4; // four frames
+        let cmd = GraphicsCommand::default();
+        let add = |store: &mut GraphicsStore, id| {
+            let data = Arc::new(frame(20, 20));
+            store.insert_image(id, 0, (20, 20), Some(data), limit).unwrap().0
+        };
+        add(&mut store, 1);
+        let key = add(&mut store, 2);
+        for frames in 2..=4 {
+            assert_eq!(store.load_frame(key, &cmd, frame(20, 20), limit).0, Ok(()));
+            assert_eq!(store.frame_count(key), frames);
+            assert!(store.total_bytes() <= limit);
+        }
+        assert!(store.image_by_id(1).is_none(), "the other image made room");
+        let error = store.load_frame(key, &cmd, frame(20, 20), limit).0.unwrap_err();
+        assert_eq!((error.code, store.frame_count(key)), ("ENOSPC", 4));
+        let edit = GraphicsCommand { rows: 2, ..cmd };
+        assert_eq!(store.load_frame(key, &edit, frame(20, 20), limit).0, Ok(()));
+
+        store.delete_frame(key, 1, true);
+        assert_eq!(store.total_bytes(), 3 * 20 * 20 * 4);
+        for _ in 0..3 {
+            store.delete_frame(key, 1, true);
+        }
+        assert!(store.is_empty());
+        assert_eq!(store.total_bytes(), 0);
+        assert_eq!(store.load_frame(key, &cmd, frame(1, 1), limit).0.unwrap_err().code, "ENOENT");
+    }
+
+    #[test]
+    fn only_visible_animations_advance() {
+        let mut store = GraphicsStore::default();
+        let start = Instant::now();
+        let cmd = GraphicsCommand::default();
+        let geometry = PlacementGeometry::resolve(&cmd, size(10, 40), 10, 20).unwrap();
+        let data = Arc::new(frame(10, 40));
+        let key = store.insert_image(1, 0, (10, 40), Some(data), LIMIT).unwrap().0;
+        store.place(key, &cmd, 1, geometry, 5, 0, 0);
+        store.place(key, &cmd, 1, geometry, 50, 0, 0);
+        store.load_frame(key, &cmd, frame(10, 40), LIMIT).0.unwrap();
+        let run = GraphicsCommand { data_width: 3, rows: 1, z_index: 40, ..cmd };
+        store.control_animation(key, &run, start).unwrap();
+
+        let due = start + std::time::Duration::from_millis(40);
+        let hidden = store.tick_animations(due, &(7..30));
+        assert!(hidden.damage.is_empty() && hidden.next.is_none());
+        let waiting = store.tick_animations(start, &(0..24));
+        assert!(waiting.damage.is_empty());
+        assert_eq!(waiting.next, Some(due));
+        let shown = store.tick_animations(due, &(0..24));
+        assert!(shown.damage.iter().eq(std::iter::once(&(5..7))), "rows off screen need no repaint");
     }
 }

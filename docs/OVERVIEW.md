@@ -11,7 +11,7 @@ Velox is an ultra-fast, lightweight Linux terminal emulator written in Rust. It 
 - **Infinite Scrollback & Memory Control (`src/screen/scrollback.rs`, `src/memory.rs`)**: Chunked scrollback history with disk paging, bounded RAM usage, and automatic idle memory trimming (PTY inactivity allocator cleanup).
 - **Single-Process IPC Architecture (`src/ipc.rs`)**: Unix domain socket server supporting `create-window` and `create-tab` requests with `-w` (working dir), `-e` (command), `-t` (title), and `--hold`.
 - **ANSI / VT Protocol Engine**: High-performance CSI, OSC, DCS, and ESC byte parser with TrueColor (24-bit), 256 colors, OSC-7 working directory, OSC-8 explicit hyperlinks, OSC-52 clipboard, and OSC-133 shell integration markers.
-- **Kitty Graphics Protocol**: Still images (PNG, RGB, RGBA) sent in-band, with scaling, cropping, z-index, scrollback and resize support.
+- **Kitty Graphics Protocol**: Images and animations (PNG, RGB, RGBA) sent in-band and decoded in the background, with configurable memory limits, scaling, cropping, z-index, scrollback and resize support.
 - **Screen Buffer & Typography**: Double-width emojis, box-drawing primitives, line decorations (single, double, curly, dotted, dashed underlines; strikethrough), dimming, and bold-as-bright remapping.
 - **Terminal Interaction**: Word/line text selection, SGR 1006 mouse tracking, drag selection, and DECSCUSR cursor shapes (block, beam, underline, hollow block).
 - **Visual Customizations**: Window background opacity / transparency, unfocused window dimming (`window_dim`), customizable cursor colors / text colors, and theme presets.
@@ -54,11 +54,13 @@ src/
 │   └── storage.rs          # Shared Arc-backed font data storage
 ├── graphics/               # Kitty graphics protocol
 │   ├── mod.rs              # Limits, errors & decoded image type
+│   ├── animation.rs        # Animation frames & playback
 │   ├── base64.rs           # Streaming payload decoder
 │   ├── command.rs          # Control data parsing
 │   ├── decode.rs           # PNG / RGB / RGBA / zlib decoding
 │   ├── scale.rs            # Image resampling
-│   └── store.rs            # Images, placements & quotas
+│   ├── store.rs            # Images, placements & quotas
+│   └── worker.rs           # Background decoding & scaling thread
 │
 ├── hyperlink/              # Hyperlink detection & activation
 │   ├── mod.rs
@@ -139,6 +141,9 @@ Velox reads configuration from `~/.config/velox/config.toml` (or `$XDG_CONFIG_HO
 | **`[window]`**| `scroll_on_keystroke` | bool | `true` | Scroll to bottom when typing |
 | **`[window]`**| `opacity` | float | `1.0` | Background opacity (`0.0` transparent to `1.0` opaque) |
 | **`[window]`**| `window_dim` | float | `0.0` | Dimming factor when window loses focus (`0.0` to `1.0`) |
+| **`[graphics]`** | `enabled` | bool | `true` | Show images sent with the Kitty graphics protocol |
+| **`[graphics]`** | `memory_limit_mb` | integer | `128` | Memory for decoded images per screen (`1` to `2048`) |
+| **`[graphics]`** | `total_memory_limit_mb` | integer | `256` | Memory for decoded images across all tabs and windows (`1` to `2048`) |
 | **`[window.decorations]`** | `theme` | string | `"auto"` | Titlebar theme: `auto` (system GTK theme), `terminal` (seamless terminal palette), `dark`, `light` |
 | **`[tabs]`** | `show_tab_bar` | string | `"auto"` | Tab bar visibility: `auto`, `always`, `never` |
 | **`[tabs]`** | `tab_bar_height` | integer | `None` (derived) | Custom tab bar height in pixels |

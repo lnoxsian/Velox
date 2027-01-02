@@ -135,8 +135,7 @@ pub struct Terminal {
     pub kitty_keyboard_stack: smallvec::SmallVec<[u16; 8]>,
     pub last_width_resize_at: Option<std::time::Instant>,
     pub min_cuu_y: Option<usize>,
-    /// Kitty graphics image being received in chunks.
-    pub(super) graphics_upload: Option<Box<super::graphics::GraphicsUpload>>,
+    pub(super) graphics: super::graphics::GraphicsState,
 }
 
 impl Terminal {
@@ -249,7 +248,7 @@ impl Terminal {
             kitty_keyboard_stack: smallvec::SmallVec::new(),
             last_width_resize_at: None,
             min_cuu_y: None,
-            graphics_upload: None,
+            graphics: super::graphics::GraphicsState::new(&config.graphics),
         }
     }
 
@@ -663,6 +662,11 @@ impl Terminal {
     pub const MAX_OUTGOING_BYTES: usize = 16 * 1024 * 1024;
 
     pub fn send_to_shell(&mut self, data: &[u8]) {
+        self.settle_graphics_replies();
+        self.queue_reply(data);
+    }
+
+    pub(super) fn queue_reply(&mut self, data: &[u8]) {
         if self.outgoing.len().saturating_add(data.len()) > Self::MAX_OUTGOING_BYTES {
             log::warn!(
                 "Dropping terminal outgoing payload ({} bytes) exceeding MAX_OUTGOING_BYTES ({})",
@@ -817,9 +821,7 @@ impl Terminal {
             let fg = self.current_fg;
             let bg = self.current_bg;
             self.grid.erase_display(3, fg, bg);
-            self.graphics_upload = None;
-            self.grid.graphics = None;
-            self.alt_grid.graphics = None;
+            self.reset_graphics();
             self.grid.cursor.x = 0;
             self.grid.cursor.y = 0;
             self.grid.cursor.shape = self.configured_cursor_shape;

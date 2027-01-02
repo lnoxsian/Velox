@@ -176,6 +176,9 @@ Displays all 18 color entries with their current value and a 24-bit TrueColor sq
 | **Working Directory** | `working_directory` | Pre-filled Text Input | `None` (inherits) | Pre-filled prompt with `~` or custom path |
 | **Application Title** | `app_title` | Pre-filled Text Input | `"Velox"` | Window and taskbar title |
 | **Single Instance** | `single_instance` | Toggle `[ON / OFF]` | `false` | When true, new windows route through existing IPC socket |
+| **Images** | `graphics.enabled` | Toggle `[ON / OFF]` | `true` | Show images sent with the Kitty graphics protocol |
+| **Image Memory/Screen** | `graphics.memory_limit_mb` | Stepper | `128` | Range: `1` to `2048` MB, step `32` |
+| **Image Memory, Total** | `graphics.total_memory_limit_mb` | Stepper | `256` | Range: `1` to `2048` MB, step `64`; all tabs and windows together |
 
 ---
 

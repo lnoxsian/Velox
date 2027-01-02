@@ -1,22 +1,78 @@
-//! Kitty graphics protocol handling: uploads, placement, deletion and replies.
+//! Kitty graphics protocol handling: uploads, placement, animation, deletion and replies.
+//!
+//! Large images are decoded in the background. They are stored and placed at once, so that the
+//! text after them is laid out correctly, and their pixels follow later. Whatever depends on an
+//! unfinished image, including replies, waits in `GraphicsState::pending` to keep its order.
 //!
 //! Only in-band transmission is supported. File and shared-memory transfers are refused, so
 //! terminal output can never make Velox read or delete files.
 
 use super::terminal::Terminal;
 use crate::graphics::base64::Base64Decoder;
-use crate::graphics::command::{Action, GraphicsCommand};
-use crate::graphics::decode::{decode_image, payload_limit};
-use crate::graphics::store::{GraphicsStore, PlacementGeometry, placement_at};
-use crate::graphics::{GraphicsError, ImageData};
+use crate::config::config::GraphicsConfig;
+use crate::graphics::command::{Action, GraphicsCommand, supported_features};
+use crate::graphics::decode::{EncodedImage, payload_limit};
+use crate::graphics::store::{GraphicsStore, ImageRef, PlacementGeometry, placement_at};
+use crate::graphics::worker::{self, Task};
+use crate::graphics::{GraphicsError, ImageData, checked_pixel_count, live_image_bytes};
 use crate::screen::grid::Grid;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
+
+/// Commands that may wait for unfinished images before the terminal stops to finish them.
+const MAX_PENDING: usize = 256;
 
 const BAD_BASE64: GraphicsError = GraphicsError::invalid("invalid base64 data");
 const TOO_MUCH_DATA: GraphicsError = GraphicsError::new("EFBIG", "too much data");
 const NOT_FOUND: GraphicsError = GraphicsError::new("ENOENT", "image not found");
+
+/// Graphics state of a terminal, apart from the images stored in its grids.
+pub(super) struct GraphicsState {
+    enabled: bool,
+    /// Maximum bytes of decoded images per screen.
+    limit: usize,
+    /// Image being received in chunks.
+    upload: Option<Box<GraphicsUpload>>,
+    /// Work waiting for images to be decoded, in the order it was received.
+    pending: VecDeque<Pending>,
+}
+
+impl GraphicsState {
+    pub(super) fn new(config: &GraphicsConfig) -> Self {
+        Self {
+            enabled: config.enabled(),
+            limit: config.screen_limit_bytes(),
+            upload: None,
+            pending: VecDeque::new(),
+        }
+    }
+}
+
+type Decoding = Task<Result<ImageData, GraphicsError>>;
+
+/// One step that cannot be completed yet. Images are referred to by their key.
+enum Pending {
+    Image(u64, GraphicsCommand, Decoding),
+    Frame(u64, GraphicsCommand, Decoding),
+    /// An animation command, or `d=f`.
+    Command(u64, GraphicsCommand),
+    Reply(Vec<u8>),
+}
+
+impl Pending {
+    /// Whether completing this step may send something to the client.
+    fn may_reply(&self) -> bool {
+        match self {
+            Self::Image(_, cmd, _) | Self::Frame(_, cmd, _) | Self::Command(_, cmd) => {
+                cmd.quiet_level() < 2 && (cmd.image_id != 0 || cmd.image_number != 0)
+            }
+            Self::Reply(_) => true,
+        }
+    }
+}
 
 /// An image transmission in progress.
 pub(super) struct GraphicsUpload {
@@ -56,21 +112,20 @@ impl GraphicsUpload {
         self.data = Vec::new();
     }
 
-    fn finish(mut self) -> Result<ImageData, GraphicsError> {
+    fn finish(mut self) -> Result<EncodedImage, GraphicsError> {
         if self.error.is_none() && self.decoder.finish(&mut self.data).is_err() {
             self.fail(BAD_BASE64);
         }
         if let Some(error) = self.error {
             return Err(error);
         }
-        let cmd = &self.cmd;
-        decode_image(
-            cmd.format.unwrap_or_default(),
-            cmd.zlib,
-            cmd.data_width,
-            cmd.data_height,
-            &self.data,
-        )
+        Ok(EncodedImage {
+            format: self.cmd.format.unwrap_or_default(),
+            zlib: self.cmd.zlib,
+            width: self.cmd.data_width,
+            height: self.cmd.data_height,
+            data: self.data,
+        })
     }
 }
 
@@ -91,6 +146,19 @@ fn check_supported(cmd: &GraphicsCommand) -> Result<(), GraphicsError> {
 impl Terminal {
     /// Executes one graphics command: the APC string without its leading `G`.
     pub(crate) fn handle_graphics_command(&mut self, command: &[u8]) {
+        if !self.graphics.enabled {
+            return;
+        }
+        self.run_graphics_command(command);
+        if !self.graphics.pending.is_empty() {
+            self.poll_graphics();
+            if self.graphics.pending.len() > MAX_PENDING {
+                self.settle_graphics();
+            }
+        }
+    }
+
+    fn run_graphics_command(&mut self, command: &[u8]) {
         let (control, payload) = match command.iter().position(|&b| b == b';') {
             Some(i) => (&command[..i], &command[i + 1..]),
             None => (command, &[][..]),
@@ -98,13 +166,17 @@ impl Terminal {
         let cmd = match GraphicsCommand::parse(control) {
             Ok(cmd) => cmd,
             Err((cmd, error)) => {
-                self.graphics_upload = None;
+                self.graphics.upload = None;
                 self.reply_graphics(&cmd, Err(error));
                 return;
             }
         };
+        if let Some(features) = supported_features(control) {
+            self.reply_features(&cmd, &features);
+            return;
+        }
 
-        if let Some(mut upload) = self.graphics_upload.take()
+        if let Some(mut upload) = self.graphics.upload.take()
             && cmd.continues(&upload.cmd)
         {
             upload.cmd.quiet = cmd.quiet.or(upload.cmd.quiet);
@@ -113,7 +185,7 @@ impl Terminal {
         }
 
         match cmd.action.unwrap_or_default() {
-            Action::Transmit | Action::TransmitAndDisplay | Action::Query => {
+            Action::Transmit | Action::TransmitAndDisplay | Action::Query | Action::Frame => {
                 self.receive_chunk(Box::new(GraphicsUpload::new(cmd)), payload, cmd.more);
             }
             Action::Display => {
@@ -125,86 +197,327 @@ impl Terminal {
                 self.reply_graphics(&cmd, result.map(|_| ()));
             }
             Action::Delete => self.delete_graphics(&cmd),
-            Action::Animation => {
-                let error = GraphicsError::invalid("animation is not supported");
-                self.reply_graphics(&cmd, Err(error));
-            }
+            Action::Control | Action::Compose => self.run_animation_command(&cmd),
         }
     }
 
     /// Discards a partially received image.
     pub(crate) fn abort_graphics_upload(&mut self) {
-        self.graphics_upload = None;
+        self.graphics.upload = None;
     }
 
     fn receive_chunk(&mut self, mut upload: Box<GraphicsUpload>, payload: &[u8], more: bool) {
         upload.append(payload);
         if more {
-            self.graphics_upload = Some(upload);
+            self.graphics.upload = Some(upload);
             return;
         }
         let mut cmd = upload.cmd;
-        let result = upload
-            .finish()
-            .and_then(|image| self.accept_image(&mut cmd, Arc::new(image)));
-        self.reply_graphics(&cmd, result);
+        let result = upload.finish().and_then(|image| {
+            let size = image.dimensions();
+            if let Some((width, height)) = size
+                && checked_pixel_count(width, height)? * size_of::<u32>() > self.graphics.limit
+            {
+                return Err(GraphicsError::new("EFBIG", "image exceeds the memory limit"));
+            }
+            match cmd.action.unwrap_or_default() {
+                // Clients expect the answer to a query before anything they ask for later, and
+                // wait for it, so this is never put off.
+                Action::Query => image.decode().map(|_| true),
+                Action::Frame => self.receive_frame(&cmd, image, size),
+                _ => self.receive_image(&mut cmd, image, size),
+            }
+        });
+        match result {
+            Ok(false) => {} // Replied to once decoded.
+            Ok(true) => self.reply_graphics(&cmd, Ok(())),
+            Err(e) => self.reply_graphics(&cmd, Err(e)),
+        }
     }
 
-    fn accept_image(
+    /// Stores and, for `a=T`, displays an image. Returns false if it is still being decoded.
+    fn receive_image(
         &mut self,
         cmd: &mut GraphicsCommand,
-        image: Arc<ImageData>,
-    ) -> Result<(), GraphicsError> {
-        let display = match cmd.action.unwrap_or_default() {
-            Action::Query => return Ok(()),
-            Action::TransmitAndDisplay => true,
-            _ => false,
-        };
+        image: EncodedImage,
+        size: Option<(u32, u32)>,
+    ) -> Result<bool, GraphicsError> {
+        let display = cmd.action == Some(Action::TransmitAndDisplay);
         // An image that can be neither shown nor referred to later is not worth keeping.
         if !display && cmd.image_id == 0 && cmd.image_number == 0 {
-            return Ok(());
+            return image.decode().map(|_| true);
         }
-        let geometry = display
-            .then(|| self.resolve_geometry(cmd, &image))
-            .transpose()?;
+        let background =
+            size.is_some_and(|(w, h)| worker::is_worthwhile(u64::from(w) * u64::from(h)));
+        let (size, data) = match size {
+            Some(size) if background => (size, None),
+            _ => {
+                let data = image.decode()?;
+                ((data.width, data.height), Some(Arc::new(data)))
+            }
+        };
+        let geometry = display.then(|| self.resolve_geometry(cmd, size)).transpose()?;
+
+        let limit = self.graphics.limit;
         let grid = self.active_grid_mut();
         if cmd.image_number != 0 {
             cmd.image_id = grid.graphics.as_ref().map_or(1 << 31, |g| g.allocate_id());
         }
-        let (id, number, data) = (cmd.image_id, cmd.image_number, Arc::clone(&image));
-        grid.update_graphics(|store| store.insert_image(id, number, data));
+        let mut result = Ok(0);
+        grid.update_graphics(|store| {
+            let inserted = store.insert_image(cmd.image_id, cmd.image_number, size, data, limit);
+            let (key, damage) = match inserted {
+                Ok((key, damage)) => (Ok(key), damage),
+                Err(e) => (Err(e), None),
+            };
+            result = key;
+            damage
+        });
+        let key = result?;
         if let Some(geometry) = geometry {
-            self.place_image(cmd, image, geometry);
+            self.place_image(cmd, key, geometry);
         }
-        Ok(())
+        if background {
+            self.decode_later(image, size, |task| Pending::Image(key, *cmd, task));
+        }
+        Ok(!background)
     }
 
-    /// Handles `a=p`. Returns the id of the displayed image.
-    fn display_stored_image(&mut self, cmd: &GraphicsCommand) -> Result<u32, GraphicsError> {
-        check_supported(cmd)?;
+    /// Adds or edits an animation frame. Returns false if it is still being decoded.
+    fn receive_frame(
+        &mut self,
+        cmd: &GraphicsCommand,
+        image: EncodedImage,
+        size: Option<(u32, u32)>,
+    ) -> Result<bool, GraphicsError> {
+        let key = self.find_image(cmd)?.key;
+        let (width, height) = size.unwrap_or_default();
+        let large = worker::is_worthwhile(u64::from(width) * u64::from(height));
+        if !self.graphics.pending.is_empty() || large {
+            self.decode_later(image, (width, height), |task| Pending::Frame(key, *cmd, task));
+            return Ok(false);
+        }
+        let data = image.decode()?;
+        self.load_frame(key, cmd, data).map(|()| true)
+    }
+
+    fn decode_later(
+        &mut self,
+        image: EncodedImage,
+        (width, height): (u32, u32),
+        pending: impl FnOnce(Decoding) -> Pending,
+    ) {
+        let bytes = width as usize * height as usize * size_of::<u32>();
+        let task = Task::new(bytes, move || image.decode());
+        let queued = task.is_queued();
+        self.graphics.pending.push_back(pending(task));
+        if !queued {
+            // The worker is overloaded: catch up, which also slows the client down.
+            self.settle_graphics();
+        }
+    }
+
+    /// Completes the steps whose images have been decoded. Returns whether there were any.
+    pub fn poll_graphics(&mut self) -> bool {
+        self.complete_pending(false)
+    }
+
+    /// Completes every pending step, decoding images on this thread if necessary.
+    pub fn settle_graphics(&mut self) {
+        self.complete_pending(true);
+    }
+
+    /// Called before replying to another request, as replies must be sent in order.
+    pub(super) fn settle_graphics_replies(&mut self) {
+        if self.graphics.pending.iter().any(Pending::may_reply) {
+            self.settle_graphics();
+        }
+    }
+
+    fn complete_pending(&mut self, wait: bool) -> bool {
+        let mut progress = false;
+        while let Some(step) = self.graphics.pending.pop_front() {
+            // Nobody needs the pixels of an image that was deleted or replaced in the meantime.
+            let image_exists = |key| {
+                let stored = |grid: &Grid| grid.graphics.as_ref().is_some_and(|g| g.contains(key));
+                stored(&self.grid) || stored(&self.alt_grid)
+            };
+            let decode = |task: Decoding| if wait { Ok(task.wait()) } else { task.try_take().ok_or(task) };
+            match step {
+                Pending::Image(key, cmd, _) if !image_exists(key) => {
+                    self.send_graphics_reply(&cmd, Ok(()));
+                }
+                Pending::Frame(key, cmd, _) | Pending::Command(key, cmd) if !image_exists(key) => {
+                    self.send_graphics_reply(&cmd, Err(NOT_FOUND));
+                }
+                Pending::Image(key, cmd, task) => match decode(task) {
+                    Ok(result) => self.finish_image(key, &cmd, result),
+                    Err(task) => {
+                        self.graphics.pending.push_front(Pending::Image(key, cmd, task));
+                        break;
+                    }
+                },
+                Pending::Frame(key, cmd, task) => match decode(task) {
+                    Ok(result) => {
+                        let result = result.and_then(|data| self.load_frame(key, &cmd, data));
+                        self.send_graphics_reply(&cmd, result);
+                    }
+                    Err(task) => {
+                        self.graphics.pending.push_front(Pending::Frame(key, cmd, task));
+                        break;
+                    }
+                },
+                Pending::Command(key, cmd) => self.apply_animation_command(key, &cmd),
+                Pending::Reply(reply) => self.queue_reply(&reply),
+            }
+            progress = true;
+        }
+        progress
+    }
+
+    fn finish_image(
+        &mut self,
+        key: u64,
+        cmd: &GraphicsCommand,
+        result: Result<ImageData, GraphicsError>,
+    ) {
+        let (data, result) = match result {
+            Ok(data) => (Some(Arc::new(data)), Ok(())),
+            Err(e) => (None, Err(e)),
+        };
+        if let Some(grid) = self.grid_with_image(key) {
+            grid.update_graphics(|store| match data {
+                Some(data) => store.set_image_data(key, data),
+                None => store.remove_image(key),
+            });
+        }
+        self.send_graphics_reply(cmd, result);
+    }
+
+    fn grid_with_image(&mut self, key: u64) -> Option<&mut Grid> {
+        [&mut self.grid, &mut self.alt_grid]
+            .into_iter()
+            .find(|grid| grid.graphics.as_ref().is_some_and(|g| g.contains(key)))
+    }
+
+    /// The image a command refers to by id or number.
+    fn find_image(&self, cmd: &GraphicsCommand) -> Result<ImageRef, GraphicsError> {
         let store = self.active_grid().graphics.as_ref().ok_or(NOT_FOUND)?;
         let id = match cmd.image_number {
             0 => cmd.image_id,
             number => store.id_for_number(number).ok_or(NOT_FOUND)?,
         };
-        let image = store.image_by_id(id).ok_or(NOT_FOUND)?;
-        let geometry = self.resolve_geometry(cmd, &image)?;
-        self.place_image(&GraphicsCommand { image_id: id, ..*cmd }, image, geometry);
+        store.image_by_id(id).ok_or(NOT_FOUND)
+    }
+
+    fn load_frame(
+        &mut self,
+        key: u64,
+        cmd: &GraphicsCommand,
+        data: ImageData,
+    ) -> Result<(), GraphicsError> {
+        let limit = self.graphics.limit;
+        let grid = self.grid_with_image(key).ok_or(NOT_FOUND)?;
+        let mut result = Ok(());
+        grid.update_graphics(|store| {
+            let (loaded, damage) = store.load_frame(key, cmd, data, limit);
+            result = loaded;
+            damage
+        });
+        result
+    }
+
+    /// Handles `a=a`, `a=c` and `d=f`.
+    fn run_animation_command(&mut self, cmd: &GraphicsCommand) {
+        match check_supported(cmd).and_then(|()| self.find_image(cmd)) {
+            Err(e) => self.reply_graphics(cmd, Err(e)),
+            Ok(image) if self.graphics.pending.is_empty() => {
+                self.apply_animation_command(image.key, cmd);
+            }
+            Ok(image) => self.graphics.pending.push_back(Pending::Command(image.key, *cmd)),
+        }
+    }
+
+    fn apply_animation_command(&mut self, key: u64, cmd: &GraphicsCommand) {
+        let mut result = Err(NOT_FOUND);
+        if let Some(grid) = self.grid_with_image(key) {
+            grid.update_graphics(|store| {
+                let damage = match cmd.action {
+                    Some(Action::Control) => store.control_animation(key, cmd, Instant::now()),
+                    Some(Action::Compose) => store.compose_frames(key, cmd),
+                    _ => Ok(store.delete_frame(key, cmd.rows, cmd.delete == Some(b'F'))),
+                };
+                match damage {
+                    Ok(rows) => {
+                        result = Ok(());
+                        rows
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        None
+                    }
+                }
+            });
+        }
+        // Control and deletion produce no data, so like in kitty only their failures are reported.
+        if result.is_err() || cmd.action == Some(Action::Compose) {
+            self.send_graphics_reply(cmd, result);
+        }
+    }
+
+    /// Applies changed settings, removing images that are no longer allowed.
+    pub fn apply_graphics_config(&mut self, config: &GraphicsConfig) {
+        self.graphics.enabled = config.enabled();
+        self.graphics.limit = config.screen_limit_bytes();
+        let limit = if config.enabled() { self.graphics.limit } else { 0 };
+        if !config.enabled() {
+            self.graphics.upload = None;
+            self.graphics.pending.clear();
+        }
+        for grid in [&mut self.grid, &mut self.alt_grid] {
+            if grid.graphics.is_some() {
+                grid.update_graphics(|store| store.make_room(0, None, limit).1);
+            }
+        }
+    }
+
+    /// Discards every image, including those still being received or decoded.
+    pub(super) fn reset_graphics(&mut self) {
+        self.graphics.upload = None;
+        self.graphics.pending.clear();
+        self.grid.graphics = None;
+        self.alt_grid.graphics = None;
+    }
+
+    /// Handles `a=p`. Returns the id of the displayed image.
+    fn display_stored_image(&mut self, cmd: &GraphicsCommand) -> Result<u32, GraphicsError> {
+        check_supported(cmd)?;
+        let image = self.find_image(cmd)?;
+        let geometry = self.resolve_geometry(cmd, (image.width, image.height))?;
+        let id = match cmd.image_number {
+            0 => cmd.image_id,
+            number => {
+                let store = self.active_grid().graphics.as_ref();
+                store.and_then(|g| g.id_for_number(number)).ok_or(NOT_FOUND)?
+            }
+        };
+        self.place_image(&GraphicsCommand { image_id: id, ..*cmd }, image.key, geometry);
         Ok(id)
     }
 
     fn resolve_geometry(
         &self,
         cmd: &GraphicsCommand,
-        image: &ImageData,
+        (width, height): (u32, u32),
     ) -> Result<PlacementGeometry, GraphicsError> {
+        let image = ImageRef { key: 0, width, height };
         PlacementGeometry::resolve(cmd, image, self.cell_width_px, self.cell_height_px)
     }
 
     fn place_image(
         &mut self,
         cmd: &GraphicsCommand,
-        image: Arc<ImageData>,
+        image_key: u64,
         geometry: PlacementGeometry,
     ) {
         self.disarm_resize_prompt_sync();
@@ -231,7 +544,7 @@ impl Terminal {
         let history = grid.scrollback.len() as i64;
         grid.update_graphics(|store| {
             store.place(
-                image,
+                image_key,
                 cmd,
                 cmd.image_id,
                 geometry,
@@ -243,6 +556,10 @@ impl Terminal {
     }
 
     fn delete_graphics(&mut self, cmd: &GraphicsCommand) {
+        if matches!(cmd.delete, Some(b'f' | b'F')) {
+            self.run_animation_command(cmd);
+            return;
+        }
         let grid = self.active_grid_mut();
         if grid.graphics.is_none() {
             return;
@@ -310,39 +627,109 @@ impl Terminal {
                     }
                     damage
                 }
-                // `f` deletes animation frames, which are never stored.
                 _ => None,
             }
         });
     }
 
-    /// Replies contain only numbers and fixed text: nothing received is ever echoed back.
+    /// Replies to a command, after those that are still waiting.
     fn reply_graphics(&mut self, cmd: &GraphicsCommand, result: Result<(), GraphicsError>) {
-        if cmd.image_id == 0 && cmd.image_number == 0 {
-            return;
-        }
-        let silenced_from = if result.is_ok() { 1 } else { 2 };
-        if cmd.quiet_level() >= silenced_from {
-            return;
-        }
-        let mut reply = Vec::with_capacity(64);
-        let mut separator = "\x1b_G";
-        for (key, value) in [
-            ('i', cmd.image_id),
-            ('I', cmd.image_number),
-            ('p', cmd.placement_id),
-        ] {
-            if value != 0 {
-                let _ = write!(reply, "{separator}{key}={value}");
-                separator = ",";
+        if let Some(reply) = graphics_reply(cmd, result) {
+            if self.graphics.pending.is_empty() {
+                self.queue_reply(&reply);
+            } else {
+                self.graphics.pending.push_back(Pending::Reply(reply));
             }
         }
-        let _ = match result {
-            Ok(()) => write!(reply, ";OK\x1b\\"),
-            Err(e) => write!(reply, ";{}:{}\x1b\\", e.code, e.message),
-        };
-        self.send_to_shell(&reply);
     }
+
+    /// Replies to a command whose turn it is.
+    fn send_graphics_reply(&mut self, cmd: &GraphicsCommand, result: Result<(), GraphicsError>) {
+        if let Some(reply) = graphics_reply(cmd, result) {
+            self.queue_reply(&reply);
+        }
+    }
+
+    /// Replies to a feature query. `features` was checked to hold nothing but known keys with
+    /// numbers or single letters.
+    fn reply_features(&mut self, cmd: &GraphicsCommand, features: &str) {
+        if cmd.image_id == 0 || cmd.quiet_level() >= 1 {
+            return;
+        }
+        let separator = if features.is_empty() { "" } else { "," };
+        let reply = format!("\x1b_Gi={}{separator}{features};OK\x1b\\", cmd.image_id).into_bytes();
+        if self.graphics.pending.is_empty() {
+            self.queue_reply(&reply);
+        } else {
+            self.graphics.pending.push_back(Pending::Reply(reply));
+        }
+    }
+}
+
+/// The reply to a command, unless it is not wanted. Replies contain only numbers and fixed text:
+/// nothing received is ever echoed back.
+fn graphics_reply(cmd: &GraphicsCommand, result: Result<(), GraphicsError>) -> Option<Vec<u8>> {
+    if cmd.image_id == 0 && cmd.image_number == 0 {
+        return None;
+    }
+    let silenced_from = if result.is_ok() { 1 } else { 2 };
+    if cmd.quiet_level() >= silenced_from {
+        return None;
+    }
+    let mut reply = Vec::with_capacity(64);
+    let mut separator = "\x1b_G";
+    for (key, value) in [
+        ('i', cmd.image_id),
+        ('I', cmd.image_number),
+        ('p', cmd.placement_id),
+    ] {
+        if value != 0 {
+            let _ = write!(reply, "{separator}{key}={value}");
+            separator = ",";
+        }
+    }
+    let _ = match result {
+        Ok(()) => write!(reply, ";OK\x1b\\"),
+        Err(e) => write!(reply, ";{}:{}\x1b\\", e.code, e.message),
+    };
+    Some(reply)
+}
+
+/// Evicts images until all of them together fit in `limit` bytes. Images that are not displayed go
+/// first, then those on hidden screens, then the rest; oldest first within each group. `terminals`
+/// says for each terminal whether it is visible. Returns whether any image was evicted.
+pub fn enforce_total_limit(terminals: &mut [(&mut Terminal, bool)], limit: usize) -> bool {
+    let mut excess = live_image_bytes().saturating_sub(limit);
+    let mut evicted = false;
+    while excess > 0 {
+        let mut first: Option<((bool, bool, u64), usize, bool)> = None;
+        for (index, (terminal, visible)) in terminals.iter().enumerate() {
+            for alt in [false, true] {
+                let grid = if alt { &terminal.alt_grid } else { &terminal.grid };
+                let candidate = grid.graphics.as_ref().and_then(|g| g.eviction_candidate(None));
+                if let Some((placed, key)) = candidate {
+                    let shown = placed && *visible && alt == terminal.is_alt_screen;
+                    let order = (placed, shown, key);
+                    if first.is_none_or(|(best, ..)| order < best) {
+                        first = Some((order, index, alt));
+                    }
+                }
+            }
+        }
+        let Some(((.., key), index, alt)) = first else {
+            break;
+        };
+        let terminal = &mut terminals[index].0;
+        let grid = if alt { &mut terminal.alt_grid } else { &mut terminal.grid };
+        grid.update_graphics(|store| {
+            let before = store.total_bytes();
+            let damage = store.remove_image(key);
+            excess = excess.saturating_sub(before - store.total_bytes());
+            damage
+        });
+        evicted = true;
+    }
+    evicted
 }
 
 /// Moves the cursor past an image placed at it: to the cell after the image on its last row,

@@ -9,6 +9,36 @@ const BAD_PNG: GraphicsError = GraphicsError::new("EBADPNG", "invalid PNG data")
 const BAD_ZLIB: GraphicsError = GraphicsError::invalid("invalid zlib data");
 const NO_DATA: GraphicsError = GraphicsError::new("ENODATA", "insufficient image data");
 
+/// A complete payload that has not been decoded yet.
+pub struct EncodedImage {
+    pub format: PixelFormat,
+    pub zlib: bool,
+    /// Size given by the client, only used by the raw formats.
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl EncodedImage {
+    /// Size of the image, if it can be told without decoding.
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        if self.format != PixelFormat::Png {
+            return Some((self.width, self.height));
+        }
+        let header = self.data.first_chunk::<24>().filter(|_| !self.zlib)?;
+        let (signature, size) = header.split_at(16);
+        if signature != b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR" {
+            return None;
+        }
+        let number = |bytes: &[u8]| bytes.iter().fold(0, |n, &b| n << 8 | u32::from(b));
+        Some((number(&size[..4]), number(&size[4..])))
+    }
+
+    pub fn decode(&self) -> Result<ImageData, GraphicsError> {
+        decode_image(self.format, self.zlib, self.width, self.height, &self.data)
+    }
+}
+
 /// Decodes a complete payload. `width`/`height` are only used by the raw formats.
 pub fn decode_image(
     format: PixelFormat,
@@ -53,7 +83,7 @@ fn pack_opaque(r: u8, g: u8, b: u8) -> u32 {
 }
 
 #[inline(always)]
-fn premultiply(r: u8, g: u8, b: u8, a: u8) -> u32 {
+pub(super) fn premultiply(r: u8, g: u8, b: u8, a: u8) -> u32 {
     let scale = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
     u32::from_be_bytes([a, scale(r), scale(g), scale(b)])
 }
@@ -199,6 +229,17 @@ mod tests {
             let image = png(&png_bytes(color, depth, 2, 1, data)).unwrap();
             assert_eq!(&image.pixels[..], &expected, "{color:?} {depth:?}");
         }
+    }
+
+    #[test]
+    fn dimensions_come_from_the_header() {
+        let data = png_bytes(png::ColorType::Grayscale, png::BitDepth::Eight, 300, 2, &[0; 600]);
+        let image = |format, zlib, data| EncodedImage { format, zlib, width: 7, height: 8, data };
+        assert_eq!(image(PixelFormat::Png, false, data.clone()).dimensions(), Some((300, 2)));
+        assert_eq!(image(PixelFormat::Png, true, data.clone()).dimensions(), None);
+        assert_eq!(image(PixelFormat::Png, false, data[..20].to_vec()).dimensions(), None);
+        assert_eq!(image(PixelFormat::Png, false, vec![0; 100]).dimensions(), None);
+        assert_eq!(image(PixelFormat::Rgb, false, Vec::new()).dimensions(), Some((7, 8)));
     }
 
     #[test]

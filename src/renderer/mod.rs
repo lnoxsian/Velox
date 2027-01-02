@@ -950,6 +950,20 @@ impl CpuRenderer {
     }
 
     /// Full memory cleanup: compacts glyph atlas, unloads fallback fonts, and shrinks scratch buffers.
+    /// Takes over images scaled in the background, scheduling a full repaint if there are any.
+    pub fn poll_scaled_images(&mut self) -> bool {
+        let any = self.image_cache.poll();
+        if any {
+            self.damage.mark_all();
+        }
+        any
+    }
+
+    /// Whether images are still being scaled, and shown in lower quality until then.
+    pub fn is_scaling_images(&self) -> bool {
+        self.image_cache.is_scaling()
+    }
+
     pub fn release_memory(&mut self) {
         self.glyph_cache.release_memory();
         self.tab_glyph_cache.release_tab_memory();

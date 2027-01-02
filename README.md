@@ -46,7 +46,7 @@
 | **Infinite Scrollback & Memory Control** | Fast chunked scrollback history with disk paging, bounded RAM usage, and automatic idle memory trimming (PTY inactivity allocator cleanup). | [`src/screen/scrollback.rs`](src/screen/scrollback.rs) & [`src/memory.rs`](src/memory.rs) |
 | **Synthetic Italics & Typography** | Dynamic synthetic italic outline shearing fallback when native italic faces are missing, system font fallbacks via `fontdb`, Nerd Fonts, Powerline prompt glyphs, and PNG color emojis. | [`src/font/`](src/font/) |
 | **Rich Text Styling & Underlines** | Single, double, curly, dotted, and dashed underlines with SGR underline color customization, strikethrough, dimming, and bold-as-bright remapping. | [`src/renderer/software/decorations.rs`](src/renderer/software/decorations.rs) |
-| **CSI / OSC VT Protocols** | Modern xterm/VT220 compliance: 256-color palette (OSC 4/104) & 24-bit TrueColor, dynamic theme colors (OSC 10/11/12), origin mode (`DECOM`), auto-wrap (`DECAWM`), insert mode (`IRM`), application keypad (`DECKPAM`), mode queries (`DECRQM`/`DECRPM`), save/restore DEC modes, custom tab stops (HTS/TBC/CBT), mouse tracking (X10, button/drag, SGR 1006, UTF-8 1005, SGR pixel 1016), Kitty keyboard protocol, Kitty graphics protocol (still images: PNG/RGB/RGBA, direct transfer), OSC-7/8/52/133/777, and clean alternate screen isolation. | [`src/ansi/`](src/ansi/) & [`src/terminal/`](src/terminal/) |
+| **CSI / OSC VT Protocols** | Modern xterm/VT220 compliance: 256-color palette (OSC 4/104) & 24-bit TrueColor, dynamic theme colors (OSC 10/11/12), origin mode (`DECOM`), auto-wrap (`DECAWM`), insert mode (`IRM`), application keypad (`DECKPAM`), mode queries (`DECRQM`/`DECRPM`), save/restore DEC modes, custom tab stops (HTS/TBC/CBT), mouse tracking (X10, button/drag, SGR 1006, UTF-8 1005, SGR pixel 1016), Kitty keyboard protocol, Kitty graphics protocol (images and animation: PNG/RGB/RGBA, direct transfer), OSC-7/8/52/133/777, and clean alternate screen isolation. | [`src/ansi/`](src/ansi/) & [`src/terminal/`](src/terminal/) |
 | **Visual Customizations** | Window background opacity / transparency, unfocused window dimming (`window_dim`), customizable cursor colors / text colors, and theme presets. | [`src/config/`](src/config/) & [`assets/velox_terminal_themes/`](assets/velox_terminal_themes/) |
 | **Wayland & X11 Native** | Linux windowing via Winit with HiDPI support and bundled multi-resolution application icons. | [`src/app/`](src/app/) |
 
@@ -166,6 +166,11 @@ scroll_on_output = true
 scroll_on_keystroke = true
 opacity = 1.0                 # 0.0 (transparent) to 1.0 (opaque)
 window_dim = 0.0              # 0.0 (normal) to 1.0 (fully dimmed when unfocused)
+
+[graphics]
+enabled = true                # Show images sent with the Kitty graphics protocol
+memory_limit_mb = 128         # Memory for images per screen (1 to 2048)
+total_memory_limit_mb = 256   # Memory for images across all tabs and windows (1 to 2048)
 
 [window.decorations]
 theme = "auto"              # "auto" (detects desktop GTK theme), "terminal" (seamless terminal match), "dark", or "light"

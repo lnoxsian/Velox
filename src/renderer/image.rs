@@ -4,9 +4,10 @@
 //! framebuffer scrolling and smooth scrolling therefore treat image pixels exactly like text.
 
 use super::framebuffer::Framebuffer;
-use crate::graphics::ImageData;
 use crate::graphics::scale::scale_image;
 use crate::graphics::store::{Placement, SourceRect};
+use crate::graphics::worker::{self, Task};
+use crate::graphics::{ImageData, source_over as blend};
 use crate::screen::grid::Grid;
 use smallvec::SmallVec;
 use std::ops::Range;
@@ -16,6 +17,10 @@ use std::sync::{Arc, Weak};
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Scaled copies above this many pixels are sampled while drawing instead of being cached.
 const MAX_CACHED_PIXELS: u64 = 8 * 1024 * 1024;
+/// Animation frames needing more work than this are sampled, as every frame is scaled anew.
+const MAX_ANIMATED_PIXELS: u64 = 4 * 1024 * 1024;
+/// Background scaling jobs kept; more only pile up while a window is being resized.
+const MAX_PENDING: usize = 8;
 /// Images below this z-index are drawn underneath non-default cell backgrounds.
 const BELOW_BACKGROUND_Z: i32 = i32::MIN / 2;
 
@@ -52,44 +57,116 @@ struct ScaledImage {
     pixels: Arc<[u32]>,
 }
 
-/// Least-recently-used cache of scaled images.
+struct PendingScale {
+    key: ScaleKey,
+    source: Weak<ImageData>,
+    task: Task<Arc<[u32]>>,
+}
+
+/// Least-recently-used cache of scaled images. Large ones are scaled in the background.
 #[derive(Default)]
 pub struct ScaledImageCache {
     /// Least recently used first.
     entries: Vec<ScaledImage>,
+    pending: Vec<PendingScale>,
+    /// Recently evicted for lack of space. These are not scaled in the background again: its
+    /// completion repaints the window, so images that do not all fit would do so endlessly.
+    evicted: Vec<ScaleKey>,
 }
 
 impl ScaledImageCache {
     pub fn clear(&mut self) {
-        self.entries = Vec::new();
+        *self = Self::default();
+    }
+
+    /// Takes over images scaled in the background. Returns whether there are any, in which case
+    /// everything has to be repainted.
+    pub fn poll(&mut self) -> bool {
+        let mut done = Vec::new();
+        self.pending.retain(|p| match p.task.try_take() {
+            Some(pixels) => {
+                done.push((p.key, p.source.clone(), pixels));
+                false
+            }
+            None => true,
+        });
+        let any = !done.is_empty();
+        for (key, source, pixels) in done {
+            self.insert(key, source, pixels);
+        }
+        any
+    }
+
+    pub fn is_scaling(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     /// Drops scaled copies of images that no longer exist.
     fn drop_freed(&mut self) {
+        self.pending.retain(|p| p.source.strong_count() > 0);
         self.entries.retain(|e| e.source.strong_count() > 0);
-        if self.entries.is_empty() {
-            self.clear();
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries = Vec::new();
         }
     }
 
-    fn get(&mut self, image: &Arc<ImageData>, src: SourceRect, width: u32, height: u32) -> Arc<[u32]> {
+    /// The scaled image, or `None` if it has to be sampled, for good or until [`Self::poll`].
+    fn get(
+        &mut self,
+        image: &Arc<ImageData>,
+        src: SourceRect,
+        width: u32,
+        height: u32,
+        animated: bool,
+    ) -> Option<Arc<[u32]>> {
         let key = ScaleKey { image: image.uid, src, width, height };
         if let Some(i) = self.entries.iter().rposition(|e| e.key == key) {
             self.entries[i..].rotate_left(1);
-            return Arc::clone(&self.entries[self.entries.len() - 1].pixels);
+            return Some(Arc::clone(&self.entries[self.entries.len() - 1].pixels));
+        }
+        let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
+        let work = area(src.w, src.h) + area(width, height);
+        if area(width, height) > MAX_CACHED_PIXELS || animated && work > MAX_ANIMATED_PIXELS {
+            return None;
+        }
+        let source = Arc::downgrade(image);
+        if !animated
+            && worker::is_worthwhile(work)
+            && !self.evicted.contains(&key)
+        {
+            if self.pending.iter().any(|p| p.key == key) {
+                return None;
+            }
+            let bytes = area(width, height) as usize * size_of::<u32>();
+            let image = Arc::clone(image);
+            let task = Task::new(bytes, move || scale_image(&image, src, width, height).into());
+            if task.is_queued() {
+                if self.pending.len() >= MAX_PENDING {
+                    self.pending.remove(0);
+                }
+                self.pending.push(PendingScale { key, source, task });
+                return None;
+            }
         }
         let pixels: Arc<[u32]> = scale_image(image, src, width, height).into();
+        self.insert(key, source, Arc::clone(&pixels));
+        Some(pixels)
+    }
+
+    fn insert(&mut self, key: ScaleKey, source: Weak<ImageData>, pixels: Arc<[u32]>) {
         let mut bytes = size_of_val(&*pixels)
             + self.entries.iter().map(|e| size_of_val(&*e.pixels)).sum::<usize>();
         while bytes > MAX_CACHE_BYTES && !self.entries.is_empty() {
-            bytes -= size_of_val(&*self.entries.remove(0).pixels);
+            let entry = self.entries.remove(0);
+            bytes -= size_of_val(&*entry.pixels);
+            if !self.evicted.contains(&entry.key) {
+                if self.evicted.len() >= 64 {
+                    self.evicted.remove(0);
+                }
+                self.evicted.push(entry.key);
+            }
         }
-        self.entries.push(ScaledImage {
-            key,
-            source: Arc::downgrade(image),
-            pixels: Arc::clone(&pixels),
-        });
-        pixels
+        self.entries.push(ScaledImage { key, source, pixels });
     }
 }
 
@@ -97,7 +174,7 @@ enum Pixels {
     /// Shown at its natural size, straight from the image.
     Native(Arc<ImageData>, SourceRect),
     Scaled(Arc<[u32]>),
-    /// Too large to cache: nearest-neighbour sampling of the visible part only.
+    /// Too large to cache, or not scaled yet: nearest-neighbour sampling of the visible part only.
     Sampled(Arc<ImageData>, SourceRect),
 }
 
@@ -149,9 +226,11 @@ impl PaneImages {
                 let y_of = |row: i64| view.y + (row - view.first_row) * i64::from(view.cell_h);
                 let clip = y_of(rows.start).max(i64::from(view.clip.start))
                     ..y_of(rows.end).min(i64::from(view.clip.end));
-                if !clip.is_empty() {
+                if !clip.is_empty()
+                    && let Some((frame, animated)) = store.displayed_frame(placement.image_key)
+                {
                     let top = y_of(store.top_row(placement));
-                    images.extend(VisibleImage::new(placement, cache, &view, top, clip));
+                    images.extend(VisibleImage::new(placement, frame, animated, cache, &view, top, clip));
                 }
             }
         }
@@ -176,6 +255,8 @@ impl PaneImages {
 impl VisibleImage {
     fn new(
         placement: &Placement,
+        image: &Arc<ImageData>,
+        animated: bool,
         cache: &mut ScaledImageCache,
         view: &PaneView,
         top: i64,
@@ -202,11 +283,10 @@ impl VisibleImage {
             return None;
         }
 
-        let image = &placement.image;
         let pixels = if (width, height) == (g.src.w, g.src.h) {
             Pixels::Native(Arc::clone(image), g.src)
-        } else if u64::from(width) * u64::from(height) <= MAX_CACHED_PIXELS {
-            Pixels::Scaled(cache.get(image, g.src, width, height))
+        } else if let Some(pixels) = cache.get(image, g.src, width, height, animated) {
+            Pixels::Scaled(pixels)
         } else {
             Pixels::Sampled(Arc::clone(image), g.src)
         };
@@ -283,17 +363,6 @@ fn attenuate(pixel: u32, brightness: u32) -> u32 {
     (pixel & 0xFF00_0000) | rb | g
 }
 
-/// Premultiplied source-over, two channels at a time.
-#[inline(always)]
-fn blend(dst: u32, src: u32) -> u32 {
-    let inverse = 255 - (src >> 24);
-    let scale = |channels: u32| {
-        let t = channels * inverse + 0x0080_0080;
-        ((t + ((t >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
-    };
-    src + (scale(dst & 0x00FF_00FF) | (scale((dst >> 8) & 0x00FF_00FF) << 8))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,23 +387,30 @@ mod tests {
         assert_eq!(attenuate(0xFFFFFFFF, 0), 0xFF000000);
     }
 
+    fn image_of(size: u32) -> Arc<ImageData> {
+        Arc::new(ImageData::new(size, size, vec![0xFF00FF00; (size * size) as usize]))
+    }
+
     #[test]
     fn cache_is_bounded_and_drops_freed_images() {
         let mut cache = ScaledImageCache::default();
         let src = SourceRect { x: 0, y: 0, w: 1, h: 1 };
         let image = Arc::new(ImageData::new(1, 1, vec![0xFF00FF00]));
         for i in 0..6 {
-            cache.get(&image, src, 2000 + i, 2000); // ~16 MB each
+            cache.get(&image, src, 2000 + i, 2000, false); // ~16 MB each
             let bytes: usize = cache.entries.iter().map(|e| size_of_val(&*e.pixels)).sum();
             assert!(bytes <= MAX_CACHE_BYTES);
         }
         let other = Arc::new(ImageData::new(1, 1, vec![0xFF00FF00]));
-        cache.get(&other, src, 2, 2);
+        cache.get(&other, src, 2, 2, false);
         drop(image);
         cache.drop_freed();
         assert_eq!(cache.entries.len(), 1);
         drop(other);
         cache.drop_freed();
         assert!(cache.entries.is_empty());
+        let still = cache.get(&image_of(2000), src, 2000, 2000, false);
+        let animated = cache.get(&image_of(2000), src, 2100, 2100, true);
+        assert!(still.is_some() && animated.is_none(), "large animation frames are sampled");
     }
 }

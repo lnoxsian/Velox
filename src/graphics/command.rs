@@ -10,8 +10,12 @@ pub enum Action {
     Query,
     Display,
     Delete,
-    /// Animation frames, animation control and frame composition.
-    Animation,
+    /// `a=f`: transmits the data of an animation frame.
+    Frame,
+    /// `a=a`: controls an animation.
+    Control,
+    /// `a=c`: draws part of one frame onto another.
+    Compose,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,7 +26,8 @@ pub enum PixelFormat {
     Png,
 }
 
-/// Parsed control data. Numeric keys default to 0, which the protocol defines as "unspecified".
+/// Parsed control data. Keys are named after their use in transmitting and displaying images;
+/// the animation actions give several of them another meaning. Numeric keys default to 0, which the protocol defines as "unspecified".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GraphicsCommand {
     /// `a`; `None` when the key is absent, as in continuation chunks.
@@ -97,9 +102,11 @@ impl GraphicsCommand {
         self.quiet.unwrap_or(0)
     }
 
-    /// True for a chunk that continues `first`: it has no action and describes no new image.
+    /// True for a chunk that continues `first`: it describes no new image and has no action, save
+    /// for `a=f` which is repeated on every chunk of a frame.
     pub fn continues(&self, first: &Self) -> bool {
-        self.action.is_none()
+        (self.action.is_none()
+            || self.action == Some(Action::Frame) && self.action == first.action)
             && self.format.is_none()
             && self.data_width == 0
             && self.data_height == 0
@@ -115,7 +122,9 @@ impl GraphicsCommand {
                     b"q" => Action::Query,
                     b"p" => Action::Display,
                     b"d" => Action::Delete,
-                    b"f" | b"a" | b"c" => Action::Animation,
+                    b"f" => Action::Frame,
+                    b"a" => Action::Control,
+                    b"c" => Action::Compose,
                     _ => return Err(GraphicsError::invalid("unknown action")),
                 });
             }
@@ -162,6 +171,52 @@ impl GraphicsCommand {
     }
 }
 
+/// Answers a feature query (`a=q` with `e=<action>`): `e` and those of the given keys that are
+/// supported for that action, as `key=value` pairs. `None` if it is not a feature query, and an
+/// empty string if the action is not supported.
+pub fn supported_features(control: &[u8]) -> Option<String> {
+    let pairs = || {
+        control.split(|&b| b == b',').filter_map(|pair| match pair {
+            [key, b'=', value @ ..] => Some((*key, value)),
+            _ => None,
+        })
+    };
+    if !pairs().any(|pair| pair == (b'a', b"q")) {
+        return None;
+    }
+    let (_, action) = pairs().find(|(key, _)| *key == b'e')?;
+    const TRANSMIT: &str = "ftosv";
+    const DISPLAY: &str = "xywhXYcrCzp";
+    let keys = match action {
+        b"t" | b"q" => [TRANSMIT, ""],
+        b"T" => [TRANSMIT, DISPLAY],
+        b"p" => ["", DISPLAY],
+        b"f" => [TRANSMIT, "xycrzXY"],
+        b"a" => ["", "srzcv"],
+        b"c" => ["", "crxywhXYC"],
+        b"d" => ["", "dxyzp"],
+        _ => return Some(String::new()),
+    };
+    let mut reply = format!("e={}", char::from(action[0]));
+    for (key, value) in pairs() {
+        let known = match (key, value) {
+            (b't', _) | (b'f', b"32") => false,
+            (b'X', _) if action == b"f" => value == b"1",
+            (b'C', _) => value == b"1",
+            (b's', _) if action == b"a" => matches!(value, b"1" | b"2" | b"3"),
+            (b'd', [selector]) => b"acfnipqrxyz".contains(&selector.to_ascii_lowercase()),
+            (b'f' | b'o', _) => GraphicsCommand::default().set(key, value).is_ok(),
+            (b'z', _) => parse_number::<i32>(value).is_ok_and(|n| n != 0),
+            _ => parse_number::<u32>(value).is_ok_and(|n| n != 0),
+        };
+        // Everything that gets here is a short number or a single letter.
+        if known && value.len() <= 11 && keys.iter().any(|k| k.contains(char::from(key))) {
+            reply.push_str(&format!(",{}={}", char::from(key), String::from_utf8_lossy(value)));
+        }
+    }
+    Some(reply)
+}
+
 fn parse_number<T: std::str::FromStr>(value: &[u8]) -> Result<T, GraphicsError> {
     std::str::from_utf8(value)
         .ok()
@@ -184,6 +239,31 @@ mod tests {
         assert!(cmd.keep_cursor && cmd.more);
         assert_eq!(cmd.quiet_level(), 2);
         assert_eq!(GraphicsCommand::parse(b"").unwrap(), GraphicsCommand::default());
+    }
+
+    #[test]
+    fn frame_chunks_repeat_the_action() {
+        let parse = |s: &[u8]| GraphicsCommand::parse(s).unwrap();
+        let (frame, image) = (parse(b"a=f,i=3,f=100,m=1"), parse(b"a=t,i=3,f=100,m=1"));
+        for chunk in [&b"a=f,m=1"[..], b"a=f,i=3,m=0", b"m=0"] {
+            assert!(parse(chunk).continues(&frame));
+        }
+        assert!(!parse(b"a=f,i=4,m=0").continues(&frame));
+        assert!(!parse(b"a=f,i=3,f=100").continues(&frame));
+        assert!(!parse(b"a=f,m=0").continues(&image));
+    }
+
+    #[test]
+    fn feature_queries_list_supported_keys_only() {
+        let query = |s: &[u8]| supported_features(s);
+        assert_eq!(query(b"a=q,i=31,s=1,v=1"), None);
+        assert_eq!(query(b"a=t,i=31,e=f"), None);
+        assert_eq!(query(b"a=q,i=31,e=T,U=1,C=1").as_deref(), Some("e=T,C=1"));
+        assert_eq!(query(b"a=q,i=31,e=f,r=1,X=1").as_deref(), Some("e=f,r=1,X=1"));
+        assert_eq!(query(b"a=q,i=31,e=f,t=f,f=100,X=2,z=-4").as_deref(), Some("e=f,f=100,z=-4"));
+        assert_eq!(query(b"a=q,i=31,e=r").as_deref(), Some(""));
+        assert_eq!(query(b"a=q,e=d,d=\x07,x=\x1b[c,p=3").as_deref(), Some("e=d,p=3"));
+        assert_eq!(query(b"a=q,e=").as_deref(), Some(""));
     }
 
     #[test]

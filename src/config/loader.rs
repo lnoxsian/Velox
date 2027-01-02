@@ -247,6 +247,18 @@ pub fn load_from_str(contents: &str) -> (Config, Vec<ConfigDiagnostic>) {
                 }),
             }
         }
+        // [graphics]
+        if let Some(graphics_val) = table.get("graphics") {
+            match graphics_val.clone().try_into::<super::config::GraphicsConfig>() {
+                Ok(gc) => cfg.graphics = gc,
+                Err(e) => diagnostics.push(ConfigDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    message: format!("Failed to parse [graphics] section: {e}"),
+                    line: None,
+                    col: None,
+                }),
+            }
+        }
         // [colors]
         if let Some(col_val) = table.get("colors") {
             match col_val.clone().try_into::<super::config::ConfigColors>() {
@@ -408,6 +420,23 @@ pub fn save(config: &Config) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_graphics_section_limits() {
+        const MB: usize = 1024 * 1024;
+        let limits = |toml: &str| {
+            let (config, _) = load_from_str(toml);
+            let g = config.graphics;
+            (g.enabled(), g.screen_limit_bytes() / MB, g.total_limit_bytes() / MB)
+        };
+        assert_eq!(limits(""), (true, 128, 256));
+        assert_eq!(limits("[graphics]\nenabled = false"), (false, 128, 256));
+        assert_eq!(limits("[graphics]\nmemory_limit_mb = 0"), (true, 1, 256));
+        assert_eq!(limits("[graphics]\ntotal_memory_limit_mb = 64"), (true, 64, 64));
+        assert_eq!(limits("[graphics]\nmemory_limit_mb = 4000000000"), (true, 256, 256));
+        // A broken section elsewhere does not lose this one.
+        assert_eq!(limits("[graphics]\nenabled = false\n[font]\nfont_size = []"), (false, 128, 256));
+    }
 
     #[test]
     fn test_read_config_rejects_oversized_file() {

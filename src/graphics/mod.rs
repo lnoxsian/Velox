@@ -1,24 +1,29 @@
-//! Kitty graphics protocol: command parsing, payload decoding, image storage and scaling.
+//! Kitty graphics protocol: command parsing, decoding, image storage, animation and scaling.
 //!
 //! This module knows nothing about the parser, grid or renderer. `terminal::graphics` drives it
 //! from incoming APC strings and `renderer::image` draws the placements it stores.
 
+mod animation;
 pub mod base64;
 pub mod command;
 pub mod decode;
 pub mod scale;
 pub mod store;
+pub mod worker;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Maximum width or height of a transmitted image in pixels.
 pub const MAX_IMAGE_DIMENSION: u32 = 10_000;
 /// Maximum size of a single image once decoded to 32-bit pixels.
 pub const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
-/// Maximum decoded image bytes retained per screen.
-pub const MAX_STORE_BYTES: usize = 128 * 1024 * 1024;
+/// Default limits on decoded images, per screen and across all of them.
+pub const DEFAULT_SCREEN_LIMIT_MB: u32 = 128;
+pub const DEFAULT_TOTAL_LIMIT_MB: u32 = 256;
 /// Maximum number of images retained per screen.
 pub const MAX_IMAGES: usize = 4096;
+/// Maximum number of frames in one animation.
+pub const MAX_FRAMES: usize = 4096;
 /// Maximum number of on-screen and scrollback placements per screen.
 pub const MAX_PLACEMENTS: usize = 4096;
 /// Maximum number of columns or rows one placement may cover.
@@ -41,6 +46,13 @@ impl GraphicsError {
     }
 }
 
+static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes held by every decoded image in the process.
+pub fn live_image_bytes() -> usize {
+    LIVE_BYTES.load(Ordering::Relaxed)
+}
+
 /// Decoded, immutable image: tightly packed premultiplied `0xAARRGGBB` pixels.
 #[derive(Debug)]
 pub struct ImageData {
@@ -57,6 +69,7 @@ impl ImageData {
     pub fn new(width: u32, height: u32, pixels: Vec<u32>) -> Self {
         static NEXT_UID: AtomicU64 = AtomicU64::new(1);
         debug_assert_eq!(pixels.len(), width as usize * height as usize);
+        LIVE_BYTES.fetch_add(size_of_val(&*pixels), Ordering::Relaxed);
         Self {
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
             width,
@@ -67,8 +80,25 @@ impl ImageData {
     }
 
     pub fn byte_len(&self) -> usize {
-        self.pixels.len() * std::mem::size_of::<u32>()
+        size_of_val(&*self.pixels)
     }
+}
+
+impl Drop for ImageData {
+    fn drop(&mut self) {
+        LIVE_BYTES.fetch_sub(self.byte_len(), Ordering::Relaxed);
+    }
+}
+
+/// Composites one premultiplied pixel over another, two channels at a time.
+#[inline(always)]
+pub(crate) fn source_over(dst: u32, src: u32) -> u32 {
+    let inverse = 255 - (src >> 24);
+    let scale = |channels: u32| {
+        let t = channels * inverse + 0x0080_0080;
+        ((t + ((t >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
+    };
+    src + (scale(dst & 0x00FF_00FF) | (scale((dst >> 8) & 0x00FF_00FF) << 8))
 }
 
 /// Validates image dimensions before anything is allocated. Returns the pixel count.

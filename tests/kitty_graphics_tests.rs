@@ -1,40 +1,15 @@
 //! End-to-end tests of the Kitty graphics protocol: bytes in, replies, grid state and pixels out.
 #![allow(clippy::single_range_in_vec_init)]
 
-use velox::app::split::PaneRect;
-use velox::clipboard::clipboard::base64_encode;
-use velox::graphics::{MAX_PLACEMENTS, MAX_STORE_BYTES};
-use velox::renderer::{CpuPaneRenderData, CpuRenderer};
-use velox::screen::cursor::CursorShape;
+mod kitty_support;
+
+use kitty_support::*;
+use std::time::{Duration, Instant};
+use velox::graphics::{MAX_PLACEMENTS, worker};
 use velox::terminal::terminal::Terminal;
-use velox::theme::theme::Theme;
 
-const CELL_W: u32 = 10;
-const CELL_H: u32 = 20;
-
-fn terminal(cols: usize, rows: usize) -> Terminal {
-    let mut term = Terminal::new(cols, rows);
-    term.set_cell_dimensions(CELL_W, CELL_H);
-    term
-}
-
-fn command(control: &str, data: &[u8]) -> Vec<u8> {
-    format!("\x1b_G{control};{}\x1b\\", base64_encode(data)).into_bytes()
-}
-
-fn rgba(w: u32, h: u32) -> Vec<u8> {
-    (0..w * h).flat_map(|i| [(i * 7) as u8, (i / w * 5) as u8, 200, 255]).collect()
-}
-
-/// Transmits and displays an image covering `cols` x `rows` cells.
-fn show(term: &mut Terminal, cols: u32, rows: u32, extra: &str) {
-    let (w, h) = (cols * CELL_W, rows * CELL_H);
-    term.feed(&command(&format!("a=T,f=32,s={w},v={h}{extra}"), &rgba(w, h)));
-}
-
-fn take_reply(term: &mut Terminal) -> String {
-    String::from_utf8(std::mem::take(&mut term.outgoing)).unwrap()
-}
+/// Default limit per screen.
+const SCREEN_LIMIT: usize = 128 * 1024 * 1024;
 
 /// Screen rows (relative to the active screen) of each placement.
 fn screen_rows(term: &Terminal) -> Vec<std::ops::Range<i64>> {
@@ -94,6 +69,7 @@ fn unsupported_features_are_refused_without_side_effects() {
         "a=T,i=1,I=2,f=24,s=1,v=1",
         "a=f,i=1",
         "a=a,i=1",
+        "a=c,i=1,r=1,c=2",
         "a=Z,i=1",
     ] {
         term.feed(&command(control, b"/etc/passwd"));
@@ -124,9 +100,8 @@ fn sequence_split_at_every_byte_gives_the_same_result() {
         term.feed(&seq[..split]);
         term.feed(&seq[split..]);
         assert_eq!(take_reply(&mut term), "\x1b_Gi=4;OK\x1b\\", "split {split}");
-        let store = term.grid.graphics.as_ref().unwrap();
         let expected = [0xFF010203, 0xFF040506, 0xFF070809, 0xFF0A0B0C];
-        assert_eq!(&store.placements()[0].image.pixels[..], &expected);
+        assert_eq!(&shown_pixels(&term, 4)[..], &expected);
         assert_eq!(row_text(&term, 0), " ok");
     }
 }
@@ -179,17 +154,10 @@ fn quotas_hold_under_repeated_transmission() {
     for id in 1..=6 {
         term.feed(&command(&format!("a=T,i={id},f=32,s=4000,v=4000,o=z,C=1"), &big));
         let store = term.grid.graphics.as_ref().unwrap();
-        assert!(store.total_bytes() <= MAX_STORE_BYTES);
+        assert!(store.total_bytes() <= SCREEN_LIMIT);
     }
     term.feed(b"\x1bc");
     assert!(term.grid.graphics.is_none());
-}
-
-fn flate_zeros(len: usize) -> Vec<u8> {
-    use std::io::Write;
-    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-    e.write_all(&vec![0; len]).unwrap();
-    e.finish().unwrap()
 }
 
 // ── Cursor movement, scrolling and erasing ──────────────────────────────────
@@ -371,87 +339,6 @@ fn image_keeps_its_place_between_lines_through_resizes() {
 
 // ── Rendering ───────────────────────────────────────────────────────────────
 
-const VIEW: (u32, u32) = (420, 300);
-
-struct Screen {
-    renderer: CpuRenderer,
-    theme: Theme,
-    cell: (u32, u32),
-    opacity: f32,
-    focused: bool,
-    smooth_px: i32,
-}
-
-impl Screen {
-    fn new(opacity: f32) -> (Self, Terminal) {
-        let theme = Theme::default();
-        let renderer =
-            CpuRenderer::new("monospace", 14.0, 1.0, &theme, VIEW.0, VIEW.1, true, opacity);
-        let cell = (renderer.glyph_cache.cell_width, renderer.glyph_cache.cell_height);
-        let mut term = Terminal::new((VIEW.0 / cell.0) as usize, (VIEW.1 / cell.1) as usize);
-        term.set_cell_dimensions(cell.0, cell.1);
-        let screen = Self { renderer, theme, cell, opacity, focused: true, smooth_px: 0 };
-        (screen, term)
-    }
-
-    /// Draws into `renderer` and returns the resulting pixels.
-    fn draw(&self, renderer: &mut CpuRenderer, term: &Terminal) -> Vec<u32> {
-        let grid = term.active_grid();
-        let (cw, ch) = (self.cell.0 as f32, self.cell.1 as f32);
-        let pane = |id, x: f32, active| CpuPaneRenderData {
-            pane_id: id,
-            rect: PaneRect {
-                pane_id: id,
-                x,
-                y: 0.0,
-                width: grid.width as f32 * cw,
-                height: grid.height as f32 * ch,
-                padding_x: 0.0,
-                padding_y: 0.0,
-                cols: grid.width,
-                rows: grid.height,
-                cell_width: cw,
-                cell_height: ch,
-            },
-            cells: &grid.cells,
-            grid,
-            font_size: 14.0,
-            theme: &self.theme,
-            bold_is_bright: true,
-            cursor_visible: true,
-            cursor_shape: CursorShape::Beam,
-            display_cursor_x: grid.cursor.x.min(grid.width - 1),
-            is_active: active,
-        };
-        if self.smooth_px != 0 {
-            renderer.set_pane_smooth_scroll(1, grid.scroll_offset, self.smooth_px);
-        }
-        let panes = [pane(1, 0.0, true)];
-        let dim = 0.3;
-        renderer.render_splits(
-            &panes, &[], self.opacity, dim, self.focused, None, None, None, None,
-        );
-        renderer.framebuffer.pixels.clone()
-    }
-
-    /// Renders incrementally and checks the result against a renderer starting from nothing.
-    fn check(&mut self, term: &mut Terminal, step: &str) -> Vec<u32> {
-        let mut renderer = std::mem::replace(
-            &mut self.renderer,
-            CpuRenderer::new(
-                "monospace", 14.0, 1.0, &self.theme, VIEW.0, VIEW.1, true, self.opacity,
-            ),
-        );
-        let incremental = self.draw(&mut renderer, term);
-        let mut fresh = std::mem::replace(&mut self.renderer, renderer);
-        let full = self.draw(&mut fresh, term);
-        let wrong = incremental.iter().zip(&full).filter(|(a, b)| a != b).count();
-        assert_eq!(wrong, 0, "{wrong} stale pixels after: {step}");
-        term.active_grid_mut().clear_damage();
-        incremental
-    }
-}
-
 #[test]
 fn incremental_frames_match_full_redraws() {
     for (opacity, focused) in [(1.0, true), (0.8, true), (1.0, false)] {
@@ -543,84 +430,127 @@ fn huge_scaled_images_draw_and_stay_clipped() {
     screen.check(&mut term, "huge with cursor movement");
 }
 
-// ── Robustness ──────────────────────────────────────────────────────────────
+// ── Animation ───────────────────────────────────────────────────────────────
 
-/// Small deterministic generator (xorshift), so failures reproduce.
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % n
+/// Transmits a 2-cell image `i=1` and two more frames, each one of a single colour.
+fn animated(term: &mut Terminal, place: &str) {
+    let solid = |rgb: [u8; 3]| rgb.repeat(20 * 20);
+    term.feed(&command(&format!("a=T,i=1,q=2,f=24,s=20,v=20{place}"), &solid([255, 0, 0])));
+    for rgb in [[0, 255, 0], [0, 0, 255]] {
+        term.feed(&command("a=f,i=1,q=2,f=24,s=20,v=20,z=100", &solid(rgb)));
     }
 }
 
 #[test]
+fn animation_plays_and_repaints_only_its_rows() {
+    let (mut screen, mut term) = Screen::new(1.0);
+    term.feed(b"\x1b[3;1H");
+    animated(&mut term, ",C=1");
+    term.feed(b"\x1b[9;9H");
+    let red = screen.check(&mut term, "first frame");
+    let start = Instant::now();
+    assert_eq!(term.grid.tick_animations(start), (false, None), "not started yet");
+    term.feed(b"\x1b_Ga=a,i=1,s=3\x1b\\");
+    assert_eq!(take_reply(&mut term), "");
+
+    let pixel = (2 * screen.cell.1 * VIEW.0) as usize;
+    assert_eq!(red[pixel], 0xFFFF0000);
+    let later = |ms| Instant::now() + Duration::from_millis(ms);
+    let now = later(0);
+    let (changed, due) = term.grid.tick_animations(now);
+    assert!(changed && due.unwrap() <= now + Duration::from_millis(100));
+    assert!(!term.grid.damage.is_dirty(0) && term.grid.damage.is_dirty(2));
+    assert_eq!(screen.check(&mut term, "second frame")[pixel], 0xFF00FF00);
+    assert!(term.grid.tick_animations(now + Duration::from_millis(100)).0);
+    assert_eq!(screen.check(&mut term, "third frame")[pixel], 0xFF0000FF);
+
+    // Out of sight, in history or behind the alternate screen, it costs nothing.
+    term.feed(b"\x1b[?1049h");
+    assert_eq!(term.active_grid_mut().tick_animations(later(900)), (false, None));
+    term.feed(b"\x1b[?1049l\x1b[999H");
+    term.feed(&b"\n".repeat(30));
+    assert_eq!(term.grid.tick_animations(later(900)), (false, None));
+    term.grid.scroll_offset = term.grid.scrollback.len();
+    assert!(term.grid.tick_animations(later(900)).0);
+    screen.check(&mut term, "animated in history");
+}
+
+#[test]
+fn animation_commands_reply_like_kitty() {
+    let mut term = terminal(80, 24);
+    animated(&mut term, "");
+    for (control, expected) in [
+        ("a=f,i=1,f=24,s=1,v=1,r=2", "\x1b_Gi=1;OK\x1b\\"),
+        ("a=f,i=1,f=24,s=1,v=1,c=9", "\x1b_Gi=1;ENOENT:frame not found\x1b\\"),
+        ("a=f,i=7,f=24,s=1,v=1", "\x1b_Gi=7;ENOENT:image not found\x1b\\"),
+        ("a=c,i=1,r=1,c=2", "\x1b_Gi=1;OK\x1b\\"),
+        ("a=c,i=1,r=1,c=2,w=99", "\x1b_Gi=1;EINVAL:rectangle outside image\x1b\\"),
+        ("a=a,i=1,c=2", ""),
+        ("a=a,i=1,c=5", "\x1b_Gi=1;ENOENT:frame not found\x1b\\"),
+        ("a=a,i=1,c=5,q=2", ""),
+        ("a=d,d=f,i=1,r=3", ""),
+        ("a=q,i=1,e=f,r=1,X=1,t=f", "\x1b_Gi=1,e=f,r=1,X=1;OK\x1b\\"),
+        ("a=q,i=1,e=r", "\x1b_Gi=1;OK\x1b\\"),
+    ] {
+        term.feed(&command(control, &[1, 2, 3]));
+        assert_eq!(take_reply(&mut term), expected, "{control}");
+    }
+    let store = term.grid.graphics.as_ref().unwrap();
+    assert_eq!(store.frame_count(store.image_by_id(1).unwrap().key), 2);
+}
+
+#[test]
+fn chunked_frames_and_queries_during_an_upload() {
+    let mut term = terminal(80, 24);
+    term.feed(&command("a=t,i=1,f=24,s=2,v=1", &[0; 6]));
+    take_reply(&mut term);
+    term.feed(&command("a=f,i=1,f=24,s=2,v=1,m=1", &[1, 2, 3]));
+    term.feed(&command("a=q,i=9,e=f", &[]));
+    assert_eq!(take_reply(&mut term), "\x1b_Gi=9,e=f;OK\x1b\\");
+    term.feed(&command("a=f,m=0", &[4, 5, 6]));
+    assert_eq!(take_reply(&mut term), "\x1b_Gi=1;OK\x1b\\");
+    term.feed(b"\x1b_Ga=a,i=1,c=2\x1b\\");
+    assert_eq!(shown_pixels(&term, 1), [0xFF010203, 0xFF040506]);
+}
+
+// ── Settings ────────────────────────────────────────────────────────────────
+
+#[test]
+fn settings_apply_at_once() {
+    let mut config = velox::config::defaults::default_config();
+    config.graphics.enabled = Some(false);
+    let mut term = Terminal::with_config(80, 24, &config);
+    for control in ["a=q,i=5,f=24,s=1,v=1", "a=T,i=5,f=24,s=1,v=1", "a=q,i=5,e=T", "a=Z,i=1"] {
+        term.feed(&command(control, &[1, 2, 3]));
+    }
+    term.feed(b"x");
+    assert_eq!((take_reply(&mut term).as_str(), cursor(&term)), ("", (1, 0)));
+
+    config.graphics.enabled = None;
+    term.apply_graphics_config(&config.graphics);
+    for id in 1..=3 {
+        show(&mut term, 40, 20, &format!(",q=2,C=1,i={id}")); // 400x400, 640 KB
+    }
+    assert_eq!(image_count(&term), 3);
+    config.graphics.memory_limit_mb = Some(1);
+    term.grid.clear_damage();
+    term.apply_graphics_config(&config.graphics);
+    assert_eq!(image_count(&term), 1, "the newest one fits");
+    assert!(term.grid.damage.is_dirty(5));
+    term.feed(&command("a=T,i=9,f=32,s=600,v=600", &[0; 600 * 600 * 4]));
+    assert_eq!(take_reply(&mut term), "\x1b_Gi=9;EFBIG:image exceeds the memory limit\x1b\\");
+    assert_eq!(image_count(&term), 1);
+
+    config.graphics.enabled = Some(false);
+    term.grid.clear_damage();
+    term.apply_graphics_config(&config.graphics);
+    assert!(term.grid.graphics.is_none() && term.grid.damage.is_dirty(5));
+}
+
+// ── Robustness ──────────────────────────────────────────────────────────────
+
+#[test]
 fn random_commands_never_panic_or_leave_stale_pixels() {
-    let keys = b"aftosvmiIpqdxywhXYcrzCUPQ";
-    let values: [&str; 30] = [
-        "0", "1", "1", "2", "2", "3", "4", "7", "20", "24", "32", "100", "4096", "99999",
-        "4294967295", "-1", "-2147483648", "T", "T", "t", "p", "d", "q", "a", "A", "z", "c", "x",
-        "", "?",
-    ];
-    let run = |seed: u64| {
-        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let (mut screen, mut term) = Screen::new(1.0);
-        for step in 0..250 {
-            match rng.below(10) {
-                0..=3 => {
-                    let (w, h) = (1 + rng.below(90), 1 + rng.below(120));
-                    let mut control = format!(
-                        "a=T,f=32,s={w},v={h},i={},z={},C={}",
-                        rng.below(5),
-                        rng.below(3) as i64 - 1,
-                        rng.below(2)
-                    );
-                    if rng.below(2) == 0 {
-                        control += &format!(",c={},r={}", rng.below(12), rng.below(12));
-                    }
-                    term.feed(&command(&control, &rgba(w as u32, h as u32)));
-                }
-                4..=5 => {
-                    let mut control = String::new();
-                    for _ in 0..rng.below(8) {
-                        let key = keys[rng.below(keys.len() as u64) as usize] as char;
-                        let value = values[rng.below(values.len() as u64) as usize];
-                        control += &format!("{key}={value},");
-                    }
-                    let junk: Vec<u8> = (0..rng.below(40)).map(|i| i as u8).collect();
-                    let mut bytes = command(&control, &junk);
-                    if rng.below(4) == 0 {
-                        bytes.truncate(rng.below(bytes.len() as u64) as usize);
-                    }
-                    term.feed(&bytes);
-                }
-                6 => term.feed(b"\r\nsome text\r\n"),
-                7 => {
-                    let (a, b) = (1 + rng.below(9), 1 + rng.below(14));
-                    let n = 1 + rng.below(6);
-                    let op = b"STLMABJK"[rng.below(8) as usize] as char;
-                    term.feed(format!("\x1b[{a};{b}r\x1b[{b};{a}H\x1b[{n}{op}").as_bytes());
-                }
-                8 => {
-                    let name = ["\x1b[r", "\x1b[?1049h", "\x1b[?1049l", "\x1b[2J", "\x1bM"];
-                    term.feed(name[rng.below(5) as usize].as_bytes());
-                }
-                _ => {
-                    let (w, h) = (term.grid.width as u32, term.grid.height as u32);
-                    term.resize(1 + rng.below(50) as u32, 1 + rng.below(20) as u32);
-                    term.resize(w, h);
-                }
-            }
-            screen.check(&mut term, &format!("seed {seed} step {step}"));
-        }
-    };
-    // A few threads keep this quick without hogging the machine.
-    std::thread::scope(|scope| {
-        for first in 1..=4 {
-            scope.spawn(move || (first..=12).step_by(4).for_each(run));
-        }
-    });
+    random_commands(250);
+    assert!(!worker::has_ready(), "nothing runs in the background here");
 }

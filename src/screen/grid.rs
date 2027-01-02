@@ -486,9 +486,12 @@ impl Grid {
         if store.is_empty() {
             self.graphics = None;
         }
-        let Some(rows) = damage else {
-            return;
-        };
+        if let Some(rows) = damage {
+            self.mark_rows_dirty(rows);
+        }
+    }
+
+    fn mark_rows_dirty(&mut self, rows: std::ops::Range<i64>) {
         if self.scroll_offset > 0 {
             self.damage.mark_all();
             return;
@@ -499,6 +502,22 @@ impl Grid {
         for y in first..last {
             self.damage.mark_dirty(y as usize);
         }
+    }
+
+    /// Advances the animated images on display to `now`. Returns whether anything changed, and when
+    /// the next frame is due.
+    pub fn tick_animations(&mut self, now: std::time::Instant) -> (bool, Option<std::time::Instant>) {
+        let Some(graphics) = &mut self.graphics else {
+            return (false, None);
+        };
+        // One more row at the top is partly visible during smooth scrolling.
+        let first = self.scrollback.len() as i64 - self.scroll_offset as i64;
+        let tick = graphics.tick_animations(now, &(first - 1..first + self.height as i64));
+        let changed = !tick.damage.is_empty();
+        for rows in tick.damage {
+            self.mark_rows_dirty(rows);
+        }
+        (changed, tick.next)
     }
 
     /// Moves images along with the text of screen rows `top..=bottom`; positive `delta` is down.

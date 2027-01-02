@@ -1,5 +1,5 @@
 use crate::config::config::{
-    Config, ConfigColors, FontConfig, TabBarVisibility, TabsConfig, WindowConfig,
+    Config, ConfigColors, FontConfig, GraphicsConfig, TabBarVisibility, TabsConfig, WindowConfig,
 };
 
 pub fn default_config() -> Config {
@@ -50,6 +50,11 @@ pub fn default_config() -> Config {
             show_new_tab_button: false,
             font_size: None,
             tab_accent_color: Some("blue".to_string()),
+        },
+        graphics: GraphicsConfig {
+            enabled: Some(true),
+            memory_limit_mb: Some(crate::graphics::DEFAULT_SCREEN_LIMIT_MB),
+            total_memory_limit_mb: Some(crate::graphics::DEFAULT_TOTAL_LIMIT_MB),
         },
 
         colors: Some(ConfigColors {
