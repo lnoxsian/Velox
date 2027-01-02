@@ -3909,12 +3909,16 @@ impl App {
             && let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id)
             && let Some(pane) = tab.tree.find_pane_mut(pane_id)
         {
-            while let Some(data) = queue.chunks.pop_front() {
-                let len = data.len();
+            while let Some(mut data) = queue.chunks.pop_front() {
+                let len = pane.terminal.feed_until(&data, Some(deadline));
                 queue.total_bytes = queue.total_bytes.saturating_sub(len);
                 self.pending_pty_bytes = self.pending_pty_bytes.saturating_sub(len);
-                pane.terminal.feed(&data);
-                crate::pty::recycle_pty_buffer(data);
+                if len < data.len() {
+                    data.drain(..len);
+                    queue.chunks.push_front(data);
+                } else {
+                    crate::pty::recycle_pty_buffer(data);
+                }
                 bytes_fed = bytes_fed.saturating_add(len);
                 queue.unacked_bytes = queue.unacked_bytes.saturating_add(len);
 
@@ -5162,6 +5166,50 @@ mod tests {
         ws.apply_config_reload(&config, &[]);
         assert!(ws.tabs[0].active_pane().terminal.grid.graphics.is_none());
         assert!(ws.needs_redraw);
+    }
+
+    #[test]
+    fn test_expensive_graphics_commands_do_not_block_the_event_loop() {
+        let (mut app, _proxy) = App::create_test_app();
+        let ws = WindowState::create_test_window_state(Arc::new(PtyMaster::dummy()), 80, 24);
+        let key = (ws.window_id, ws.tabs[0].id, ws.tabs[0].active_pane_id);
+        app.windows.insert(ws.window_id, ws);
+
+        // Each command blends a whole 1000x1000 frame, which takes far longer than one turn.
+        let root = b"\x1b_Ga=t,i=1,q=2,f=32,s=1000,v=1000;";
+        let mut setup = root.to_vec();
+        setup.extend(std::iter::repeat_n(b'A', 1000 * 1000 * 4 / 3 * 4));
+        setup.extend(b"AA==\x1b\\\x1b_Ga=f,i=1,q=2,f=32,s=1,v=1;AAAAAA==\x1b\\");
+        let cursor_x = |app: &App| {
+            app.windows[&key.0].tabs[0].active_pane().terminal.grid.cursor.x
+        };
+        {
+            let ws = app.windows.get_mut(&key.0).unwrap();
+            let t = &mut ws.tabs[0].active_pane_mut().terminal;
+            t.feed(&setup);
+            let store = t.grid.graphics.as_ref().unwrap();
+            assert_eq!(store.frame_count(store.image_by_id(1).unwrap().key), 2);
+        }
+        let mut data = b"\x1b_Ga=c,i=1,r=1,c=2,q=2\x1b\\".repeat(40);
+        data.extend_from_slice(b"done");
+        let len = data.len();
+        let mut queue = PanePtyQueue { total_bytes: len, ..Default::default() };
+        queue.chunks.push_back(data);
+        app.pending_pty_queues.insert(key, queue);
+        app.pending_pty_bytes = len;
+
+        app.process_pending_pty_queues(false);
+        assert!(app.pending_pty_bytes > 0, "must return before all of it is done");
+        assert_eq!(app.pending_pty_bytes, app.pending_pty_queues[&key].total_bytes);
+        let mut turns = 1;
+        while app.has_pending_pty_data() {
+            app.process_pending_pty_queues(false);
+            turns += 1;
+            assert!(turns < 1000);
+        }
+        assert!(turns > 5);
+        assert_eq!(cursor_x(&app), 4, "nothing may be lost or repeated");
+        assert_eq!(app.pending_pty_bytes, 0);
     }
 
     #[test]

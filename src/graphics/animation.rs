@@ -18,6 +18,13 @@ struct Frame {
     gap_ms: u32,
 }
 
+impl Frame {
+    /// Leaves an empty image behind, which the caller has to replace.
+    fn take_data(&mut self) -> Arc<ImageData> {
+        std::mem::replace(&mut self.data, Arc::new(ImageData::new(0, 0, Vec::new())))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Playback {
     #[default]
@@ -97,14 +104,18 @@ impl Animation {
         let size = (self.width, self.height);
         let covers_all = (cmd.src_x, cmd.src_y) == (0, 0) && (data.width, data.height) == size;
         let blank = base.is_none() && cmd.cell_y_offset == 0;
-        let data = if covers_all && (overwrite || data.opaque || blank) {
-            data
+        let canvas = if covers_all && (overwrite || data.opaque || blank) {
+            Arc::new(data)
         } else {
-            let mut canvas = match base {
-                Some(index) => self.frames[index].data.pixels.to_vec(),
-                None => {
+            let mut canvas = match (edited, base) {
+                // Taken out while it is edited, so that it need not be copied.
+                (Some(index), _) => self.frames[index].take_data(),
+                (None, Some(index)) => Arc::clone(&self.frames[index].data),
+                (None, None) => {
                     let [r, g, b, a] = cmd.cell_y_offset.to_be_bytes();
-                    vec![premultiply(r, g, b, a); self.width as usize * self.height as usize]
+                    let size = self.width as usize * self.height as usize;
+                    let pixels = vec![premultiply(r, g, b, a); size];
+                    Arc::new(ImageData::new(self.width, self.height, pixels))
                 }
             };
             // Data reaching outside the image is cut off.
@@ -114,21 +125,20 @@ impl Animation {
                 width: data.width.min(self.width.saturating_sub(cmd.src_x)),
                 height: data.height.min(self.height.saturating_sub(cmd.src_y)),
             };
-            compose(&mut canvas, self.width, &data, rect, overwrite);
-            ImageData::new(self.width, self.height, canvas)
+            compose(&mut canvas, &data, rect, overwrite);
+            canvas
         };
-        let data = Arc::new(data);
         let gap = gap_from(cmd.z_index);
         Ok(match edited {
             Some(index) => {
                 let frame = &mut self.frames[index];
-                frame.data = data;
+                frame.data = canvas;
                 frame.gap_ms = gap.unwrap_or(frame.gap_ms);
                 index == self.current
             }
             None => {
                 let gap_ms = gap.unwrap_or(DEFAULT_GAP_MS);
-                self.frames.push(Frame { data, gap_ms });
+                self.frames.push(Frame { data: canvas, gap_ms });
                 false
             }
         })
@@ -158,9 +168,13 @@ impl Animation {
         {
             return Err(GraphicsError::invalid("source and destination overlap"));
         }
-        let mut canvas = self.frames[target].data.pixels.to_vec();
-        compose(&mut canvas, self.width, &self.frames[source].data, rect, cmd.keep_cursor);
-        self.frames[target].data = Arc::new(ImageData::new(self.width, self.height, canvas));
+        let (source, rect) = if source == target {
+            // Only the rectangle is copied; the frame itself has to be free to be edited.
+            (Arc::new(crop(&self.frames[source].data, rect)), Rect { from: (0, 0), ..rect })
+        } else {
+            (Arc::clone(&self.frames[source].data), rect)
+        };
+        compose(&mut self.frames[target].data, &source, rect, cmd.keep_cursor);
         Ok(target == self.current)
     }
 
@@ -283,26 +297,43 @@ struct Rect {
     height: u32,
 }
 
-/// Draws part of `src` onto a canvas `canvas_width` pixels wide. `rect` lies inside both.
-fn compose(canvas: &mut [u32], canvas_width: u32, src: &ImageData, rect: Rect, overwrite: bool) {
+/// Draws part of `src` onto `canvas`. `rect` lies inside both.
+fn compose(canvas: &mut Arc<ImageData>, src: &ImageData, rect: Rect, overwrite: bool) {
     let width = rect.width as usize;
-    if width == 0 {
+    if width == 0 || rect.height == 0 {
         return;
     }
-    for row in 0..rect.height as usize {
-        let start = |(x, y): (u32, u32), stride: u32| (y as usize + row) * stride as usize + x as usize;
-        let to = start(rect.to, canvas_width);
-        let from = start(rect.from, src.width);
-        let target = &mut canvas[to..to + width];
-        let source = &src.pixels[from..from + width];
-        if overwrite || src.opaque {
-            target.copy_from_slice(source);
-        } else {
-            for (dst, &src) in target.iter_mut().zip(source) {
-                *dst = source_over(*dst, src);
+    let stride = canvas.width;
+    ImageData::edit(canvas, !overwrite || src.opaque, |canvas| {
+        for row in 0..rect.height as usize {
+            let to = offset(rect.to, row, stride);
+            let from = offset(rect.from, row, src.width);
+            let target = &mut canvas[to..to + width];
+            let source = &src.pixels[from..from + width];
+            if overwrite || src.opaque {
+                target.copy_from_slice(source);
+            } else {
+                for (dst, &src) in target.iter_mut().zip(source) {
+                    *dst = source_over(*dst, src);
+                }
             }
         }
+    });
+}
+
+/// The source part of `rect` as an image of its own.
+fn crop(src: &ImageData, rect: Rect) -> ImageData {
+    let mut pixels = Vec::with_capacity(rect.width as usize * rect.height as usize);
+    for row in 0..rect.height as usize {
+        let from = offset(rect.from, row, src.width);
+        pixels.extend_from_slice(&src.pixels[from..from + rect.width as usize]);
     }
+    ImageData::new(rect.width, rect.height, pixels)
+}
+
+/// Index of the pixel `row` rows below `(x, y)`.
+fn offset((x, y): (u32, u32), row: usize, stride: u32) -> usize {
+    (y as usize + row) * stride as usize + x as usize
 }
 
 #[cfg(test)]
@@ -381,6 +412,26 @@ mod tests {
         let same = GraphicsCommand { rows: 1, ..cmd };
         assert_eq!(a.compose_frames(&same), Ok(true), "touching rectangles do not overlap");
         assert_eq!(code(&mut a, GraphicsCommand { src_x: 0, ..same }), "EINVAL");
+    }
+
+    #[test]
+    fn edits_happen_in_place_unless_the_frame_is_in_use() {
+        let mut a = animation(&[40]);
+        let edit = GraphicsCommand { rows: 1, ..Default::default() };
+        let compose_self =
+            GraphicsCommand { rows: 1, columns: 1, src_w: 1, src_h: 1, src_x: 1, ..edit };
+        let (address, uid) = (a.frames[0].data.pixels.as_ptr(), a.frames[0].data.uid);
+        a.load_frame(&edit, filled(1, 1, HALF_BLUE)).unwrap();
+        a.compose_frames(&compose_self).unwrap();
+        assert_eq!(a.frames[0].data.pixels.as_ptr(), address);
+        assert_ne!(a.frames[0].data.uid, uid, "cached copies must not be reused");
+        assert!(a.frames[0].data.opaque);
+
+        let held = Arc::clone(&a.frames[0].data);
+        let before = held.pixels.to_vec();
+        a.load_frame(&GraphicsCommand { cell_x_offset: 1, ..edit }, filled(1, 1, 0)).unwrap();
+        assert_eq!((&held.pixels[..], pixels(&a, 0)[0]), (&before[..], 0));
+        assert!(!a.frames[0].data.opaque);
     }
 
     #[test]

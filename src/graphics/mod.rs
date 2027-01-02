@@ -11,6 +11,7 @@ pub mod scale;
 pub mod store;
 pub mod worker;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Maximum width or height of a transmitted image in pixels.
@@ -67,16 +68,39 @@ pub struct ImageData {
 
 impl ImageData {
     pub fn new(width: u32, height: u32, pixels: Vec<u32>) -> Self {
+        let opaque = pixels.iter().all(|p| p >> 24 == 0xFF);
+        Self::from_parts(width, height, opaque, pixels.into_boxed_slice())
+    }
+
+    fn from_parts(width: u32, height: u32, opaque: bool, pixels: Box<[u32]>) -> Self {
         static NEXT_UID: AtomicU64 = AtomicU64::new(1);
-        debug_assert_eq!(pixels.len(), width as usize * height as usize);
+        // The renderer relies on this.
+        assert_eq!(pixels.len(), width as usize * height as usize);
         LIVE_BYTES.fetch_add(size_of_val(&*pixels), Ordering::Relaxed);
         Self {
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
             width,
             height,
-            opaque: pixels.iter().all(|p| p >> 24 == 0xFF),
-            pixels: pixels.into_boxed_slice(),
+            opaque,
+            pixels,
         }
+    }
+
+    /// Changes some pixels, giving the image a new identity. Nothing is copied unless the image is
+    /// also in use elsewhere, so small edits of large images are cheap. `keeps_opaque` says that
+    /// `change` leaves opaque pixels opaque.
+    fn edit(image: &mut Arc<Self>, keeps_opaque: bool, change: impl FnOnce(&mut [u32])) {
+        let old = std::mem::replace(image, Arc::new(Self::new(0, 0, Vec::new())));
+        let (width, height, opaque) = (old.width, old.height, old.opaque && keeps_opaque);
+        let mut pixels = match Arc::try_unwrap(old) {
+            Ok(mut old) => {
+                LIVE_BYTES.fetch_sub(old.byte_len(), Ordering::Relaxed);
+                std::mem::take(&mut old.pixels)
+            }
+            Err(shared) => shared.pixels.clone(),
+        };
+        change(&mut pixels);
+        *image = Arc::new(Self::from_parts(width, height, opaque, pixels));
     }
 
     pub fn byte_len(&self) -> usize {

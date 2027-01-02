@@ -14,7 +14,7 @@ use crate::graphics::command::{Action, GraphicsCommand, supported_features};
 use crate::graphics::decode::{EncodedImage, payload_limit};
 use crate::graphics::store::{GraphicsStore, ImageRef, PlacementGeometry, placement_at};
 use crate::graphics::worker::{self, Task};
-use crate::graphics::{GraphicsError, ImageData, checked_pixel_count, live_image_bytes};
+use crate::graphics::{GraphicsError, ImageData, MAX_IMAGE_BYTES, checked_pixel_count};
 use crate::screen::grid::Grid;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -38,6 +38,8 @@ pub(super) struct GraphicsState {
     upload: Option<Box<GraphicsUpload>>,
     /// Work waiting for images to be decoded, in the order it was received.
     pending: VecDeque<Pending>,
+    /// Set after each command, for `Terminal::feed_until`.
+    pub(super) command_run: bool,
 }
 
 impl GraphicsState {
@@ -47,6 +49,7 @@ impl GraphicsState {
             limit: config.screen_limit_bytes(),
             upload: None,
             pending: VecDeque::new(),
+            command_run: false,
         }
     }
 }
@@ -149,6 +152,7 @@ impl Terminal {
         if !self.graphics.enabled {
             return;
         }
+        self.graphics.command_run = true;
         self.run_graphics_command(command);
         if !self.graphics.pending.is_empty() {
             self.poll_graphics();
@@ -307,13 +311,19 @@ impl Terminal {
         (width, height): (u32, u32),
         pending: impl FnOnce(Decoding) -> Pending,
     ) {
-        let bytes = width as usize * height as usize * size_of::<u32>();
-        let task = Task::new(bytes, move || image.decode());
-        let queued = task.is_queued();
+        // A frame of unknown size could be as large as allowed.
+        let decoded = match width as usize * height as usize * size_of::<u32>() {
+            0 => MAX_IMAGE_BYTES,
+            bytes => bytes,
+        };
+        let task = Task::new(decoded + image.data.len(), move || image.decode());
         self.graphics.pending.push_back(pending(task));
-        if !queued {
-            // The worker is overloaded: catch up, which also slows the client down.
-            self.settle_graphics();
+        // With too much outstanding, finish earlier images first. That slows the client down.
+        while let Some(Pending::Image(.., task) | Pending::Frame(.., task)) =
+            self.graphics.pending.back_mut()
+            && !task.enqueue()
+        {
+            self.complete_next(true);
         }
     }
 
@@ -336,7 +346,18 @@ impl Terminal {
 
     fn complete_pending(&mut self, wait: bool) -> bool {
         let mut progress = false;
-        while let Some(step) = self.graphics.pending.pop_front() {
+        while self.complete_next(wait) {
+            progress = true;
+        }
+        progress
+    }
+
+    /// Completes the first pending step, if there is one and its image is ready or `wait` is set.
+    fn complete_next(&mut self, wait: bool) -> bool {
+        let Some(step) = self.graphics.pending.pop_front() else {
+            return false;
+        };
+        {
             // Nobody needs the pixels of an image that was deleted or replaced in the meantime.
             let image_exists = |key| {
                 let stored = |grid: &Grid| grid.graphics.as_ref().is_some_and(|g| g.contains(key));
@@ -354,7 +375,7 @@ impl Terminal {
                     Ok(result) => self.finish_image(key, &cmd, result),
                     Err(task) => {
                         self.graphics.pending.push_front(Pending::Image(key, cmd, task));
-                        break;
+                        return false;
                     }
                 },
                 Pending::Frame(key, cmd, task) => match decode(task) {
@@ -364,15 +385,14 @@ impl Terminal {
                     }
                     Err(task) => {
                         self.graphics.pending.push_front(Pending::Frame(key, cmd, task));
-                        break;
+                        return false;
                     }
                 },
                 Pending::Command(key, cmd) => self.apply_animation_command(key, &cmd),
                 Pending::Reply(reply) => self.queue_reply(&reply),
             }
-            progress = true;
         }
-        progress
+        true
     }
 
     fn finish_image(
@@ -699,7 +719,11 @@ fn graphics_reply(cmd: &GraphicsCommand, result: Result<(), GraphicsError>) -> O
 /// first, then those on hidden screens, then the rest; oldest first within each group. `terminals`
 /// says for each terminal whether it is visible. Returns whether any image was evicted.
 pub fn enforce_total_limit(terminals: &mut [(&mut Terminal, bool)], limit: usize) -> bool {
-    let mut excess = live_image_bytes().saturating_sub(limit);
+    // What the worker or a renderer still holds on to is bounded separately. Counting it here could
+    // evict one image after another without freeing anything.
+    let stored = |grid: &Grid| grid.graphics.as_ref().map_or(0, |g| g.total_bytes());
+    let total: usize = terminals.iter().map(|(t, _)| stored(&t.grid) + stored(&t.alt_grid)).sum();
+    let mut excess = total.saturating_sub(limit);
     let mut evicted = false;
     while excess > 0 {
         let mut first: Option<((bool, bool, u64), usize, bool)> = None;

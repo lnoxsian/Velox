@@ -470,6 +470,12 @@ impl Terminal {
     }
 
     pub fn feed(&mut self, data: &[u8]) {
+        self.feed_until(data, None);
+    }
+
+    /// Processes output, stopping after the first graphics command that ends past `deadline`:
+    /// a few bytes of those can ask for a lot of work. Returns the number of bytes processed.
+    pub fn feed_until(&mut self, data: &[u8], deadline: Option<std::time::Instant>) -> usize {
         if self.scroll_on_output && self.grid.scroll_offset != 0 {
             self.grid.scroll_offset = 0;
             self.grid.damage.mark_all();
@@ -650,8 +656,14 @@ impl Terminal {
 
             parser.feed(byte, self);
             i += 1;
+            if std::mem::take(&mut self.graphics.command_run)
+                && deadline.is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                break;
+            }
         }
         self.parser = parser;
+        i
     }
 
     pub fn set_cell_dimensions(&mut self, cw: u32, ch: u32) {

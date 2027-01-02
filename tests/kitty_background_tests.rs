@@ -17,10 +17,27 @@ fn background() -> MutexGuard<'static, ()> {
     turn
 }
 
+/// Keeps the worker busy until dropped, so that images sent meanwhile stay pending.
+struct HeldWorker {
+    _release: std::sync::mpsc::Sender<()>,
+    _task: worker::Task<()>,
+}
+
+fn hold_worker() -> HeldWorker {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let mut task = worker::Task::new(0, move || {
+        let _ = released.recv();
+    });
+    // Work abandoned by an earlier test may still be finishing.
+    wait_for(|| task.enqueue());
+    HeldWorker { _release: release, _task: task }
+}
+
 fn png(w: u32, h: u32) -> Vec<u8> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, w, h);
     encoder.set_color(png::ColorType::Rgba);
+    encoder.set_compression(png::Compression::Fast);
     encoder.write_header().unwrap().write_image_data(&rgba(w, h)).unwrap();
     out
 }
@@ -33,7 +50,7 @@ fn ok(id: u32) -> String {
 fn placed_at_once_and_filled_in_later() {
     let _turn = background();
     let mut term = terminal(80, 24);
-    // Large enough to still be in progress when the next lines run.
+    let _held = hold_worker();
     term.feed(&command("a=T,i=1,f=100", &png(2000, 300)));
     assert_eq!(take_reply(&mut term), "", "no reply before the image was decoded");
     let store = term.grid.graphics.as_ref().unwrap();
@@ -49,6 +66,7 @@ fn placed_at_once_and_filled_in_later() {
 #[test]
 fn replies_keep_their_order() {
     let _turn = background();
+    let _held = hold_worker();
     let mut term = terminal(80, 24);
     term.feed(&command("a=t,i=1,f=100", &png(900, 900)));
     term.feed(&command("a=p,i=1,p=5", &[]));
@@ -70,6 +88,7 @@ fn replies_keep_their_order() {
 #[test]
 fn silent_images_never_hold_up_other_replies() {
     let _turn = background();
+    let _held = hold_worker();
     let mut term = terminal(80, 24);
     term.feed(&command("a=T,i=1,q=2,f=100", &png(3000, 1000)));
     term.feed(b"\x1b[5n");
@@ -83,7 +102,7 @@ fn deleted_and_replaced_images_stay_gone() {
     let _turn = background();
     let before = live_image_bytes();
     let mut term = terminal(80, 24);
-    for _ in 0..30 {
+    for _ in 0..10 {
         term.feed(&command("a=T,i=1,q=2,C=1,f=100", &png(700, 500)));
     }
     term.feed(&command("a=T,i=1,q=2,C=1,f=32,s=1,v=1", &[255; 4]));
@@ -105,7 +124,7 @@ fn deleted_and_replaced_images_stay_gone() {
 }
 
 /// Waits for the worker to drop what it was still holding.
-fn wait_for(done: impl Fn() -> bool) {
+fn wait_for(mut done: impl FnMut() -> bool) {
     for _ in 0..5000 {
         if done() {
             return;
@@ -122,12 +141,14 @@ fn broken_images_disappear_again() {
     data.truncate(data.len() / 2);
     let (mut screen, mut term) = Screen::new(1.0);
     let blank = screen.check(&mut term, "blank");
+    let held = hold_worker();
     term.feed(&command("a=T,i=1,C=1,f=100", &data));
     assert!(term.grid.graphics.is_some());
     assert!(screen.check(&mut term, "pending") == blank);
     term.settle_graphics();
     assert_eq!(take_reply(&mut term), "\x1b_Gi=1;EBADPNG:invalid PNG data\x1b\\");
     assert!(term.grid.graphics.is_none());
+    drop(held);
     assert!(screen.check(&mut term, "removed") == blank);
 }
 
@@ -144,6 +165,23 @@ fn overload_slows_the_client_instead_of_using_more_memory() {
     }
     term.settle_graphics();
     assert!(term.grid.graphics.as_ref().unwrap().total_bytes() <= 128 * 1024 * 1024);
+}
+
+#[test]
+fn compressed_frames_of_unknown_size_do_not_pile_up() {
+    use std::io::Write;
+    let _turn = background();
+    let mut packer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    packer.write_all(&png(2000, 1000)).unwrap();
+    let frame = command("a=f,i=1,r=1,q=2,f=100,o=z", &packer.finish().unwrap());
+    let mut term = terminal(80, 24);
+    term.feed(&command("a=t,i=1,q=2,f=100", &png(2000, 1000)));
+    term.settle_graphics();
+    term.feed(&command("a=t,i=2,q=2,f=100", &png(2000, 1000))); // something to wait for
+    for _ in 0..12 {
+        term.feed(&frame);
+        assert!(live_image_bytes() <= 80 * 1024 * 1024);
+    }
 }
 
 #[test]

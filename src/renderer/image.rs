@@ -19,7 +19,7 @@ const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_PIXELS: u64 = 8 * 1024 * 1024;
 /// Animation frames needing more work than this are sampled, as every frame is scaled anew.
 const MAX_ANIMATED_PIXELS: u64 = 4 * 1024 * 1024;
-/// Background scaling jobs kept; more only pile up while a window is being resized.
+/// Maximum number of background scaling jobs at a time.
 const MAX_PENDING: usize = 8;
 /// Images below this z-index are drawn underneath non-default cell backgrounds.
 const BELOW_BACKGROUND_Z: i32 = i32::MIN / 2;
@@ -134,16 +134,15 @@ impl ScaledImageCache {
             && worker::is_worthwhile(work)
             && !self.evicted.contains(&key)
         {
-            if self.pending.iter().any(|p| p.key == key) {
+            // When there is no room, the repaint after the next completion asks again. Giving up
+            // on others instead could go round in circles.
+            if self.pending.len() >= MAX_PENDING || self.pending.iter().any(|p| p.key == key) {
                 return None;
             }
             let bytes = area(width, height) as usize * size_of::<u32>();
             let image = Arc::clone(image);
-            let task = Task::new(bytes, move || scale_image(&image, src, width, height).into());
-            if task.is_queued() {
-                if self.pending.len() >= MAX_PENDING {
-                    self.pending.remove(0);
-                }
+            let mut task = Task::new(bytes, move || scale_image(&image, src, width, height).into());
+            if task.enqueue() {
                 self.pending.push(PendingScale { key, source, task });
                 return None;
             }

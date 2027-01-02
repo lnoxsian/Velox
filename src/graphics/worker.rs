@@ -54,7 +54,8 @@ enum State<T> {
 struct Shared<T> {
     state: Mutex<State<T>>,
     finished: Condvar,
-    bytes: usize,
+    /// Bytes counted in `OUTSTANDING`.
+    reserved: AtomicUsize,
 }
 
 impl<T> Shared<T> {
@@ -65,7 +66,7 @@ impl<T> Shared<T> {
 
 impl<T> Drop for Shared<T> {
     fn drop(&mut self) {
-        OUTSTANDING.fetch_sub(self.bytes, Ordering::Relaxed);
+        OUTSTANDING.fetch_sub(*self.reserved.get_mut(), Ordering::Relaxed);
     }
 }
 
@@ -96,32 +97,42 @@ impl<T: Send> Run for Shared<T> {
 /// A piece of work and, later, its result. Dropping it cancels work that has not started.
 pub struct Task<T> {
     shared: Arc<Shared<T>>,
+    bytes: usize,
     queued: bool,
 }
 
 impl<T: Send + 'static> Task<T> {
-    /// Hands `job` to the worker. `bytes` is the size of its result. If too much work is
-    /// outstanding the task is not queued, and the caller has to run it with [`Self::wait`].
+    /// A task holding up to `bytes` bytes, counting both what it keeps and its result.
     pub fn new(bytes: usize, job: impl FnOnce() -> T + Send + 'static) -> Self {
-        static QUEUE: OnceLock<Option<Sender<Arc<dyn Run>>>> = OnceLock::new();
-        let outstanding = OUTSTANDING.fetch_add(bytes, Ordering::Relaxed);
         let shared = Arc::new(Shared {
             state: Mutex::new(State::Queued(Box::new(job))),
             finished: Condvar::new(),
-            bytes,
+            reserved: AtomicUsize::new(0),
         });
-        let fits = outstanding == 0 || outstanding + bytes <= MAX_OUTSTANDING_BYTES;
-        let queued = fits
-            && SETTINGS.get().is_some()
-            && QUEUE
-                .get_or_init(start_worker)
-                .as_ref()
-                .is_some_and(|queue| queue.send(Arc::clone(&shared) as Arc<dyn Run>).is_ok());
-        Self { shared, queued }
+        Self { shared, bytes, queued: false }
     }
 
-    /// False if the worker will not run this task.
-    pub fn is_queued(&self) -> bool {
+    /// Hands the task to the worker, unless that was done already. Returns false if too much work
+    /// is outstanding; the caller then has to try again later or use [`Self::wait`].
+    pub fn enqueue(&mut self) -> bool {
+        static QUEUE: OnceLock<Option<Sender<Arc<dyn Run>>>> = OnceLock::new();
+        if self.queued {
+            return true;
+        }
+        if SETTINGS.get().is_none() {
+            return false;
+        }
+        let reserve = |outstanding: usize| {
+            let total = outstanding.saturating_add(self.bytes);
+            (outstanding == 0 || total <= MAX_OUTSTANDING_BYTES).then_some(total)
+        };
+        if OUTSTANDING.try_update(Ordering::Relaxed, Ordering::Relaxed, reserve).is_err() {
+            return false;
+        }
+        self.shared.reserved.store(self.bytes, Ordering::Relaxed);
+        let task = Arc::clone(&self.shared) as Arc<dyn Run>;
+        self.queued =
+            QUEUE.get_or_init(start_worker).as_ref().is_some_and(|queue| queue.send(task).is_ok());
         self.queued
     }
 
@@ -186,8 +197,8 @@ mod tests {
 
     #[test]
     fn tasks_run_inline_without_a_waker() {
-        let task = Task::new(1, || 42);
-        assert!(!task.is_queued());
+        let mut task = Task::new(1, || 42);
+        assert!(!task.enqueue());
         assert!(task.try_take().is_none());
         assert_eq!(task.wait(), 42);
         drop(Task::new(1, || unreachable!("cancelled tasks never run")));

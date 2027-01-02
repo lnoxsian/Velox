@@ -174,7 +174,7 @@ pub struct AnimationTick {
 /// scrollback lines shifts every placement in O(1).
 #[derive(Debug, Default)]
 pub struct GraphicsStore {
-    /// Oldest first.
+    /// Oldest first, which is also the order of their keys.
     images: Vec<StoredImage>,
     /// Sorted by drawing order.
     placements: Vec<Placement>,
@@ -225,19 +225,29 @@ impl GraphicsStore {
         })
     }
 
+    fn image(&self, key: u64) -> Option<&StoredImage> {
+        let index = self.images.binary_search_by_key(&key, |i| i.key).ok()?;
+        Some(&self.images[index])
+    }
+
+    fn image_mut(&mut self, key: u64) -> Option<&mut StoredImage> {
+        let index = self.images.binary_search_by_key(&key, |i| i.key).ok()?;
+        Some(&mut self.images[index])
+    }
+
     pub fn contains(&self, key: u64) -> bool {
-        self.images.iter().any(|i| i.key == key)
+        self.image(key).is_some()
     }
 
     /// The frame currently displayed for an image, and whether the image has others. `None` while
     /// it is still being decoded.
     pub fn displayed_frame(&self, key: u64) -> Option<(&Arc<ImageData>, bool)> {
-        let animation = &self.images.iter().find(|i| i.key == key)?.animation;
+        let animation = &self.image(key)?.animation;
         Some((animation.current_frame()?, animation.frame_count() > 1))
     }
 
     pub fn frame_count(&self, key: u64) -> usize {
-        self.images.iter().find(|i| i.key == key).map_or(0, |i| i.animation.frame_count())
+        self.image(key).map_or(0, |i| i.animation.frame_count())
     }
 
     /// Newest image transmitted with the given `I` number.
@@ -287,7 +297,7 @@ impl GraphicsStore {
     /// Supplies the pixels of an image stored while it was being decoded.
     /// Returns the absolute rows it is shown on.
     pub fn set_image_data(&mut self, key: u64, data: Arc<ImageData>) -> Option<Range<i64>> {
-        let image = self.images.iter_mut().find(|i| i.key == key)?;
+        let image = self.image_mut(key)?;
         debug_assert_eq!((image.animation.width, image.animation.height), (data.width, data.height));
         image.animation.set_root(data);
         self.rows_showing(key)
@@ -336,12 +346,13 @@ impl GraphicsStore {
         key: u64,
         f: impl FnOnce(&mut Animation) -> Result<bool, GraphicsError>,
     ) -> Result<Option<Range<i64>>, GraphicsError> {
-        let Some(image) = self.images.iter_mut().find(|i| i.key == key) else {
+        let Some(image) = self.image_mut(key) else {
             return Err(GraphicsError::new("ENOENT", "image not found"));
         };
         let before = image.byte_len();
         let result = f(&mut image.animation);
-        self.total_bytes = self.total_bytes - before + image.byte_len();
+        let after = image.byte_len();
+        self.total_bytes = self.total_bytes - before + after;
         Ok(if result? { self.rows_showing(key) } else { None })
     }
 
@@ -355,9 +366,8 @@ impl GraphicsStore {
         limit: usize,
     ) -> (Result<(), GraphicsError>, Option<Range<i64>>) {
         let needed = self
-            .images
-            .iter()
-            .find(|i| i.key == key && i.animation.adds_frame(cmd))
+            .image(key)
+            .filter(|i| i.animation.adds_frame(cmd))
             .map(|i| (i.frame_bytes(), i.animation.frame_count()));
         let mut damage = None;
         if let Some((bytes, frames)) = needed {
@@ -404,21 +414,22 @@ impl GraphicsStore {
     /// Advances the animations visible on the absolute rows `view` to `now`.
     pub fn tick_animations(&mut self, now: Instant, view: &Range<i64>) -> AnimationTick {
         let mut tick = AnimationTick::default();
-        for image in &mut self.images {
-            if !image.animation.is_playing() {
+        if !self.images.iter().any(|i| i.animation.is_playing()) {
+            return tick;
+        }
+        let mut visible: Vec<(u64, Range<i64>)> = self
+            .placements
+            .iter()
+            .map(|p| (p.image_key, self.rows(p)))
+            .filter(|(_, rows)| rows.start < view.end && rows.end > view.start)
+            .collect();
+        visible.sort_unstable_by_key(|(key, _)| *key);
+        for shown in visible.chunk_by(|a, b| a.0 == b.0) {
+            let Some(image) = self.image_mut(shown[0].0).filter(|i| i.animation.is_playing()) else {
                 continue;
-            }
-            let rows = self.placements.iter().filter(|p| p.image_key == image.key).map(|p| {
-                let top = p.top - self.base;
-                top + p.visible.start..top + p.visible.end
-            });
-            let visible = rows.filter(|r| r.start < view.end && r.end > view.start);
-            let mut visible = visible.peekable();
-            if visible.peek().is_none() {
-                continue;
-            }
+            };
             if image.animation.advance(now) {
-                tick.damage.extend(visible);
+                tick.damage.extend(shown.iter().map(|(_, rows)| rows.clone()));
             }
             if let Some(due) = image.animation.next_due() {
                 tick.next = Some(tick.next.map_or(due, |t| t.min(due)));

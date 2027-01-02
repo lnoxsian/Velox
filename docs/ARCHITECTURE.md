@@ -103,6 +103,7 @@ Velox initializes native Linux windows and display surfaces via `create_window_a
   - Each `Grid` owns an optional `GraphicsStore`. Placements are anchored to absolute rows and follow scrollback eviction, scroll regions and reflow.
   - Images are drawn row by row while repainting text rows, so damage tracking and the scroll fast paths apply to them unchanged.
   - Large images are decoded and scaled on one background thread (`graphics/worker.rs`). They are placed at once and their pixels follow; whatever depends on them, including replies, waits in order. At most 64 MiB of results are outstanding, after which the main thread decodes and so slows the client down.
+  - A few bytes of commands can ask for a lot of work, so output processing (`Terminal::feed_until`) may stop after any graphics command once its time is up, and frame edits change pixels in place.
   - Animation frames are stored fully composed. `WindowState::tick_animations` advances only those visible in the active tab, skips late frames and never wakes more often than the display refreshes.
   - Limits per screen: `graphics.memory_limit_mb` (128) of decoded images, 4,096 images and 4,096 placements. Limits per image: 10,000 px a side, 128 MiB decoded and 4,096 frames. Across all tabs and windows `graphics.total_memory_limit_mb` (256) applies; images that are not displayed are evicted first, then those in hidden tabs, then the oldest. Scaled copies are cached separately, up to 64 MiB per window.
 - **Terminal Modes & State Machine (`terminal/terminal.rs`, `ansi/csi.rs`)**:
