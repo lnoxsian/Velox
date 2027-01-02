@@ -1176,7 +1176,8 @@ impl WindowState {
     /// Evaluates whether the window can close immediately or needs user confirmation.
     /// Returns `true` if the window should close immediately, `false` if confirmation dialog was opened.
     pub fn request_window_close(&mut self) -> bool {
-        if !self.config.confirm_on_exit() {
+        // Without a display server there is nowhere to show the question and no way to answer it.
+        if !self.config.confirm_on_exit() || self.window.is_disconnected() {
             self.should_close = true;
             return true;
         }
@@ -5474,6 +5475,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let mut ws = WindowState::create_test_window_state(pty, 80, 24);
+
+        // A lost display connection closes the window at once: nobody could answer the dialog.
+        ws.window.set_dummy_disconnected(true);
+        assert!(ws.request_window_close());
+        assert!(ws.should_close && ws.confirm_exit_dialog.is_none());
+        ws.window.set_dummy_disconnected(false);
+        ws.should_close = false;
 
         // Trigger CloseRequested logic
         assert!(!ws.request_window_close());

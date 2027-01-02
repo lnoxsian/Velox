@@ -11,6 +11,91 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 
 use crate::clipboard::clipboard::{ClipboardPasteError, ClipboardProvider, MAX_CLIPBOARD_BYTES};
 
+/// Selections currently offered by any Velox window in this process.
+static OWN_SELECTIONS: RwLock<Vec<(u64, Arc<String>)>> = RwLock::new(Vec::new());
+
+/// Text offered through one `wl_data_source` / primary selection source.
+///
+/// Each source also offers a private marker MIME type. Compositors re-announce the current selection
+/// on every keyboard focus change, so the marker is what tells our own text apart from another
+/// client's. Reading our own offer through its pipe would deadlock: the thread waiting for the data
+/// is the one that has to write it. All windows of the process share that thread, so the registry is
+/// process-wide.
+pub struct OwnSelection {
+    id: u64,
+    pub text: Arc<String>,
+}
+
+/// Who provides an offered selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferOwner {
+    /// A live selection of this process, with its text.
+    Own(Arc<String>),
+    /// A selection of this process that has since been replaced or withdrawn.
+    OwnStale,
+    Foreign,
+}
+
+fn own_marker_prefix() -> &'static str {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        // `RandomState` is randomly seeded, which keeps markers of different processes apart.
+        let nonce = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        format!("application/x-velox-selection-{nonce:016x}-")
+    })
+}
+
+impl OwnSelection {
+    pub fn new(text: Arc<String>) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        OWN_SELECTIONS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((id, Arc::clone(&text)));
+        Self { id, text }
+    }
+
+    pub fn marker_mime(&self) -> String {
+        format!("{}{}", own_marker_prefix(), self.id)
+    }
+
+    /// Withdraws the selection, so a marker copied by a clipboard manager no longer resolves to it.
+    pub fn revoke(&self) {
+        OWN_SELECTIONS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
+impl Drop for OwnSelection {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+/// Identifies who provides the selection offered with `mimes`.
+pub fn offer_owner(mimes: &[String]) -> OfferOwner {
+    let Some(id) = mimes
+        .iter()
+        .find_map(|m| m.strip_prefix(own_marker_prefix()))
+    else {
+        return OfferOwner::Foreign;
+    };
+    OWN_SELECTIONS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(own, _)| id.parse() == Ok(*own))
+        .map_or(OfferOwner::OwnStale, |(_, text)| {
+            OfferOwner::Own(Arc::clone(text))
+        })
+}
+
 const WAYLAND_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(500);
 const WAYLAND_CLIPBOARD_MAX_DURATION: Duration = Duration::from_secs(3);
 
@@ -563,6 +648,26 @@ mod tests {
                 Err(e) => panic!("unexpected write error: {}", e),
             }
         }
+    }
+
+    #[test]
+    fn test_offer_owner_recognizes_only_live_selections_of_this_process() {
+        let own = OwnSelection::new(Arc::new("mine".to_string()));
+        let mimes = vec!["text/plain".to_string(), own.marker_mime()];
+        assert_eq!(
+            offer_owner(&mimes),
+            OfferOwner::Own(Arc::new("mine".to_string()))
+        );
+        // The marker must never be picked as a text format.
+        assert_eq!(preferred_offer_mimes(&mimes), vec!["text/plain".to_string()]);
+        own.revoke();
+        assert_eq!(offer_owner(&mimes), OfferOwner::OwnStale);
+
+        assert_eq!(offer_owner(&["text/plain".to_string()]), OfferOwner::Foreign);
+        assert_eq!(
+            offer_owner(&["application/x-velox-selection-0-1".to_string()]),
+            OfferOwner::Foreign
+        );
     }
 
     #[test]

@@ -1419,6 +1419,11 @@ impl X11Window {
         }
     }
 
+    #[inline]
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected
+    }
+
     pub fn poll_event(&mut self) -> Option<PlatformEvent> {
         if let Some(event) = self.events.pop_front() {
             return Some(event);

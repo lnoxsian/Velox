@@ -20,6 +20,7 @@ pub enum PlatformWindow {
         height: u32,
         cursor: CursorIcon,
         cursor_visible: bool,
+        disconnected: bool,
     },
 }
 
@@ -30,6 +31,7 @@ impl PlatformWindow {
             height,
             cursor: CursorIcon::Default,
             cursor_visible: true,
+            disconnected: false,
         }
     }
     pub fn new(
@@ -245,6 +247,17 @@ impl PlatformWindow {
         }
     }
 
+    /// Whether the connection to the display server is gone. The window can no longer be shown or
+    /// receive input.
+    #[inline]
+    pub fn is_disconnected(&self) -> bool {
+        match self {
+            Self::X11(w) => w.is_disconnected(),
+            Self::Wayland(w) => w.state.disconnected,
+            Self::Dummy { disconnected, .. } => *disconnected,
+        }
+    }
+
     #[inline]
     pub fn next_wake_time(&self) -> Option<std::time::Instant> {
         match self {
@@ -286,6 +299,13 @@ impl PlatformWindow {
         if let Self::Dummy { width, height, .. } = self {
             *width = new_w;
             *height = new_h;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_dummy_disconnected(&mut self, lost: bool) {
+        if let Self::Dummy { disconnected, .. } = self {
+            *disconnected = lost;
         }
     }
 

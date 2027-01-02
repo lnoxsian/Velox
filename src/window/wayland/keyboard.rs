@@ -25,6 +25,47 @@ fn compile_keymap_lookup_table(
     Ok(keymap.to_builder().build_lookup_table())
 }
 
+/// Compose table for the user's locale, or their own `XCompose` file. Read from disk when the first
+/// dead or Compose key is pressed, so layouts without such keys never pay for it.
+fn compose_table() -> Option<&'static kbvm::xkb::compose::ComposeTable> {
+    static TABLE: std::sync::OnceLock<Option<kbvm::xkb::compose::ComposeTable>> =
+        std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let ctx = kbvm::xkb::Context::default();
+            let table = ctx
+                .compose_table_builder()
+                .build(WaylandKeymapDiagnosticHandler)
+                .or_else(|| {
+                    // Locales missing from the X11 locale database still get the common sequences.
+                    let mut builder = ctx.compose_table_builder();
+                    builder.locale("en_US.UTF-8");
+                    builder.build(WaylandKeymapDiagnosticHandler)
+                });
+            if table.is_none() {
+                log::warn!("No Compose file found; dead keys will not combine");
+            }
+            table
+        })
+        .as_ref()
+}
+
+/// Whether `sym` is a dead key or the Compose key.
+fn starts_compose_sequence(sym: u32) -> bool {
+    matches!(sym, 0xff20 | 0xfe50..=0xfe6f | 0xfe80..=0xfe93)
+}
+
+/// What a key press did to the current compose sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposeOutcome {
+    /// Not part of a sequence: handle the key as usual.
+    Passthrough,
+    /// Consumed by the sequence: produces no input.
+    Swallow,
+    /// Completed the sequence with this text.
+    Text(String),
+}
+
 struct XkbCompileState {
     latest_gen: u64,
     pending_job: Option<(u64, Vec<u8>)>,
@@ -111,6 +152,9 @@ pub struct XkbHandler {
     lookup_table: Option<kbvm::lookup::LookupTable>,
     compile_worker: Arc<XkbCompileWorker>,
     components: kbvm::Components,
+    last_keysym: Option<kbvm::Keysym>,
+    compose_state: Option<kbvm::xkb::compose::State>,
+    swallowed_scancodes: Vec<u32>,
 }
 
 impl Default for XkbHandler {
@@ -125,7 +169,77 @@ impl XkbHandler {
             lookup_table: None,
             compile_worker: XkbCompileWorker::new(),
             components: kbvm::Components::default(),
+            last_keysym: None,
+            compose_state: None,
+            swallowed_scancodes: Vec::new(),
         }
+    }
+
+    /// Feeds the key just passed to [`Self::translate_key`] into the compose sequence.
+    /// Call once per key press.
+    pub fn compose_press(&mut self, scancode: u32, modifiers: ModifiersState) -> ComposeOutcome {
+        use kbvm::xkb::compose::FeedResult;
+
+        self.swallowed_scancodes.retain(|&s| s != scancode);
+        let Some(sym) = self.last_keysym else {
+            return ComposeOutcome::Passthrough;
+        };
+        if self.compose_state.is_none() && !starts_compose_sequence(sym.0) {
+            return ComposeOutcome::Passthrough;
+        }
+        // Shortcuts are never composed, but pressing the modifier itself must not end the sequence.
+        let is_modifier = matches!(sym.0, 0xffe1..=0xffee | 0xfe01..=0xfe13 | 0xff7e | 0xff7f);
+        if is_modifier {
+            return ComposeOutcome::Passthrough;
+        }
+        if modifiers
+            .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
+        {
+            self.compose_state = None;
+            return ComposeOutcome::Passthrough;
+        }
+        let Some(table) = compose_table() else {
+            return ComposeOutcome::Passthrough;
+        };
+
+        let mut state = self
+            .compose_state
+            .take()
+            .unwrap_or_else(|| table.create_state());
+        let outcome = match table.feed(&mut state, sym) {
+            None => ComposeOutcome::Passthrough,
+            Some(FeedResult::Pending) => {
+                self.compose_state = Some(state);
+                ComposeOutcome::Swallow
+            }
+            Some(FeedResult::Composed { string, keysym }) => string
+                .map(str::to_string)
+                .or_else(|| keysym.and_then(|k| k.char()).map(String::from))
+                .map_or(ComposeOutcome::Swallow, ComposeOutcome::Text),
+            // Escape and Backspace only cancel the sequence. Any other key is typed as usual, so an
+            // accent that does not fit never costs the user a letter.
+            Some(FeedResult::Aborted) if matches!(sym.0, 0xff1b | 0xff08) => {
+                ComposeOutcome::Swallow
+            }
+            Some(FeedResult::Aborted) => ComposeOutcome::Passthrough,
+        };
+        if outcome == ComposeOutcome::Swallow {
+            self.swallowed_scancodes.push(scancode);
+        }
+        outcome
+    }
+
+    /// Returns `true` if the press of this key was swallowed, so its release must be hidden too.
+    pub fn take_swallowed_release(&mut self, scancode: u32) -> bool {
+        let before = self.swallowed_scancodes.len();
+        self.swallowed_scancodes.retain(|&s| s != scancode);
+        self.swallowed_scancodes.len() != before
+    }
+
+    /// Abandons an unfinished compose sequence, as when the window loses keyboard focus.
+    pub fn reset_compose(&mut self) {
+        self.compose_state = None;
+        self.swallowed_scancodes.clear();
     }
 
     #[cfg(test)]
@@ -286,6 +400,7 @@ impl XkbHandler {
         mut modifiers: ModifiersState,
     ) -> (Option<Key>, Option<String>, bool, ModifiersState) {
         self.ensure_lookup_table();
+        self.last_keysym = None;
         if let Some(table) = &self.lookup_table {
             let keycode = kbvm::Keycode::from_evdev(scancode);
             let lookup = table.lookup(self.components.group, self.components.mods, keycode);
@@ -300,6 +415,7 @@ impl XkbHandler {
             }
 
             if let Some(sym) = resolved_sym {
+                self.last_keysym = Some(sym);
                 let (mut key, mut text) = xkb_keysym_to_key(sym.0);
                 if sym.0 == 0xfe20 {
                     modifiers.insert(ModifiersState::SHIFT);
@@ -695,6 +811,54 @@ pub fn xkb_keysym_to_key(keysym: u32) -> (Option<Key>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compose(handler: &mut XkbHandler, sym: u32) -> ComposeOutcome {
+        handler.last_keysym = Some(kbvm::Keysym(sym));
+        handler.compose_press(sym, ModifiersState::empty())
+    }
+
+    #[test]
+    fn test_dead_key_sequences() {
+        const DEAD_ACUTE: u32 = 0xfe51;
+        let mut h = XkbHandler::new();
+        // Ordinary keys pass through and do not load the table.
+        assert_eq!(compose(&mut h, 0x65), ComposeOutcome::Passthrough);
+        if compose_table().is_none() {
+            return; // No X11 locale data on this machine.
+        }
+
+        assert_eq!(compose(&mut h, DEAD_ACUTE), ComposeOutcome::Swallow);
+        assert!(h.take_swallowed_release(DEAD_ACUTE));
+        assert!(!h.take_swallowed_release(DEAD_ACUTE));
+        // Shift held for a capital must not end the sequence.
+        assert_eq!(compose(&mut h, 0xffe1), ComposeOutcome::Passthrough);
+        assert_eq!(compose(&mut h, 0x45), ComposeOutcome::Text("É".to_string()));
+        assert_eq!(compose(&mut h, 0x65), ComposeOutcome::Passthrough);
+
+        // Compose key: Multi_key ' e
+        assert_eq!(compose(&mut h, 0xff20), ComposeOutcome::Swallow);
+        assert_eq!(compose(&mut h, 0x27), ComposeOutcome::Swallow);
+        assert_eq!(compose(&mut h, 0x65), ComposeOutcome::Text("é".to_string()));
+
+        // A letter that does not combine is still typed; Escape only cancels.
+        assert_eq!(compose(&mut h, DEAD_ACUTE), ComposeOutcome::Swallow);
+        assert_eq!(compose(&mut h, 0x71), ComposeOutcome::Passthrough);
+        assert_eq!(compose(&mut h, DEAD_ACUTE), ComposeOutcome::Swallow);
+        assert_eq!(compose(&mut h, 0xff1b), ComposeOutcome::Swallow);
+        assert_eq!(compose(&mut h, 0x65), ComposeOutcome::Passthrough);
+
+        // Losing focus and pressing a shortcut both drop the sequence.
+        assert_eq!(compose(&mut h, DEAD_ACUTE), ComposeOutcome::Swallow);
+        h.reset_compose();
+        assert_eq!(compose(&mut h, 0x65), ComposeOutcome::Passthrough);
+        assert_eq!(compose(&mut h, DEAD_ACUTE), ComposeOutcome::Swallow);
+        h.last_keysym = Some(kbvm::Keysym(0x63));
+        assert_eq!(
+            h.compose_press(46, ModifiersState::CONTROL),
+            ComposeOutcome::Passthrough
+        );
+        assert_eq!(compose(&mut h, 0x65), ComposeOutcome::Passthrough);
+    }
 
     #[test]
     fn test_xkb_keysym_to_key_named() {
