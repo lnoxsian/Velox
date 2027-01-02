@@ -19,6 +19,7 @@ pub mod clipboard;
 pub mod config;
 pub mod diagnostics;
 pub mod font;
+pub mod graphics;
 pub mod hyperlink;
 pub mod input;
 pub mod ipc;

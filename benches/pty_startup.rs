@@ -15,7 +15,7 @@ fn main() {
         let mut pids = Vec::with_capacity(iterations);
 
         for _ in 0..iterations {
-            let pty = spawn_terminal_pty_with_size("/bin/sh", None, None, Some((120, 40)))
+            let pty = spawn_terminal_pty_with_size("/bin/sh", None, None, Some((120, 40).into()))
                 .expect("Failed to spawn PTY");
             if let Some(pid) = pty.child_pid {
                 pids.push(pid);
@@ -93,7 +93,7 @@ fn main() {
             ];
             let t0 = Instant::now();
             let pty = Arc::new(
-                spawn_terminal_pty_with_size("/bin/sh", Some(&cmd), None, Some((80, 24)))
+                spawn_terminal_pty_with_size("/bin/sh", Some(&cmd), None, Some((80, 24).into()))
                     .expect("Failed to spawn test shell"),
             );
             let child_pid = pty.child_pid;

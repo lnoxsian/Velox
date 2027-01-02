@@ -16,12 +16,18 @@ pub const MAX_OSC52_TARGET_BYTES: usize = 64;
 pub const MAX_OSC52_DATA_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum byte length of DCS sequences before discarding.
 pub const MAX_DCS_BYTES: usize = 16 * 1024;
+/// Maximum byte length of a single APC (Kitty graphics) sequence before discarding. Larger images
+/// are sent as multiple chunks.
+pub const MAX_APC_BYTES: usize = 32 * 1024 * 1024;
+/// APC buffer capacity kept between sequences; covers the protocol's 4 KiB chunks.
+const APC_RETAINED_BYTES: usize = 8 * 1024;
 
 pub struct AnsiParser {
     pub state: ParserState,
     pub params: SmallVec<[u16; 16]>,
     pub osc_buf: SmallVec<[u8; 64]>,
     pub dcs_buf: SmallVec<[u8; 64]>,
+    pub apc_buf: Vec<u8>,
     pub utf8_buf: SmallVec<[u8; 4]>,
     utf8_expected: u8,
     pub is_private: bool,
@@ -42,6 +48,7 @@ impl AnsiParser {
             params: SmallVec::new(),
             osc_buf: SmallVec::new(),
             dcs_buf: SmallVec::new(),
+            apc_buf: Vec::new(),
             utf8_buf: SmallVec::new(),
             utf8_expected: 0,
             is_private: false,
@@ -96,6 +103,11 @@ impl AnsiParser {
         } else if self.dcs_buf.capacity() > 1024 {
             self.dcs_buf.shrink_to_fit();
         }
+    }
+
+    fn reset_apc_buffer(&mut self) {
+        self.apc_buf.clear();
+        self.apc_buf.shrink_to(APC_RETAINED_BYTES);
     }
 
     #[inline]
@@ -232,6 +244,40 @@ impl AnsiParser {
         end
     }
 
+    /// Bulk-appends contiguous APC payload bytes up to the next BEL (`0x07`) or ESC (`0x1b`).
+    /// Only Kitty graphics strings, which start with `G`, are kept; others are discarded.
+    pub(crate) fn feed_apc_slice(
+        &mut self,
+        slice: &[u8],
+        terminal: &mut crate::terminal::terminal::Terminal,
+    ) -> usize {
+        let end = slice
+            .iter()
+            .position(|&b| b == 0x07 || b == 0x1b)
+            .unwrap_or(slice.len());
+        if end == 0 {
+            return 0;
+        }
+        if self.apc_buf.is_empty() && slice[0] != b'G' {
+            self.state = ParserState::DcsIgnore;
+        } else if self.apc_buf.len() + end > MAX_APC_BYTES {
+            log::warn!("Discarding graphics command exceeding {MAX_APC_BYTES} bytes");
+            terminal.abort_graphics_upload();
+            self.reset_apc_buffer();
+            self.state = ParserState::DcsIgnore;
+        } else {
+            self.apc_buf.extend_from_slice(&slice[..end]);
+        }
+        end
+    }
+
+    fn dispatch_apc(&mut self, terminal: &mut crate::terminal::terminal::Terminal) {
+        if let Some((b'G', command)) = self.apc_buf.split_first() {
+            terminal.handle_graphics_command(command);
+        }
+        self.reset_apc_buffer();
+    }
+
     fn push_osc_byte(&mut self, byte: u8) {
         if byte == b';' && !self.handle_osc_semicolon() {
             return;
@@ -278,6 +324,7 @@ impl AnsiParser {
         if self.params.spilled() {
             self.params.shrink_to_fit();
         }
+        self.apc_buf.shrink_to_fit();
     }
 
     pub fn feed(&mut self, byte: u8, terminal: &mut crate::terminal::terminal::Terminal) {
@@ -310,9 +357,12 @@ impl AnsiParser {
                 } else if byte == b'P' {
                     self.reset_dcs_buffers(false);
                     self.state = ParserState::DCS;
-                } else if matches!(byte, b'_' | b'^' | b'X') {
-                    // APC / PM / SOS strings (e.g. Kitty graphics queries) are unsupported:
-                    // discard the payload until the terminator instead of printing it.
+                } else if byte == b'_' {
+                    self.reset_apc_buffer();
+                    self.state = ParserState::Apc;
+                } else if matches!(byte, b'^' | b'X') {
+                    // PM / SOS strings are unsupported: discard the payload until the terminator
+                    // instead of printing it.
                     self.reset_dcs_buffers(false);
                     self.state = ParserState::DcsIgnore;
                 } else if byte == b'\\' {
@@ -487,6 +537,25 @@ impl AnsiParser {
                     self.state = ParserState::Ground;
                 } else {
                     self.reset_dcs_buffers(true);
+                    self.finish_or_abort_escape(byte, terminal);
+                }
+            }
+            ParserState::Apc => {
+                if byte == 0x07 {
+                    self.dispatch_apc(terminal);
+                    self.state = ParserState::Ground;
+                } else if byte == 0x1b {
+                    self.state = ParserState::ApcEscape;
+                } else {
+                    self.feed_apc_slice(&[byte], terminal);
+                }
+            }
+            ParserState::ApcEscape => {
+                if byte == b'\\' {
+                    self.dispatch_apc(terminal);
+                    self.state = ParserState::Ground;
+                } else {
+                    self.reset_apc_buffer();
                     self.finish_or_abort_escape(byte, terminal);
                 }
             }

@@ -894,6 +894,7 @@ dependencies = [
  "bincode",
  "bitflags 2.13.1",
  "env_logger",
+ "flate2",
  "fontdb",
  "kbvm",
  "libc",

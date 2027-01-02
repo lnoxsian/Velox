@@ -11,6 +11,7 @@ impl Grid {
             || self.resize_anchor_abs_row.is_some()
             || !self.hyperlinks.is_empty()
             || !self.command_blocks.is_empty()
+            || self.graphics.is_some()
         {
             let prev_len = self.scrollback.len();
             self.scrollback.push_line(&self.cells[start..end], wrapped);
@@ -34,6 +35,12 @@ impl Grid {
                 }
                 self.hyperlinks.shift_up(evicted);
                 self.command_blocks.shift_up(evicted);
+                if let Some(graphics) = &mut self.graphics {
+                    graphics.shift_up(evicted);
+                    if graphics.is_empty() {
+                        self.graphics = None;
+                    }
+                }
             }
         } else {
             self.scrollback.push_line(&self.cells[start..end], wrapped);
@@ -137,6 +144,7 @@ impl Grid {
 
         // Sub-region scrolling (e.g. vim/htop): Normalize row offset first, then standard copy_within
         self.normalize_row_offset();
+        self.scroll_graphics(top, bottom, -(u_delta as isize));
 
         if u_delta < height_of_region {
             let src = (top + u_delta) * self.width;
@@ -178,6 +186,7 @@ impl Grid {
         let height_of_region = bottom - top + 1;
         let u_delta = delta.min(height_of_region);
         let default_cell = Cell::new(' ', self.default_fg, bg, CellFlags::empty());
+        self.scroll_graphics(top, bottom, u_delta as isize);
 
         if top == 0 && bottom == self.height - 1 {
             // Full-screen reverse scroll via circular row offset
@@ -260,6 +269,7 @@ impl Grid {
         if top <= bottom && bottom < self.height {
             let height_of_region = bottom - top + 1;
             let u_delta = n.min(height_of_region);
+            self.scroll_graphics(top, bottom, u_delta as isize);
             if u_delta < height_of_region {
                 let src = top * self.width;
                 let dst = (top + u_delta) * self.width;
@@ -299,6 +309,7 @@ impl Grid {
         if top <= bottom && bottom < self.height {
             let height_of_region = bottom - top + 1;
             let u_delta = n.min(height_of_region);
+            self.scroll_graphics(top, bottom, -(u_delta as isize));
             if u_delta < height_of_region {
                 let src = (top + u_delta) * self.width;
                 let dst = top * self.width;

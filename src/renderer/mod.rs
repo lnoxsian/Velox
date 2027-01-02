@@ -84,6 +84,7 @@ pub mod damage;
 pub mod decorations;
 pub mod framebuffer;
 pub mod glyph;
+pub mod image;
 pub mod primitives;
 pub mod raster;
 pub mod title_font;
@@ -390,6 +391,7 @@ pub struct CpuRenderer {
     pub scratch_resolved: Vec<ResolvedCell>,
     pub scratch_dirty_map: Vec<bool>,
     pub primitive_clip_fb: Framebuffer,
+    image_cache: image::ScaledImageCache,
     pub stats: RenderStats,
 }
 
@@ -595,6 +597,7 @@ impl CpuRenderer {
             scratch_resolved: Vec::new(),
             scratch_dirty_map: Vec::new(),
             primitive_clip_fb: Framebuffer::new(1, 1),
+            image_cache: image::ScaledImageCache::default(),
             stats: RenderStats::default(),
         }
     }
@@ -965,6 +968,7 @@ impl CpuRenderer {
         self.framebuffer.release_memory();
         self.primitive_clip_fb.resize(1, 1);
         self.primitive_clip_fb.release_memory();
+        self.image_cache.clear();
         self.prev_csd_hash = 0;
         self.invalidate_target_buffer();
     }
@@ -3074,6 +3078,21 @@ impl CpuRenderer {
             surface_kind: SurfaceKind::Normal,
         }; 512];
 
+        let images = image::PaneImages::prepare(
+            grid,
+            &mut self.image_cache,
+            image::PaneView {
+                x: px_offset,
+                y: i64::from(py_offset) + i64::from(subpixel_y),
+                max_x,
+                first_row: history_len as i64 - effective_scroll_offset as i64,
+                clip: render_clip_y_min..render_clip_y_max,
+                cell_w,
+                cell_h,
+                dim: pane_effective_dim,
+            },
+        );
+
         for &vr in &dirty_rows {
             let r_signed: isize = if has_subpixel {
                 vr as isize - 1
@@ -3177,6 +3196,8 @@ impl CpuRenderer {
                     });
                     if all_spaces {
                         is_blank_row = true;
+                        images.draw(fb, image::Layer::BelowBackground, vis_y_min..vis_y_max);
+                        images.draw(fb, image::Layer::BelowText, vis_y_min..vis_y_max);
                         return;
                     }
                 }
@@ -3299,6 +3320,8 @@ impl CpuRenderer {
                     }
                 }
 
+                images.draw(fb, image::Layer::BelowBackground, vis_y_min..vis_y_max);
+
                 // Pass A: Coalesced Background Spans
                 if has_custom_bg {
                     let mut span_start_col = 0usize;
@@ -3352,6 +3375,8 @@ impl CpuRenderer {
                         flush_span(span_start_col, grid_w, span_bg, fb);
                     }
                 }
+
+                images.draw(fb, image::Layer::BelowText, vis_y_min..vis_y_max);
 
                 // Pass B: Glyphs, Primitives, Decorations
                 let max_col = row_cells.len().min(grid_w);
@@ -3709,6 +3734,8 @@ impl CpuRenderer {
                     col += 1;
                 }
             });
+
+            images.draw(fb, image::Layer::AboveText, vis_y_min..vis_y_max);
 
             if is_blank_row {
                 continue;

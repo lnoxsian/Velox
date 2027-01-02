@@ -1054,27 +1054,35 @@ fn test_dcs_oversized_fragmented_and_unterminated_bounded() {
 }
 
 #[test]
-fn test_apc_pm_sos_strings_are_discarded() {
-    fn assert_only_ok_printed(term: &Terminal, ctx: &str) {
+fn test_apc_pm_sos_strings_are_never_printed() {
+    fn assert_only_ok_printed(term: &Terminal, reply: &[u8], ctx: &str) {
         let text: String = term.active_grid().cells[..80]
             .iter()
             .map(|c| c.character)
             .collect();
         assert_eq!(text.trim_end(), "OK", "{ctx}");
-        assert!(term.outgoing.is_empty(), "{ctx}");
+        assert_eq!(term.outgoing, reply, "{ctx}");
     }
 
-    for intro in [b'_', b'^', b'X'] {
-        // Kitty graphics support query as sent by Claude Code at startup
+    let query = &b"Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\OK"[..];
+    let cases: [(u8, &[u8], &[u8]); 4] = [
+        // Kitty graphics support query: answered, but never printed
+        (b'_', query, b"\x1b_Gi=31;OK\x1b\\"),
+        // Any other APC string
+        (b'_', b"Xi=31;AAAA\x1b\\OK", b""),
+        (b'^', query, b""),
+        (b'X', query, b""),
+    ];
+    for (intro, body, reply) in cases {
         let mut seq = vec![0x1b, intro];
-        seq.extend_from_slice(b"Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\OK");
+        seq.extend_from_slice(body);
 
         // Split at every position, as PTY reads may end anywhere in the sequence
         for split in 0..=seq.len() {
             let mut term = Terminal::new(80, 24);
             term.feed(&seq[..split]);
             term.feed(&seq[split..]);
-            assert_only_ok_printed(&term, &format!("ESC {} split {split}", intro as char));
+            assert_only_ok_printed(&term, reply, &format!("ESC {} split {split}", intro as char));
         }
     }
 }

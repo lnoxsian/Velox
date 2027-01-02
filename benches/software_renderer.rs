@@ -899,5 +899,80 @@ fn main() {
         );
     }
 
+    // 11. Kitty graphics: decoding, and the cost of having images on screen
+    {
+        use velox::graphics::command::PixelFormat;
+        use velox::graphics::decode::decode_image;
+        use velox::terminal::terminal::Terminal;
+
+        let (w, h) = (1920u32, 1080u32);
+        let rgb: Vec<u8> = (0..w * h)
+            .flat_map(|i| [(i % w / 8) as u8, (i / w / 5) as u8, (i % 251) as u8])
+            .collect();
+        let mut png_data = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png_data, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header().unwrap().write_image_data(&rgb).unwrap();
+
+        let decodes = 10;
+        let start = Instant::now();
+        for _ in 0..decodes {
+            std::hint::black_box(decode_image(PixelFormat::Png, false, 0, 0, &png_data).unwrap());
+        }
+        println!("11a. Decode 1080p PNG: {:?} per image", start.elapsed() / decodes);
+
+        let encoded = velox::clipboard::clipboard::base64_encode(&png_data);
+        let mut frames = |label: &str, control: Option<&str>, scroll: bool| {
+            let (cell_w, cell_h) =
+                (renderer.glyph_cache.cell_width, renderer.glyph_cache.cell_height);
+            let mut term = Terminal::new(cols as usize, rows as usize);
+            term.set_cell_dimensions(cell_w, cell_h);
+            for _ in 0..rows {
+                term.feed(b"some ordinary terminal text on every line\r\n");
+            }
+            if let Some(control) = control {
+                let image = format!("\x1b[H\x1b_Ga=T,f=100,C=1,{control};{encoded}\x1b\\\x1b[999;1H");
+                term.feed(image.as_bytes());
+            }
+            let mut draw = |term: &mut Terminal| {
+                let grid = &mut term.grid;
+                renderer.render(
+                    &grid.cells,
+                    grid,
+                    &theme,
+                    0.0,
+                    0.0,
+                    true,
+                    velox::screen::cursor::CursorShape::Block,
+                    0,
+                    true,
+                    1.0,
+                    &mut target,
+                );
+                grid.clear_damage();
+            };
+            let start = Instant::now();
+            term.grid.mark_all_dirty();
+            draw(&mut term);
+            let first = start.elapsed();
+            let iterations = 30u32;
+            let start = Instant::now();
+            for _ in 0..iterations {
+                if scroll {
+                    term.feed(b"\r\nnext line");
+                } else {
+                    term.grid.mark_all_dirty();
+                }
+                draw(&mut term);
+            }
+            println!("{label}: {:?} per frame (first {first:?})", start.elapsed() / iterations);
+        };
+        frames("11b. Full redraw, text only", None, false);
+        frames("11c. Full redraw, 1080p image", Some("z=0"), false);
+        frames("11d. Full redraw, scaled image", Some("c=100,r=40"), false);
+        frames("11e. Line scroll, text only", None, true);
+        frames("11f. Line scroll, 1080p image", Some("z=0"), true);
+    }
+
     println!("=== Benchmark Complete ===");
 }

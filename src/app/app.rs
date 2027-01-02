@@ -4,7 +4,7 @@ use crate::app::tab::{Tab, TabBar, TabBarRenderInfo, TabHeaderInfo};
 use crate::cli::CliOptions;
 use crate::config::config::Config;
 use crate::ipc::{IpcListenerHandle, start_ipc_server};
-use crate::pty::master::PtyMaster;
+use crate::pty::master::{PtyMaster, PtySize};
 use crate::pty::process::spawn_terminal_pty_with_size;
 use crate::renderer::{CpuPaneRenderData, CpuRenderer, SeparatorRenderData};
 use crate::terminal::terminal::Terminal;
@@ -1812,14 +1812,24 @@ impl WindowState {
                 debug_assert_eq!(pane.id, rect.pane_id);
                 let cw = rect.cell_width as u32;
                 let ch = rect.cell_height as u32;
+                let grid_changed = pane.terminal.grid.width != rect.cols
+                    || pane.terminal.grid.height != rect.rows;
+                let cell_changed =
+                    pane.terminal.cell_width_px != cw || pane.terminal.cell_height_px != ch;
                 pane.terminal.set_cell_dimensions(cw, ch);
-                if pane.terminal.grid.width != rect.cols
-                    || pane.terminal.grid.height != rect.rows
-                {
+                if grid_changed {
                     pane.terminal.resize(rect.cols as u32, rect.rows as u32);
-                    crate::diagnostics::ResizeStats::record_pty_resize();
-                    let _ = pane.pty_master.resize(rect.cols as u16, rect.rows as u16);
                     pane.terminal.active_grid_mut().mark_all_dirty();
+                }
+                // Programs that display images also need to know when only the pixel size changes.
+                if grid_changed || cell_changed {
+                    crate::diagnostics::ResizeStats::record_pty_resize();
+                    let _ = pane.pty_master.set_size(PtySize::with_cell_size(
+                        rect.cols as u16,
+                        rect.rows as u16,
+                        cw,
+                        ch,
+                    ));
                 }
             }
         }
@@ -2048,7 +2058,12 @@ impl WindowState {
             &self.shell_path,
             None,
             cwd.as_deref(),
-            Some((cols as u16, rows as u16)),
+            Some(PtySize::with_cell_size(
+                cols as u16,
+                rows as u16,
+                self.base_cell_width,
+                self.base_cell_height,
+            )),
         );
         let pty_master = Arc::new(pty_spawn.ok()?);
 
@@ -2249,7 +2264,12 @@ impl WindowState {
             &self.shell_path,
             command.as_deref(),
             working_directory.as_deref(),
-            Some((cols as u16, rows as u16)),
+            Some(PtySize::with_cell_size(
+                cols as u16,
+                rows as u16,
+                self.cell_width(),
+                self.cell_height(),
+            )),
         );
 
         let pty_master = match pty_spawn {
@@ -3416,7 +3436,12 @@ impl App {
             &shell_path,
             command.as_deref(),
             working_directory.as_deref(),
-            Some((cols as u16, rows as u16)),
+            Some(PtySize::with_cell_size(
+                cols as u16,
+                rows as u16,
+                base_cell_width,
+                base_cell_height,
+            )),
         );
 
         let pty_master = Arc::new(
@@ -3439,8 +3464,9 @@ impl App {
             win_height,
             &config,
         );
-        let terminal =
+        let mut terminal =
             Terminal::with_config_and_theme(cols as usize, rows as usize, &config, theme);
+        terminal.set_cell_dimensions(base_cell_width, base_cell_height);
 
         let tab = Tab::new(
             tab_id,
@@ -4667,6 +4693,11 @@ impl App {
                 || self.has_pending_ipc_events()
                 || self.has_queued_custom_events()
                 || staged_more;
+            // Queued output must not wait for the next frame: each pass is time-bounded and drawing
+            // is paced separately, so sleeping here would only throttle bulk output and images.
+            if self.has_pending_pty_data() || staged_more {
+                min_next_wake = Some(now);
+            }
             let (timeout_ts, has_timeout) =
                 Self::compute_ppoll_timeout(min_next_wake, has_pending_work);
 

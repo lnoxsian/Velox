@@ -1,4 +1,4 @@
-use crate::pty::master::PtyMaster;
+use crate::pty::master::{PtyMaster, PtySize};
 use nix::pty::{Winsize, openpty};
 use std::ffi::CString;
 use std::os::fd::IntoRawFd;
@@ -240,7 +240,7 @@ pub fn spawn_process_with_size(
     shell_path: &str,
     command: Option<&[String]>,
     working_directory: Option<&str>,
-    initial_size: Option<(u16, u16)>,
+    initial_size: Option<PtySize>,
 ) -> Result<PtyMaster, PtyError> {
     // 1. Pre-build argument CStrings in parent before fork
     let (prog_cstring, argv_cstrings) = if let Some(args) = command
@@ -273,13 +273,8 @@ pub fn spawn_process_with_size(
         .and_then(|d| CString::new(d.as_bytes()).ok());
 
     // 4. Create PTY with initial geometry if requested
-    let pty = if let Some((cols, rows)) = initial_size {
-        let ws = Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
+    let pty = if let Some(size) = initial_size {
+        let ws = Winsize::from(size);
         openpty(Some(&ws), None).map_err(|e| PtyError::Fork(e.to_string()))?
     } else {
         openpty(None, None).map_err(|e| PtyError::Fork(e.to_string()))?
@@ -584,7 +579,7 @@ pub fn spawn_terminal_pty_with_size(
     shell_path: &str,
     command: Option<&[String]>,
     working_directory: Option<&str>,
-    initial_size: Option<(u16, u16)>,
+    initial_size: Option<PtySize>,
 ) -> Result<PtyMaster, PtyError> {
     let has_explicit_command = command.is_some_and(|args| !args.is_empty());
     let resolved_shell = if has_explicit_command {

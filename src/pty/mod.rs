@@ -12,4 +12,5 @@ pub use process::{
     VELOX_COLORTERM, VELOX_TERM, configure_terminal_environment, invalidate_terminal_env_cache,
     spawn_process, spawn_process_with_size, spawn_terminal_pty, spawn_terminal_pty_with_size,
 };
+pub use master::PtySize;
 pub use reactor::{PtyReactor, PtyReactorHandle};

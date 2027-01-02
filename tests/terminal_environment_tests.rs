@@ -221,7 +221,7 @@ fn test_spawn_terminal_pty_with_initial_geometry() {
         "-c".to_string(),
         "stty size".to_string(),
     ];
-    let pty = spawn_terminal_pty_with_size("/bin/sh", Some(&cmd), None, Some((135, 42)))
+    let pty = spawn_terminal_pty_with_size("/bin/sh", Some(&cmd), None, Some((135, 42).into()))
         .expect("spawn_terminal_pty_with_size must succeed with initial geometry");
 
     let output = read_pty_output(&pty, Some("42 135"));

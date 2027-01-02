@@ -143,6 +143,8 @@ pub struct Grid {
     pub command_blocks: crate::screen::command_block::CommandBlockStore,
     /// Monotonic hint indicating whether any cell written since the last full clear may carry `CellFlags::BLINK`.
     pub has_blink_cells: bool,
+    /// Kitty graphics images; `None` until the first image arrives.
+    pub graphics: Option<Box<crate::graphics::store::GraphicsStore>>,
 }
 
 /// Compact bitset representing horizontal tab stops for up to 1024 terminal columns.
@@ -366,6 +368,7 @@ impl Grid {
             resize_anchor_abs_row: None,
             command_blocks: crate::screen::command_block::CommandBlockStore::new(scrollback_limit),
             has_blink_cells: false,
+            graphics: None,
         }
     }
 
@@ -419,6 +422,7 @@ impl Grid {
             resize_anchor_abs_row: None,
             command_blocks: crate::screen::command_block::CommandBlockStore::new_dormant(),
             has_blink_cells: false,
+            graphics: None,
         }
     }
 
@@ -468,6 +472,45 @@ impl Grid {
         self.resize_anchor_abs_row = None;
         self.command_blocks.clear();
         self.has_blink_cells = false;
+        self.graphics = None;
+    }
+
+    /// Runs `f` on the image store, then repaints the absolute rows it reports as changed.
+    /// The store is released once it holds nothing.
+    pub fn update_graphics(
+        &mut self,
+        f: impl FnOnce(&mut crate::graphics::store::GraphicsStore) -> Option<std::ops::Range<i64>>,
+    ) {
+        let store = self.graphics.get_or_insert_default();
+        let damage = f(store);
+        if store.is_empty() {
+            self.graphics = None;
+        }
+        let Some(rows) = damage else {
+            return;
+        };
+        if self.scroll_offset > 0 {
+            self.damage.mark_all();
+            return;
+        }
+        let history = self.scrollback.len() as i64;
+        let first = (rows.start - history).max(0);
+        let last = (rows.end - history).min(self.height as i64);
+        for y in first..last {
+            self.damage.mark_dirty(y as usize);
+        }
+    }
+
+    /// Moves images along with the text of screen rows `top..=bottom`; positive `delta` is down.
+    pub(crate) fn scroll_graphics(&mut self, top: usize, bottom: usize, delta: isize) {
+        if let Some(graphics) = &mut self.graphics {
+            let history = self.scrollback.len() as i64;
+            graphics.scroll_region(
+                history + top as i64..history + bottom as i64 + 1,
+                delta as i64,
+                history + self.height as i64,
+            );
+        }
     }
 
     #[inline(always)]
@@ -1530,6 +1573,10 @@ impl Grid {
                 self.resize_anchor_abs_row = None;
                 self.command_blocks.clear();
                 self.has_blink_cells = false;
+                // `damage` is already full.
+                if self.graphics.is_some() {
+                    self.update_graphics(|g| g.remove_placements_and_images(|_, _| true));
+                }
             }
             _ => {}
         }

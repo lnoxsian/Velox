@@ -135,6 +135,8 @@ pub struct Terminal {
     pub kitty_keyboard_stack: smallvec::SmallVec<[u16; 8]>,
     pub last_width_resize_at: Option<std::time::Instant>,
     pub min_cuu_y: Option<usize>,
+    /// Kitty graphics image being received in chunks.
+    pub(super) graphics_upload: Option<Box<super::graphics::GraphicsUpload>>,
 }
 
 impl Terminal {
@@ -247,6 +249,7 @@ impl Terminal {
             kitty_keyboard_stack: smallvec::SmallVec::new(),
             last_width_resize_at: None,
             min_cuu_y: None,
+            graphics_upload: None,
         }
     }
 
@@ -618,6 +621,12 @@ impl Terminal {
                     i += consumed;
                     continue;
                 }
+            } else if parser.state == crate::ansi::state::ParserState::Apc {
+                let consumed = parser.feed_apc_slice(&data[i..], self);
+                if consumed > 0 {
+                    i += consumed;
+                    continue;
+                }
             } else if matches!(
                 parser.state,
                 crate::ansi::state::ParserState::OscIgnore
@@ -808,6 +817,9 @@ impl Terminal {
             let fg = self.current_fg;
             let bg = self.current_bg;
             self.grid.erase_display(3, fg, bg);
+            self.graphics_upload = None;
+            self.grid.graphics = None;
+            self.alt_grid.graphics = None;
             self.grid.cursor.x = 0;
             self.grid.cursor.y = 0;
             self.grid.cursor.shape = self.configured_cursor_shape;
@@ -945,6 +957,7 @@ impl Terminal {
                 self.kitty_keyboard_flags = self.main_kitty_keyboard_flags;
                 self.alt_saved_dec_modes = self.saved_dec_modes;
                 self.saved_dec_modes = self.main_saved_dec_modes;
+                self.alt_grid.graphics = None;
             }
             self.is_alt_screen = active;
             self.active_grid_mut().mark_all_dirty();

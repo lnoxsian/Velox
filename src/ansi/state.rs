@@ -13,6 +13,9 @@ pub enum ParserState {
     DcsEscape,
     DcsIgnore,
     DcsIgnoreEscape,
+    /// APC string (`ESC _`), used by the Kitty graphics protocol.
+    Apc,
+    ApcEscape,
     EscapeDesignateG0,
     EscapeDesignateG1,
     EscapeDesignateG2,

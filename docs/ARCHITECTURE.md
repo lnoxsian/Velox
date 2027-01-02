@@ -98,6 +98,11 @@ Velox initializes native Linux windows and display surfaces via `create_window_a
 ### 6. Terminal State & ANSI Parsing (`terminal::`, `ansi::`, `input::`)
 
 - **Byte Stream Parser (`ansi/`)**: High-performance, zero-allocation state machine decoding ANSI escape codes, CSI parameters/intermediates, OSC commands, and DCS control sequences.
+- **Kitty Graphics (`graphics/`, `terminal/graphics.rs`, `renderer/image.rs`)**:
+  - Still images sent in-band (`t=d`) as PNG, RGB or RGBA, optionally zlib-compressed and chunked. Animation, Unicode placeholders, relative placements and file or shared-memory transfer are refused with a protocol error, so output can never make Velox read or delete files.
+  - Each `Grid` owns an optional `GraphicsStore`. Placements are anchored to absolute rows and follow scrollback eviction, scroll regions and reflow.
+  - Images are drawn row by row while repainting text rows, so damage tracking and the scroll fast paths apply to them unchanged.
+  - Limits per screen: 128 MiB of decoded images and 4,096 placements. Limits per image: 10,000 px a side and 128 MiB decoded.
 - **Terminal Modes & State Machine (`terminal/terminal.rs`, `ansi/csi.rs`)**:
   - **ANSI & DEC Private Modes**:
     - `CSI ? 1 h/l`: Application Cursor Keys (`DECCKM`)

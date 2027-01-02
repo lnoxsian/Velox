@@ -29,6 +29,9 @@ impl Grid {
                 .min(new_h.saturating_sub(1));
         }
         self.height = new_h;
+        if let Some(graphics) = &mut self.graphics {
+            graphics.drop_below(self.scrollback.len() + new_h);
+        }
         self.scroll_region_top = 0;
         self.scroll_region_bottom = new_h.saturating_sub(1);
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
@@ -64,6 +67,24 @@ impl Grid {
         let cmd_anchor_refs = self
             .command_blocks
             .snapshot_window_anchors_for_reflow(start_idx);
+        // Images follow the row they start on; their column stays fixed.
+        let image_anchors = self
+            .graphics
+            .as_ref()
+            .map_or_else(Vec::new, |g| g.anchors_from(start_idx));
+        // Blank rows underneath an image must survive, or later text would slide over it.
+        let mut image_rows = Vec::new();
+        if let Some(graphics) = self.graphics.as_ref().filter(|g| g.has_placements()) {
+            image_rows.resize(scrollback_count + old_h, false);
+            for placement in graphics.placements() {
+                let rows = graphics.rows(placement);
+                let clamp = |row: i64| {
+                    (row - start_idx as i64).clamp(0, image_rows.len() as i64) as usize
+                };
+                let covered = clamp(rows.start)..clamp(rows.end);
+                image_rows[covered].fill(true);
+            }
+        }
 
         let mut last_used_y = self.cursor.y;
         let mut has_content = false;
@@ -87,6 +108,9 @@ impl Grid {
                 last_used_y = last_used_y.max(grid_y);
             }
         }
+        if let Some(row) = image_rows.iter().rposition(|&covered| covered) {
+            last_used_y = last_used_y.max(row.saturating_sub(scrollback_count));
+        }
         if len == 0
             && !has_content
             && self.cursor.x == 0
@@ -94,6 +118,7 @@ impl Grid {
             && self.active_prompt_start_abs_row.is_none_or(|r| r == 0)
             && self.resize_anchor_abs_row.is_none_or(|r| r == 0)
             && cmd_anchor_refs.is_empty()
+            && image_rows.is_empty()
         {
             let needed = new_w.saturating_mul(new_h);
             self.cells.resize(needed, default_cell);
@@ -158,18 +183,26 @@ impl Grid {
             new_row: usize,
             new_col: usize,
         }
-        let mut cmd_trackers: Vec<CmdAnchorTracker> = Vec::with_capacity(cmd_anchor_refs.len());
+        let mut cmd_trackers: Vec<CmdAnchorTracker> =
+            Vec::with_capacity(cmd_anchor_refs.len() + image_anchors.len());
         let mut cmd_by_row: Vec<usize> = Vec::new();
-        for (ref_idx, r) in cmd_anchor_refs.iter().enumerate() {
-            let is_exclusive_end = r.slot == crate::screen::command_block::AnchorSlot::End;
-            let rel_row = r.anchor.abs_row.saturating_sub(start_idx);
-            let row_target = (r.anchor.abs_row >= start_idx && rel_row < total_input_rows)
-                .then_some(rel_row);
+        // Image anchors are appended after the command anchors: `ref_idx` indexes both lists.
+        let anchor_positions = cmd_anchor_refs
+            .iter()
+            .map(|r| {
+                let is_exclusive_end = r.slot == crate::screen::command_block::AnchorSlot::End;
+                (r.anchor.abs_row, r.anchor.col, is_exclusive_end)
+            })
+            .chain(image_anchors.iter().map(|&(_, abs_row)| (abs_row, 0, false)));
+        for (ref_idx, (abs_row, col, is_exclusive_end)) in anchor_positions.enumerate() {
+            let rel_row = abs_row.saturating_sub(start_idx);
+            let row_target =
+                (abs_row >= start_idx && rel_row < total_input_rows).then_some(rel_row);
             let idx = cmd_trackers.len();
             cmd_trackers.push(CmdAnchorTracker {
                 ref_idx,
                 row_target,
-                orig_col: r.anchor.col,
+                orig_col: col,
                 log_idx: 0,
                 log_cell_idx: 0,
                 matched_log: false,
@@ -210,7 +243,7 @@ impl Grid {
             if active_screen_start_log_idx.is_none() && row_idx == scrollback_count {
                 active_screen_start_log_idx = Some(logical_spans.len());
             }
-            let mut is_anchored_row = false;
+            let mut is_anchored_row = image_rows.get(row_idx).copied().unwrap_or(false);
             for anchor in &mut anchors {
                 if anchor.row_target == Some(row_idx) {
                     is_anchored_row = true;
@@ -670,7 +703,7 @@ impl Grid {
         if !cmd_anchor_refs.is_empty() {
             let mut mapped: Vec<Option<crate::screen::command_block::GridAnchor>> =
                 vec![None; cmd_anchor_refs.len()];
-            for t in &cmd_trackers {
+            for t in cmd_trackers.iter().take(cmd_anchor_refs.len()) {
                 if t.resolved {
                     mapped[t.ref_idx] = (start_idx + t.new_row).checked_sub(evicted).map(
                         |abs_row| crate::screen::command_block::GridAnchor {
@@ -687,6 +720,14 @@ impl Grid {
         }
         if evicted > 0 {
             self.hyperlinks.shift_up(evicted);
+        }
+        if let Some(graphics) = &mut self.graphics {
+            let moves = cmd_trackers[cmd_anchor_refs.len()..]
+                .iter()
+                .zip(&image_anchors)
+                .filter(|(t, _)| t.resolved)
+                .map(|(t, &(placement, old_row))| (placement, old_row, start_idx + t.new_row));
+            graphics.apply_reflow(moves, evicted, self.scrollback.len() + new_h);
         }
 
         self.tab_stops.resize(new_w);

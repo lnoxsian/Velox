@@ -107,6 +107,47 @@ pub fn reap_child_or_defer(pid: u32) {
     HAS_PENDING_REAP_PIDS.store(true, Ordering::Release);
 }
 
+/// Terminal size reported to the child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
+    /// Text area in pixels, used by programs that display images. Zero means unknown.
+    pub width_px: u16,
+    pub height_px: u16,
+}
+
+impl PtySize {
+    pub fn with_cell_size(cols: u16, rows: u16, cell_width: u32, cell_height: u32) -> Self {
+        let pixels = |cells: u16, cell: u32| {
+            u32::from(cells).saturating_mul(cell).min(u32::from(u16::MAX)) as u16
+        };
+        Self {
+            cols,
+            rows,
+            width_px: pixels(cols, cell_width),
+            height_px: pixels(rows, cell_height),
+        }
+    }
+}
+
+impl From<(u16, u16)> for PtySize {
+    fn from((cols, rows): (u16, u16)) -> Self {
+        Self::with_cell_size(cols, rows, 0, 0)
+    }
+}
+
+impl From<PtySize> for libc::winsize {
+    fn from(size: PtySize) -> Self {
+        Self {
+            ws_row: size.rows,
+            ws_col: size.cols,
+            ws_xpixel: size.width_px,
+            ws_ypixel: size.height_px,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PtyMaster {
     pub fd: RawFd,
@@ -419,15 +460,14 @@ impl PtyMaster {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
+        self.set_size((cols, rows).into())
+    }
+
+    pub fn set_size(&self, size: PtySize) -> std::io::Result<()> {
         if self.fd < 0 {
             return Ok(());
         }
-        let ws = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
+        let ws = libc::winsize::from(size);
         let res = unsafe { libc::ioctl(self.fd, libc::TIOCSWINSZ, &ws) };
         if res < 0 {
             Err(std::io::Error::last_os_error())
