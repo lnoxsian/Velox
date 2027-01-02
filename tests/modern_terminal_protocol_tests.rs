@@ -1052,3 +1052,29 @@ fn test_dcs_oversized_fragmented_and_unterminated_bounded() {
         b"\x1bP1+q544e=787465726d2d323536636f6c6f72\x1b\\"
     );
 }
+
+#[test]
+fn test_apc_pm_sos_strings_are_discarded() {
+    fn assert_only_ok_printed(term: &Terminal, ctx: &str) {
+        let text: String = term.active_grid().cells[..80]
+            .iter()
+            .map(|c| c.character)
+            .collect();
+        assert_eq!(text.trim_end(), "OK", "{ctx}");
+        assert!(term.outgoing.is_empty(), "{ctx}");
+    }
+
+    for intro in [b'_', b'^', b'X'] {
+        // Kitty graphics support query as sent by Claude Code at startup
+        let mut seq = vec![0x1b, intro];
+        seq.extend_from_slice(b"Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\OK");
+
+        // Split at every position, as PTY reads may end anywhere in the sequence
+        for split in 0..=seq.len() {
+            let mut term = Terminal::new(80, 24);
+            term.feed(&seq[..split]);
+            term.feed(&seq[split..]);
+            assert_only_ok_printed(&term, &format!("ESC {} split {split}", intro as char));
+        }
+    }
+}

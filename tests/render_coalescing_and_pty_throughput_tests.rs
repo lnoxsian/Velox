@@ -1,12 +1,8 @@
-use std::sync::Mutex;
 use velox::screen::cell::Color;
 use velox::terminal::terminal::Terminal;
 
-static TEST_MUTEX: Mutex<()> = Mutex::new(());
-
 #[test]
 fn test_synchronized_output_mode_2026_coalesces_redraws() {
-    let _lock = TEST_MUTEX.lock().unwrap();
     let mut term = Terminal::new(80, 24);
 
     assert!(!term.is_synchronized_output_active());
@@ -28,7 +24,6 @@ fn test_synchronized_output_mode_2026_coalesces_redraws() {
 
 #[test]
 fn test_single_line_scroll_damage_fast_path() {
-    let _lock = TEST_MUTEX.lock().unwrap();
     let mut term = Terminal::new(80, 24);
 
     // Fill screen to bottom row
@@ -40,26 +35,28 @@ fn test_single_line_scroll_damage_fast_path() {
     assert!(!term.active_grid().damage.has_damage());
     assert!(!term.active_grid().damage.full_redraw);
 
-    // Scroll by 1 line (e.g. streaming output reaching bottom)
+    // First 1-line scroll uses the scrolled-damage fast path (renderer handles
+    // pane-clipped blit or falls back to pane_full_redraw if ineligible).
     term.active_grid_mut()
         .scroll_or_move_down(Color { r: 0, g: 0, b: 0 });
 
     let grid = term.active_grid();
-    // Scroll MUST trigger full_redraw = true to ensure all rows are refreshed
-    // from the circular buffer without desync or hidden lines (e.g. in ssh running ls)
-    assert!(
-        grid.damage.full_redraw,
-        "Scroll must mark full_redraw = true to prevent unrendered lines"
-    );
+    assert_eq!(grid.damage.scrolled_lines, 1);
+    assert!(grid.damage.is_dirty(grid.height - 1));
     assert!(
         grid.damage.has_damage(),
         "Grid must report damage after scrolling"
     );
+
+    // A second consecutive scroll before rendering escalates to full_redraw.
+    term.active_grid_mut()
+        .scroll_or_move_down(Color { r: 0, g: 0, b: 0 });
+    assert!(term.active_grid().damage.full_redraw);
+    assert_eq!(term.active_grid().damage.scrolled_lines, 0);
 }
 
 #[test]
 fn test_ssh_ls_streaming_scroll_marks_full_damage() {
-    let _lock = TEST_MUTEX.lock().unwrap();
     let mut term = Terminal::new(80, 24);
 
     // Initial state: fill screen up to bottom row with shell prompt at row 23

@@ -1398,13 +1398,14 @@ impl GlyphCache {
                 return (None, Some(idx));
             }
             let id = fallback.font.glyph_id(c);
+            let ppem = self.cell_height as u16;
             if id.0 != 0
-                && fallback.has_color_png_glyph(id.0)
+                && fallback.has_color_png_glyph(id.0, ppem)
                 && let Ok(face) =
                     owned_ttf_parser::Face::parse(fallback.storage.as_bytes(), fallback.face_index)
             {
                 let ttf_glyph_id = owned_ttf_parser::GlyphId(id.0);
-                if let Some(img) = face.glyph_raster_image(ttf_glyph_id, self.cell_height as u16)
+                if let Some(img) = face.glyph_raster_image(ttf_glyph_id, ppem)
                     && img.format == owned_ttf_parser::RasterImageFormat::PNG
                 {
                     return (

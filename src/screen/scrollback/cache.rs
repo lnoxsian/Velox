@@ -351,7 +351,7 @@ impl GlobalScrollbackCache {
             return;
         }
 
-        if let Some(local_arc) = local_cache
+        let inserted_local = if let Some(local_arc) = local_cache
             && let Ok(mut local) = local_arc.lock()
         {
             local.insert(
@@ -361,9 +361,16 @@ impl GlobalScrollbackCache {
                 tick,
                 CHUNK_CACHE_CAPACITY,
             );
-        }
+            true
+        } else {
+            false
+        };
 
         if self.max_chunks == 0 {
+            if inserted_local {
+                self.resident_bytes_upper_bound =
+                    self.resident_bytes_upper_bound.saturating_add(bytes);
+            }
             return;
         }
 
@@ -532,6 +539,27 @@ mod tests {
         cache.invalidate_storage(1);
         assert_eq!(cache.current_cached_chunks(), 0);
         assert_eq!(cache.current_cached_bytes(), 0);
+    }
+
+    #[test]
+    fn test_global_cache_max_chunks_zero_enforces_local_byte_budget() {
+        let c0 = make_chunk_of_width(16);
+        let chunk_bytes = c0.heap_bytes();
+        assert!(chunk_bytes > 0);
+        let mut cache = GlobalScrollbackCache::with_limits(0, chunk_bytes * 2);
+        let local = Arc::new(Mutex::new(LocalChunkCache::new()));
+
+        cache.insert_for_storage(1, 0, Arc::clone(&c0), &local);
+        cache.insert_for_storage(1, 1, make_chunk_of_width(16), &local);
+        cache.insert_for_storage(1, 2, make_chunk_of_width(16), &local);
+
+        assert_eq!(cache.current_cached_chunks(), 0);
+        assert!(
+            cache.current_cached_bytes() <= chunk_bytes * 2,
+            "local cache bytes {} exceeded budget {}",
+            cache.current_cached_bytes(),
+            chunk_bytes * 2
+        );
     }
 }
 

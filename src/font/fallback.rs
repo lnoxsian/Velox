@@ -61,27 +61,28 @@ pub struct FallbackFont {
     pub path: PathBuf,
     pub face_index: u32,
     pub has_color_png: bool,
-    pub color_png_glyphs: ahash::AHashMap<u16, bool>,
+    pub color_png_glyphs: ahash::AHashMap<(u16, u16), bool>,
 }
 
 impl FallbackFont {
     #[inline]
-    pub fn has_color_png_glyph(&mut self, glyph_id: u16) -> bool {
+    pub fn has_color_png_glyph(&mut self, glyph_id: u16, ppem: u16) -> bool {
         if !self.has_color_png || glyph_id == 0 {
             return false;
         }
-        if let Some(&has) = self.color_png_glyphs.get(&glyph_id) {
+        let key = (glyph_id, ppem);
+        if let Some(&has) = self.color_png_glyphs.get(&key) {
             return has;
         }
         let has = if let Ok(face) =
             owned_ttf_parser::Face::parse(self.storage.as_bytes(), self.face_index)
         {
-            face.glyph_raster_image(owned_ttf_parser::GlyphId(glyph_id), 32)
+            face.glyph_raster_image(owned_ttf_parser::GlyphId(glyph_id), ppem)
                 .is_some_and(|img| img.format == owned_ttf_parser::RasterImageFormat::PNG)
         } else {
             false
         };
-        self.color_png_glyphs.insert(glyph_id, has);
+        self.color_png_glyphs.insert(key, has);
         has
     }
 }
@@ -330,7 +331,7 @@ impl FallbackManager {
         if emoji {
             for (idx, fallback) in self.fallbacks.iter_mut().enumerate() {
                 let id = fallback.font.glyph_id(c);
-                if id.0 != 0 && fallback.has_color_png_glyph(id.0) {
+                if id.0 != 0 && fallback.has_color_png_glyph(id.0, 32) {
                     self.usage_counter = self.usage_counter.wrapping_add(1);
                     fallback.last_used = self.usage_counter;
                     fallback.last_used_instant = std::time::Instant::now();

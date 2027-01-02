@@ -310,6 +310,11 @@ impl AnsiParser {
                 } else if byte == b'P' {
                     self.reset_dcs_buffers(false);
                     self.state = ParserState::DCS;
+                } else if matches!(byte, b'_' | b'^' | b'X') {
+                    // APC / PM / SOS strings (e.g. Kitty graphics queries) are unsupported:
+                    // discard the payload until the terminator instead of printing it.
+                    self.reset_dcs_buffers(false);
+                    self.state = ParserState::DcsIgnore;
                 } else if byte == b'\\' {
                     self.state = ParserState::Ground;
                 } else if byte == b'(' {

@@ -57,7 +57,19 @@ fn scan_raw_matches(text: &str) -> smallvec::SmallVec<[(usize, usize); 4]> {
                 None
             }
         } else if b == b'.' && i >= 3 && &bytes[i - 3..i] == b"www" {
-            Some((i - 3, 4))
+            let rest = &bytes[i + 1..];
+            let starts_with_colon_scheme = rest.starts_with(b"https://")
+                || rest.starts_with(b"http://")
+                || rest.starts_with(b"file://")
+                || rest.starts_with(b"mailto:")
+                || rest.starts_with(b"ftp://")
+                || rest.starts_with(b"git://")
+                || rest.starts_with(b"ssh://");
+            if starts_with_colon_scheme {
+                None
+            } else {
+                Some((i - 3, 4))
+            }
         } else {
             None
         };
@@ -328,5 +340,12 @@ mod tests {
         assert_eq!(urls.len(), 1);
         assert_eq!(urls[0].2, "www.velox.dev");
         assert!(detect("Just numbers 1.2.3 and filenames foo.rs here.").is_empty());
+    }
+
+    #[test]
+    fn test_www_prefix_does_not_swallow_higher_priority_scheme() {
+        let urls = detect("www.https://example.com/path");
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].2, "https://example.com/path");
     }
 }

@@ -3008,7 +3008,7 @@ impl CpuRenderer {
                     vis_max,
                 );
             }
-            if blink_changed && grid.has_blink_cells {
+            if blink_changed && (grid.has_blink_cells || grid.scroll_offset > 0) {
                 for vr in 0..row_count {
                     if !dirty_map[vr] {
                         let r_signed = if has_subpixel {
@@ -3821,7 +3821,9 @@ impl CpuRenderer {
         let blink_changed = blink_on != self.prev_blink_on;
         self.prev_blink_on = blink_on;
         let any_pane_may_blink = blink_changed
-            && panes.iter().any(|p| p.grid.has_blink_cells);
+            && panes
+                .iter()
+                .any(|p| p.grid.has_blink_cells || p.grid.scroll_offset > 0);
 
         let active_color = active_separator_color_override
             .map(|c| PackedColor::from_color(c).to_u32())
