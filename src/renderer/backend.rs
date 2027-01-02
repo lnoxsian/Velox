@@ -1,5 +1,6 @@
 use crate::config::config::Config;
 use crate::renderer::CpuRenderer;
+use crate::renderer::background::BackgroundSettings;
 use crate::theme::theme::Theme;
 use crate::window::PlatformWindow;
 
@@ -98,6 +99,7 @@ pub fn create_renderer_from_assets(
     if let Some(nfs) = config.nerd_font_scale() {
         renderer.set_nerd_font_scale(nfs);
     }
+    renderer.set_background(BackgroundSettings::from_config(config));
     (renderer, assets.theme)
 }
 
@@ -140,6 +142,7 @@ pub fn create_window_and_renderer(
     if let Some(nfs) = config.nerd_font_scale() {
         renderer.set_nerd_font_scale(nfs);
     }
+    renderer.set_background(BackgroundSettings::from_config(config));
 
     log::info!(
         "Zero-C pure-Rust CPU software renderer initialized successfully ({}x{}).",

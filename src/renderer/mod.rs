@@ -79,6 +79,7 @@ impl ConfirmDialogLayout {
 }
 pub mod atlas;
 pub mod backend;
+pub mod background;
 pub mod color;
 pub mod damage;
 pub mod decorations;
@@ -392,6 +393,7 @@ pub struct CpuRenderer {
     pub scratch_dirty_map: Vec<bool>,
     pub primitive_clip_fb: Framebuffer,
     image_cache: image::ScaledImageCache,
+    background: background::BackgroundImage,
     pub stats: RenderStats,
 }
 
@@ -598,6 +600,7 @@ impl CpuRenderer {
             scratch_dirty_map: Vec::new(),
             primitive_clip_fb: Framebuffer::new(1, 1),
             image_cache: image::ScaledImageCache::default(),
+            background: background::BackgroundImage::default(),
             stats: RenderStats::default(),
         }
     }
@@ -949,21 +952,31 @@ impl CpuRenderer {
         self.damage.mark_all();
     }
 
-    /// Full memory cleanup: compacts glyph atlas, unloads fallback fonts, and shrinks scratch buffers.
-    /// Takes over images scaled in the background, scheduling a full repaint if there are any.
+    /// Sets or removes the picture shown behind the terminal. Returns whether that changes anything.
+    pub fn set_background(&mut self, settings: Option<background::BackgroundSettings>) -> bool {
+        let changed = self.background.set(settings);
+        if changed {
+            self.damage.mark_all();
+        }
+        changed
+    }
+
+    /// Takes over images loaded or scaled in the background, scheduling a full repaint if there are
+    /// any.
     pub fn poll_scaled_images(&mut self) -> bool {
-        let any = self.image_cache.poll();
+        let any = self.image_cache.poll() | self.background.poll();
         if any {
             self.damage.mark_all();
         }
         any
     }
 
-    /// Whether images are still being scaled, and shown in lower quality until then.
+    /// Whether images are still being loaded or scaled, and shown in lower quality until then.
     pub fn is_scaling_images(&self) -> bool {
-        self.image_cache.is_scaling()
+        self.image_cache.is_scaling() || self.background.is_busy()
     }
 
+    /// Full memory cleanup: compacts glyph atlas, unloads fallback fonts, and shrinks scratch buffers.
     pub fn release_memory(&mut self) {
         self.glyph_cache.release_memory();
         self.tab_glyph_cache.release_tab_memory();
@@ -983,6 +996,7 @@ impl CpuRenderer {
         self.primitive_clip_fb.resize(1, 1);
         self.primitive_clip_fb.release_memory();
         self.image_cache.clear();
+        self.background.release_memory();
         self.prev_csd_hash = 0;
         self.invalidate_target_buffer();
     }
@@ -2757,6 +2771,7 @@ impl CpuRenderer {
             effective_dim
         };
 
+        let backdrop = self.background.behind(pane_area(&pane.rect, &self.framebuffer));
         let tile_x = pane.rect.x.round() as u32;
         let tile_y = pane.rect.y.round() as u32;
         let tile_w = pane.rect.width.round() as u32;
@@ -2809,7 +2824,10 @@ impl CpuRenderer {
         let scroll_delta_px = current_visual_scroll_px.saturating_sub(state.last_visual_scroll_px);
         let scroll_changed = scroll_delta_px != 0 || state.last_cell_height != cell_h;
 
-        let can_smooth_scroll_fast = !self.damage.full_redraw
+        // Moving pixels would take the picture behind them along.
+        let can_move_pixels = !backdrop.is_visible();
+        let can_smooth_scroll_fast = can_move_pixels
+            && !self.damage.full_redraw
             && !grid.damage.full_redraw
             && !grid.damage.has_damage()
             && !self.damage.has_damage()
@@ -2832,7 +2850,8 @@ impl CpuRenderer {
             || (scroll_changed && !can_smooth_scroll_fast);
 
         // Task 16: 1-line scroll fast path via pane-clipped vertical blit.
-        let can_scroll_optimize = !base_full_redraw
+        let can_scroll_optimize = can_move_pixels
+            && !base_full_redraw
             && !can_smooth_scroll_fast
             && !has_subpixel
             && effective_scroll_offset == 0
@@ -2849,10 +2868,18 @@ impl CpuRenderer {
         let pane_full_redraw =
             base_full_redraw || (grid.damage.scrolled_lines > 0 && !can_scroll_optimize);
 
-        let already_cleared = self.damage.full_redraw && default_pane_bg == self.palette.default_bg;
+        let already_cleared = self.damage.full_redraw
+            && default_pane_bg == self.palette.default_bg
+            && !backdrop.is_visible();
         if pane_full_redraw && !already_cleared {
-            self.framebuffer
-                .fill_span(tile_x, tile_y, tile_w, tile_h, default_pane_bg);
+            backdrop.fill(
+                &mut self.framebuffer,
+                tile_x,
+                tile_y,
+                tile_w,
+                tile_h,
+                default_pane_bg,
+            );
         }
 
         let row_count = if has_subpixel { grid_h + 1 } else { grid_h };
@@ -3140,7 +3167,7 @@ impl CpuRenderer {
             pane_max_y = pane_max_y.max(vis_y_max as u32);
 
             if !pane_full_redraw && !can_smooth_scroll_fast {
-                fb.fill_span(tile_x, draw_py, tile_w, vis_h, default_pane_bg);
+                backdrop.fill(fb, tile_x, draw_py, tile_w, vis_h, default_pane_bg);
             }
 
             let resolved: &mut [ResolvedCell] = if grid_w <= 512 {
@@ -3517,7 +3544,16 @@ impl CpuRenderer {
                             if prim_fb.width < prim_w || prim_fb.height < cell_h {
                                 prim_fb.resize(prim_w.max(prim_fb.width), cell_h.max(prim_fb.height));
                             }
-                            prim_fb.fill_span(0, 0, prim_w, cell_h, res.bg);
+                            // Start from what is already there, which may be part of a picture.
+                            let copy_w =
+                                (prim_w as usize).min(fb.width.saturating_sub(px) as usize);
+                            for row in 0..vis_h {
+                                let from = (draw_py + row) as usize * fb.stride + px as usize;
+                                let to = (src_y_off + row) as usize * prim_fb.stride;
+                                if let Some(line) = fb.pixels.get(from..from + copy_w) {
+                                    prim_fb.pixels[to..to + copy_w].copy_from_slice(line);
+                                }
+                            }
                             if try_render_primitive(
                                 cell.character,
                                 0,
@@ -3531,8 +3567,6 @@ impl CpuRenderer {
                                     let src_off = ((src_y_off + sy_row) as usize) * prim_fb.stride;
                                     let dst_off =
                                         ((draw_py + sy_row) as usize) * fb.stride + (px as usize);
-                                    let copy_w = (prim_w as usize)
-                                        .min(fb.width.saturating_sub(px) as usize);
                                     if src_off + copy_w <= prim_fb.pixels.len()
                                         && dst_off + copy_w <= fb.pixels.len()
                                     {
@@ -3854,6 +3888,11 @@ impl CpuRenderer {
         // 1. Sync theme updates
         self.sync_theme_and_palette(&effective_theme, opacity, effective_dim);
 
+        let areas = panes.iter().map(|pane| pane_area(&pane.rect, &self.framebuffer));
+        if self.background.prepare(areas, opacity) {
+            self.damage.mark_all();
+        }
+
         // 2. Check damage across panes
         let any_pane_damage = self.check_panes_damage(panes, is_focused, effective_dim);
 
@@ -4000,6 +4039,17 @@ impl CpuRenderer {
             None
         }
     }
+}
+
+/// The part of the window covered by a pane, including its padding.
+fn pane_area(rect: &PaneRect, fb: &Framebuffer) -> background::Area {
+    let clip = |start: f32, size: f32, limit: u32| {
+        let start = (start.round() as u32).min(limit);
+        (start, (size.round() as u32).min(limit - start))
+    };
+    let (x, width) = clip(rect.x, rect.width, fb.width);
+    let (y, height) = clip(rect.y, rect.height, fb.height);
+    background::Area { x, y, width, height }
 }
 
 /// Copies either the full framebuffer or only the damaged vertical row band `[min_y, max_y)`

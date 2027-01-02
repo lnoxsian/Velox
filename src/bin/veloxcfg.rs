@@ -5,7 +5,9 @@ use std::io::{Read, Write, stdout};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use velox::config::config::{
-    Config, ConfigColors, InvalidColorSpec, TabBarVisibility, normalize_color_spec,
+    BACKGROUND_ALIGN_HORIZ, BACKGROUND_ALIGN_VERT, BACKGROUND_IMAGE_MODES, Config, ConfigColors,
+    DEFAULT_BACKGROUND_DARKNESS, InvalidColorSpec, TabBarVisibility, background_image_problem,
+    normalize_color_spec, resolve_background_path,
 };
 use velox::config::defaults::default_config;
 use velox::config::loader::{atomic_write_file, config_path, load_from_str};
@@ -510,6 +512,36 @@ fn prompt_text(prompt: &str, default: Option<&str>) -> String {
     print!("\x1b[1A\x1b[2K\r");
     let _ = stdout().flush();
     result
+}
+
+/// Lets the user pick one of `names`, starting at the current one.
+fn select_choice(prompt: &str, names: &[&str], value: &mut Option<String>, default: &str) {
+    let current = value.as_deref().unwrap_or(default);
+    let index = names.iter().position(|name| name.eq_ignore_ascii_case(current)).unwrap_or(0);
+    let options: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    *value = Some(names[select_menu(prompt, &options, index)].to_string());
+}
+
+/// Interprets what was typed as background image path. Quotes around it are dropped.
+fn parse_background_input(input: &str) -> Option<String> {
+    let input = input.trim();
+    let path = ['"', '\'']
+        .iter()
+        .find_map(|&quote| input.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(input)
+        .trim();
+    (!path.is_empty() && !path.eq_ignore_ascii_case("none")).then(|| path.to_string())
+}
+
+/// The background image as shown in the menu, along with what is wrong with it.
+fn background_label(raw: Option<&str>) -> String {
+    let Some((raw, path)) = raw.and_then(|raw| Some((raw, resolve_background_path(raw)?))) else {
+        return "None".to_string();
+    };
+    match background_image_problem(&path) {
+        Some(problem) => format!("[{problem}] {raw}"),
+        None => raw.to_string(),
+    }
 }
 
 fn prompt_bool(prompt: &str, default: bool) -> bool {
@@ -1288,6 +1320,23 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
             menu_header("Appearance & Behavior"),
             format!("Window Opacity:        {:.2}", w.opacity.unwrap_or(1.0)),
             format!("Window Dimming:        {:.2}", w.window_dim.unwrap_or(0.0)),
+            format!("Background Image:      {}", background_label(w.background_image.as_deref())),
+            format!(
+                "Background Darkness:   {:.2}",
+                w.background_darkness.unwrap_or(DEFAULT_BACKGROUND_DARKNESS)
+            ),
+            format!(
+                "Image Mode:            {}",
+                w.background_image_mode.as_deref().unwrap_or("stretch_and_fill")
+            ),
+            format!(
+                "Image Align (Horiz):   {}",
+                w.background_image_align_horiz.as_deref().unwrap_or("center")
+            ),
+            format!(
+                "Image Align (Vert):    {}",
+                w.background_image_align_vert.as_deref().unwrap_or("middle")
+            ),
             format!(
                 "Padding X (Horiz):     {:.1} px",
                 w.padding_x.unwrap_or(4.0)
@@ -1422,6 +1471,47 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                 ));
             }
             14 => {
+                let input = prompt_text(
+                    "Path of a PNG image ('none' to remove)",
+                    w.background_image.as_deref(),
+                );
+                w.background_image = parse_background_input(&input);
+            }
+            15 => {
+                let cur = w.background_darkness.unwrap_or(DEFAULT_BACKGROUND_DARKNESS);
+                w.background_darkness = Some(prompt_stepper_f32(
+                    "Background Colour over the Image",
+                    cur,
+                    0.05,
+                    0.0,
+                    1.0,
+                ));
+            }
+            16 => {
+                select_choice(
+                    "Background Image Mode:",
+                    &BACKGROUND_IMAGE_MODES.map(|(name, _)| name),
+                    &mut w.background_image_mode,
+                    "stretch_and_fill",
+                );
+            }
+            17 => {
+                select_choice(
+                    "Horizontal Image Alignment:",
+                    &BACKGROUND_ALIGN_HORIZ.map(|(name, _)| name),
+                    &mut w.background_image_align_horiz,
+                    "center",
+                );
+            }
+            18 => {
+                select_choice(
+                    "Vertical Image Alignment:",
+                    &BACKGROUND_ALIGN_VERT.map(|(name, _)| name),
+                    &mut w.background_image_align_vert,
+                    "middle",
+                );
+            }
+            19 => {
                 let cur = w.padding_x.unwrap_or(4.0);
                 w.padding_x = Some(prompt_stepper_f32(
                     "Horizontal Padding (px)",
@@ -1431,7 +1521,7 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                     64.0,
                 ));
             }
-            15 => {
+            20 => {
                 let cur = w.padding_y.unwrap_or(4.0);
                 w.padding_y = Some(prompt_stepper_f32(
                     "Vertical Padding (px)",
@@ -1441,13 +1531,13 @@ fn menu_window(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
                     64.0,
                 ));
             }
-            16 => {
+            21 => {
                 w.hide_mouse_on_typing = Some(!w.hide_mouse_on_typing.unwrap_or(false));
             }
-            17 => {
+            22 => {
                 w.confirm_on_exit = Some(!w.confirm_on_exit.unwrap_or(true));
             }
-            18 if is_wayland => {
+            23 if is_wayland => {
                 let csd_opts = vec![
                     "Dark Preset".to_string(),
                     "Light Preset".to_string(),
@@ -1948,6 +2038,19 @@ fn menu_general(config: &mut Config) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_background_image_input() {
+        let parse = |input| parse_background_input(input);
+        assert_eq!(parse(" ~/a b.png ").as_deref(), Some("~/a b.png"));
+        assert_eq!(parse("'/a b.png'").as_deref(), Some("/a b.png"));
+        assert_eq!(parse("\"/it's.png\"").as_deref(), Some("/it's.png"));
+        assert_eq!(parse("/odd'").as_deref(), Some("/odd'"));
+        assert_eq!((parse(""), parse("None"), parse("''")), (None, None, None));
+        assert_eq!(background_label(None), "None");
+        assert_eq!(background_label(Some("")), "None");
+        assert_eq!(background_label(Some("/missing.png")), "[file not found] /missing.png");
+    }
 
     #[test]
     fn test_parse_hex_rgb() {

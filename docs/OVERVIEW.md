@@ -14,7 +14,7 @@ Velox is an ultra-fast, lightweight Linux terminal emulator written in Rust. It 
 - **Kitty Graphics Protocol**: Images and animations (PNG, RGB, RGBA) sent in-band and decoded in the background, with configurable memory limits, scaling, cropping, z-index, scrollback and resize support.
 - **Screen Buffer & Typography**: Double-width emojis, box-drawing primitives, line decorations (single, double, curly, dotted, dashed underlines; strikethrough), dimming, and bold-as-bright remapping.
 - **Terminal Interaction**: Word/line text selection, SGR 1006 mouse tracking, drag selection, and DECSCUSR cursor shapes (block, beam, underline, hollow block).
-- **Visual Customizations**: Window background opacity / transparency, unfocused window dimming (`window_dim`), customizable cursor colors / text colors, and theme presets.
+- **Visual Customizations**: Window background opacity / transparency, PNG background image, unfocused window dimming (`window_dim`), customizable cursor colors / text colors, and theme presets.
 
 ## Module Tree
 
@@ -140,6 +140,11 @@ Velox reads configuration from `~/.config/velox/config.toml` (or `$XDG_CONFIG_HO
 | **`[window]`**| `scroll_on_output` | bool | `true` | Scroll to bottom when PTY produces output |
 | **`[window]`**| `scroll_on_keystroke` | bool | `true` | Scroll to bottom when typing |
 | **`[window]`**| `opacity` | float | `1.0` | Background opacity (`0.0` transparent to `1.0` opaque) |
+| **`[window]`**| `background_image` | string | none | PNG shown behind the text of every pane. Absolute, `~/...` or relative to the config file |
+| **`[window]`**| `background_darkness` | float | `0.5` | How strongly the background colour covers the image (`0.0` image only to `1.0` colour only) |
+| **`[window]`**| `background_image_mode` | string | `"stretch_and_fill"` | `"stretch_and_fill"`, `"scale_and_fit"`, `"scale_and_crop"` or `"tiling"` |
+| **`[window]`**| `background_image_align_horiz` | string | `"center"` | `"left"`, `"center"` or `"right"` |
+| **`[window]`**| `background_image_align_vert` | string | `"middle"` | `"top"`, `"middle"` or `"bottom"` |
 | **`[window]`**| `window_dim` | float | `0.0` | Dimming factor when window loses focus (`0.0` to `1.0`) |
 | **`[graphics]`** | `enabled` | bool | `true` | Show images sent with the Kitty graphics protocol |
 | **`[graphics]`** | `memory_limit_mb` | integer | `128` | Memory for decoded images per screen (`1` to `2048`) |

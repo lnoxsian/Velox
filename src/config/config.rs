@@ -73,6 +73,21 @@ pub struct WindowConfig {
     pub scroll_on_keystroke: Option<bool>,
     #[serde(default)]
     pub opacity: Option<f32>,
+    /// PNG shown behind the terminal. Relative paths start at the folder of the config file.
+    #[serde(default)]
+    pub background_image: Option<String>,
+    /// How strongly the background colour covers the image.
+    #[serde(default)]
+    pub background_darkness: Option<f32>,
+    /// One of [`BACKGROUND_IMAGE_MODES`].
+    #[serde(default)]
+    pub background_image_mode: Option<String>,
+    /// One of [`BACKGROUND_ALIGN_HORIZ`].
+    #[serde(default)]
+    pub background_image_align_horiz: Option<String>,
+    /// One of [`BACKGROUND_ALIGN_VERT`].
+    #[serde(default)]
+    pub background_image_align_vert: Option<String>,
     #[serde(default)]
     pub window_dim: Option<f32>,
     #[serde(default)]
@@ -99,6 +114,92 @@ pub struct WindowConfig {
     pub csd_theme: Option<String>,
     #[serde(default)]
     pub decorations: Option<WindowDecorationsConfig>,
+}
+
+/// How the background image is fitted to a pane. Same choices as in GNOME Terminator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundImageMode {
+    /// Covers the pane, ignoring the proportions of the image.
+    StretchAndFill,
+    /// As large as possible without cutting anything off.
+    ScaleAndFit,
+    /// As small as possible while covering the pane; the rest is cut off.
+    ScaleAndCrop,
+    /// Repeated at its original size.
+    Tiling,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundAlign {
+    Start,
+    Center,
+    End,
+}
+
+pub const BACKGROUND_IMAGE_MODES: [(&str, BackgroundImageMode); 4] = [
+    ("stretch_and_fill", BackgroundImageMode::StretchAndFill),
+    ("scale_and_fit", BackgroundImageMode::ScaleAndFit),
+    ("scale_and_crop", BackgroundImageMode::ScaleAndCrop),
+    ("tiling", BackgroundImageMode::Tiling),
+];
+pub const BACKGROUND_ALIGN_HORIZ: [(&str, BackgroundAlign); 3] = [
+    ("left", BackgroundAlign::Start),
+    ("center", BackgroundAlign::Center),
+    ("right", BackgroundAlign::End),
+];
+pub const BACKGROUND_ALIGN_VERT: [(&str, BackgroundAlign); 3] = [
+    ("top", BackgroundAlign::Start),
+    ("middle", BackgroundAlign::Center),
+    ("bottom", BackgroundAlign::End),
+];
+pub const DEFAULT_BACKGROUND_DARKNESS: f32 = 0.5;
+
+fn find_choice<T: Copy>(choices: &[(&str, T)], name: Option<&str>) -> Option<T> {
+    let name = name?.trim();
+    choices.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|&(_, value)| value)
+}
+
+/// Turns the configured path of the background image into a usable one. Empty means no image.
+pub fn resolve_background_path(raw: &str) -> Option<std::path::PathBuf> {
+    resolve_path(
+        raw,
+        std::env::var_os("HOME").map(Into::into),
+        crate::config::loader::config_path().and_then(|p| p.parent().map(Into::into)),
+    )
+}
+
+fn resolve_path(
+    raw: &str,
+    home: Option<std::path::PathBuf>,
+    base: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let in_home = raw.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    if let (Some(rest), Some(home)) = (in_home, home) {
+        return Some(home.join(rest.trim_start_matches('/')));
+    }
+    // Joining an absolute path replaces the base.
+    Some(base.unwrap_or_default().join(raw))
+}
+
+/// Why a file obviously cannot be used as background image, judging by its first bytes.
+pub fn background_image_problem(path: &std::path::Path) -> Option<&'static str> {
+    use std::io::Read;
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Some("file not found");
+    };
+    if !metadata.is_file() {
+        return Some("not a file");
+    }
+    let mut signature = [0; 8];
+    match std::fs::File::open(path).map(|mut file| file.read_exact(&mut signature)) {
+        Err(_) => Some("file cannot be read"),
+        Ok(Ok(())) if signature == *b"\x89PNG\r\n\x1a\n" => None,
+        Ok(_) => Some("not a PNG image"),
+    }
 }
 
 /// Images shown with the Kitty graphics protocol.
@@ -584,6 +685,35 @@ impl Config {
         }
     }
 
+    pub fn background_image(&self) -> Option<std::path::PathBuf> {
+        resolve_background_path(self.window.background_image.as_deref()?)
+    }
+
+    pub fn background_image_mode(&self) -> BackgroundImageMode {
+        find_choice(&BACKGROUND_IMAGE_MODES, self.window.background_image_mode.as_deref())
+            .unwrap_or(BackgroundImageMode::StretchAndFill)
+    }
+
+    /// Horizontal and vertical alignment.
+    pub fn background_image_align(&self) -> (BackgroundAlign, BackgroundAlign) {
+        let window = &self.window;
+        let horiz = window.background_image_align_horiz.as_deref();
+        let vert = window.background_image_align_vert.as_deref();
+        (
+            find_choice(&BACKGROUND_ALIGN_HORIZ, horiz).unwrap_or(BackgroundAlign::Center),
+            find_choice(&BACKGROUND_ALIGN_VERT, vert).unwrap_or(BackgroundAlign::Center),
+        )
+    }
+
+    pub fn background_darkness(&self) -> f32 {
+        let raw = self.window.background_darkness.unwrap_or(DEFAULT_BACKGROUND_DARKNESS);
+        if raw.is_nan() {
+            DEFAULT_BACKGROUND_DARKNESS
+        } else {
+            raw.clamp(0.0, 1.0)
+        }
+    }
+
     pub fn window_dim(&self) -> f32 {
         let raw = self
             .window
@@ -943,6 +1073,58 @@ impl Config {
                     col: None,
                 });
             }
+        }
+        if let Some(op) = self.window.background_darkness
+            && !(0.0..=1.0).contains(&op)
+        {
+            diags.push(ConfigDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: format!(
+                    "background_darkness {op} is out of range 0.0..=1.0; using {}",
+                    self.background_darkness()
+                ),
+                line: None,
+                col: None,
+            });
+        }
+        let window = &self.window;
+        for (key, value, choices) in [
+            (
+                "background_image_mode",
+                &window.background_image_mode,
+                &BACKGROUND_IMAGE_MODES.map(|(name, _)| name)[..],
+            ),
+            (
+                "background_image_align_horiz",
+                &window.background_image_align_horiz,
+                &BACKGROUND_ALIGN_HORIZ.map(|(name, _)| name)[..],
+            ),
+            (
+                "background_image_align_vert",
+                &window.background_image_align_vert,
+                &BACKGROUND_ALIGN_VERT.map(|(name, _)| name)[..],
+            ),
+        ] {
+            if let Some(value) = value
+                && !choices.iter().any(|choice| choice.eq_ignore_ascii_case(value.trim()))
+            {
+                diags.push(ConfigDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!("Unknown {key} '{value}'; use {}", choices.join(", ")),
+                    line: None,
+                    col: None,
+                });
+            }
+        }
+        if let Some(path) = self.background_image()
+            && let Some(problem) = background_image_problem(&path)
+        {
+            diags.push(ConfigDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: format!("background_image: {problem}: {}", path.display()),
+                line: None,
+                col: None,
+            });
         }
         let raw_dim = self.window.window_dim.or(self.window_dim_legacy);
         if let Some(wd) = raw_dim {
@@ -1362,6 +1544,66 @@ mod tests {
         "#;
         let cfg_overflow: Config = toml::from_str(toml_overflow).unwrap();
         assert_eq!(cfg_overflow.opacity(), 1.0);
+    }
+
+    #[test]
+    fn test_background_image_paths() {
+        let resolve = |raw: &str| {
+            resolve_path(raw, Some("/home/me".into()), Some("/etc/velox".into()))
+                .map(|p| p.to_str().unwrap().to_string())
+        };
+        assert_eq!(resolve("  "), None);
+        assert_eq!(resolve(" /a/b c.png ").as_deref(), Some("/a/b c.png"));
+        assert_eq!(resolve("~/b.png").as_deref(), Some("/home/me/b.png"));
+        assert_eq!(resolve("~other/b.png").as_deref(), Some("/etc/velox/~other/b.png"));
+        assert_eq!(resolve("img/b.png").as_deref(), Some("/etc/velox/img/b.png"));
+        assert_eq!(resolve_path("b.png", None, None), Some("b.png".into()));
+    }
+
+    #[test]
+    fn test_background_image_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("b.png");
+        let messages = |darkness: f32| {
+            let cfg: Config = toml::from_str(&format!(
+                "[window]\nbackground_image = '{}'\nbackground_darkness = {darkness}",
+                file.display()
+            ))
+            .unwrap();
+            cfg.validate().into_iter().map(|d| d.message).collect::<Vec<_>>()
+        };
+        assert!(messages(1.0)[0].contains("file not found"));
+        std::fs::write(&file, b"\xFF\xD8\xFF\xE0 a JPEG").unwrap();
+        assert!(messages(1.0)[0].contains("not a PNG image"));
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(messages(0.4).is_empty());
+        assert_eq!(messages(1.5).len(), 1);
+
+        let none: Config = toml::from_str("[window]\nbackground_image = ''").unwrap();
+        assert_eq!(none.background_image(), None);
+        assert_eq!(none.background_darkness(), 0.5);
+        assert!(none.validate().is_empty());
+    }
+
+    #[test]
+    fn test_background_image_placement() {
+        let parse = |text: &str| toml::from_str::<Config>(&format!("[window]\n{text}")).unwrap();
+        let cfg = parse("");
+        assert_eq!(cfg.background_image_mode(), BackgroundImageMode::StretchAndFill);
+        assert_eq!(
+            cfg.background_image_align(),
+            (BackgroundAlign::Center, BackgroundAlign::Center)
+        );
+        let cfg = parse(
+            "background_image_mode = 'Tiling'\nbackground_image_align_horiz = 'right'\n\
+             background_image_align_vert = 'top'",
+        );
+        assert!(cfg.validate().is_empty());
+        assert_eq!(cfg.background_image_mode(), BackgroundImageMode::Tiling);
+        assert_eq!(cfg.background_image_align(), (BackgroundAlign::End, BackgroundAlign::Start));
+        let cfg = parse("background_image_mode = 'zoom'\nbackground_image_align_vert = 'left'");
+        assert_eq!(cfg.validate().len(), 2);
+        assert_eq!(cfg.background_image_mode(), BackgroundImageMode::StretchAndFill);
     }
 
     #[test]

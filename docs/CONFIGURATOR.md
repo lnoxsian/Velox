@@ -136,6 +136,11 @@ Displays all 18 color entries with their current value and a 24-bit TrueColor sq
 | **FPS Limit** | `fps_limit` | Common Display Presets + Custom | `None` | `["Uncapped (None)", "60 FPS", "120 FPS", "144 FPS", "165 FPS", "240 FPS", "Custom Number"]` |
 | **Window Opacity** | `opacity` | Incremental Stepper | `1.0` | Clamped between `0.10` and `1.00`, step `0.05` |
 | **Window Dimming** | `window_dim` | Incremental Stepper | `0.0` | Clamped between `0.00` and `1.00`, step `0.05` (unfocused dimming) |
+| **Background Image** | `background_image` | Path Input | `None` | PNG file; Enter keeps the current path, `none` removes it |
+| **Background Darkness** | `background_darkness` | Incremental Stepper | `0.5` | Background colour over the image, `0.00` to `1.00`, step `0.05` |
+| **Image Mode** | `background_image_mode` | Preset Selection | `"stretch_and_fill"` | `["stretch_and_fill", "scale_and_fit", "scale_and_crop", "tiling"]` |
+| **Image Align (Horiz)** | `background_image_align_horiz` | Preset Selection | `"center"` | `["left", "center", "right"]` |
+| **Image Align (Vert)** | `background_image_align_vert` | Preset Selection | `"middle"` | `["top", "middle", "bottom"]` |
 | **Padding X** | `padding_x` | Incremental Stepper | `4.0` | Range: `0.0` to `64.0` px, step `2.0` |
 | **Padding Y** | `padding_y` | Incremental Stepper | `4.0` | Range: `0.0` to `64.0` px, step `2.0` |
 | **Scrollback Limit** | `scrollback_limit` | Number Input + Stepper | `10000` | Integer line limit |

@@ -92,6 +92,7 @@ Velox initializes native Linux windows and display surfaces via `create_window_a
 
 - **`ResolvedFontSet` (`font/resolved.rs`)**: Resolves regular, bold, italic, and bold-italic font faces.
 - **Synthetic Italic Shearing (`shear_outline`)**: When an italic font variant is missing on the system, Velox dynamically shears the vector outlines of regular glyphs using horizontal shearing matrices and adjusts bounding boxes to prevent clipping.
+- **Background image (`renderer/background.rs`)**: A PNG decoded and scaled on the image thread into one layer per pane size that already includes `background_darkness` and the window opacity. Every pane shows its own copy, with the modes and alignments of GNOME Terminator. Clearing to the default background blends this layer, so damage tracking works as usual and every background pixel keeps the window's alpha. Scrolling by moving pixels is disabled while an image is shown. The decoded picture is shared by all windows and does not count towards `graphics.total_memory_limit_mb`.
 - **`FallbackManager` (`font/fallback.rs`)**: Automatically discovers missing glyphs across system fonts (Nerd Fonts, Powerline, emoji fonts) with an LRU cache bounded by a strict memory budget (`MAX_FALLBACK_BYTES = 64MB`).
 - **`SYSTEM_FONT_DB`**: Process-wide shared `fontdb::Database` initialized once to eliminate redundant font directory parsing across windows and tabs.
 

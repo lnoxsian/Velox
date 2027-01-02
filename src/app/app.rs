@@ -3021,6 +3021,11 @@ impl WindowState {
             self.needs_redraw = true;
         }
 
+        // Compares the file as well, so this also picks up a replaced image.
+        let background_changed = self.renderer.set_background(
+            crate::renderer::background::BackgroundSettings::from_config(new_config),
+        );
+
         // 3. CSD Window Decorations: only update if decorations config or palette changed
         let decorations_changed = self.config.decorations_config() != new_config.decorations_config();
         if decorations_changed || colors_changed {
@@ -3166,6 +3171,7 @@ impl WindowState {
             || tabs_changed
             || panes_changed
             || cleared_visual_bell
+            || background_changed
             || self.config.cursor_shape() != new_config.cursor_shape();
 
         self.config = new_config.clone();
@@ -4285,6 +4291,14 @@ impl App {
         let (new_config, diagnostics, _) = crate::config::loader::load_with_diagnostics();
 
         if self.config == new_config && self.config_diagnostics == diagnostics {
+            // The image file may have been replaced nevertheless.
+            let background =
+                crate::renderer::background::BackgroundSettings::from_config(&new_config);
+            for ws in self.windows.values_mut() {
+                if ws.renderer.set_background(background.clone()) {
+                    ws.needs_redraw = true;
+                }
+            }
             return;
         }
 

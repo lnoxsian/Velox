@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 use velox::app::split::PaneRect;
 use velox::clipboard::clipboard::base64_encode;
+use velox::renderer::background::BackgroundSettings;
 use velox::renderer::{CpuPaneRenderData, CpuRenderer};
 use velox::screen::cursor::CursorShape;
 use velox::terminal::terminal::Terminal;
@@ -59,22 +60,36 @@ pub struct Screen {
     pub opacity: f32,
     pub focused: bool,
     pub smooth_px: i32,
+    pub background: Option<BackgroundSettings>,
+    /// Shows the terminal again in an inactive pane at this position.
+    pub second_pane: Option<f32>,
 }
 
 impl Screen {
     pub fn new(opacity: f32) -> (Self, Terminal) {
-        let theme = Theme::default();
+        // The theme of `Terminal::new`, or every cell would have a background of its own.
+        let theme = Theme::from_config(&velox::config::defaults::default_config());
         let renderer =
             CpuRenderer::new("monospace", 14.0, 1.0, &theme, VIEW.0, VIEW.1, true, opacity);
         let cell = (renderer.glyph_cache.cell_width, renderer.glyph_cache.cell_height);
         let mut term = Terminal::new((VIEW.0 / cell.0) as usize, (VIEW.1 / cell.1) as usize);
         term.set_cell_dimensions(cell.0, cell.1);
-        let screen = Self { renderer, theme, cell, opacity, focused: true, smooth_px: 0 };
+        let screen = Self {
+            renderer,
+            theme,
+            cell,
+            opacity,
+            focused: true,
+            smooth_px: 0,
+            background: None,
+            second_pane: None,
+        };
         (screen, term)
     }
 
     /// Draws into `renderer` and returns the resulting pixels.
     pub fn draw(&self, renderer: &mut CpuRenderer, term: &Terminal) -> Vec<u32> {
+        renderer.set_background(self.background.clone());
         let grid = term.active_grid();
         let (cw, ch) = (self.cell.0 as f32, self.cell.1 as f32);
         let pane = |id, x: f32, active| CpuPaneRenderData {
@@ -105,7 +120,8 @@ impl Screen {
         if self.smooth_px != 0 {
             renderer.set_pane_smooth_scroll(1, grid.scroll_offset, self.smooth_px);
         }
-        let panes = [pane(1, 0.0, true)];
+        let mut panes = vec![pane(1, 0.0, true)];
+        panes.extend(self.second_pane.map(|x| pane(2, x, false)));
         let dim = 0.3;
         renderer.render_splits(
             &panes, &[], self.opacity, dim, self.focused, None, None, None, None,
@@ -114,7 +130,7 @@ impl Screen {
     }
 
     /// As `draw`, repeated until nothing is being scaled in the background.
-    fn draw_settled(&self, renderer: &mut CpuRenderer, term: &Terminal) -> Vec<u32> {
+    pub fn draw_settled(&self, renderer: &mut CpuRenderer, term: &Terminal) -> Vec<u32> {
         let mut frame = self.draw(renderer, term);
         while renderer.is_scaling_images() {
             std::thread::sleep(std::time::Duration::from_micros(200));

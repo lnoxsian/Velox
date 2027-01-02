@@ -49,7 +49,7 @@ impl GraphicsError {
 
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// Bytes held by every decoded image in the process.
+/// Bytes held by every decoded image in the process, except for background pictures.
 pub fn live_image_bytes() -> usize {
     LIVE_BYTES.load(Ordering::Relaxed)
 }
@@ -64,6 +64,8 @@ pub struct ImageData {
     /// True when every pixel is fully opaque, allowing plain copies instead of blending.
     pub opaque: bool,
     pub pixels: Box<[u32]>,
+    /// Included in [`live_image_bytes`].
+    counted: bool,
 }
 
 impl ImageData {
@@ -83,7 +85,17 @@ impl ImageData {
             height,
             opaque,
             pixels,
+            counted: true,
         }
+    }
+
+    /// Leaves this image out of [`live_image_bytes`], and so out of the limits on images sent by
+    /// programs.
+    pub(crate) fn uncounted(mut self) -> Self {
+        if std::mem::replace(&mut self.counted, false) {
+            LIVE_BYTES.fetch_sub(self.byte_len(), Ordering::Relaxed);
+        }
+        self
     }
 
     /// Changes some pixels, giving the image a new identity. Nothing is copied unless the image is
@@ -110,7 +122,9 @@ impl ImageData {
 
 impl Drop for ImageData {
     fn drop(&mut self) {
-        LIVE_BYTES.fetch_sub(self.byte_len(), Ordering::Relaxed);
+        if self.counted {
+            LIVE_BYTES.fetch_sub(self.byte_len(), Ordering::Relaxed);
+        }
     }
 }
 

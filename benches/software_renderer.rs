@@ -688,6 +688,54 @@ fn main() {
         );
     }
 
+    use velox::config::config::{BackgroundAlign, BackgroundImageMode};
+    // 7c. Background image: full redraws (as when scrolling) and single-row updates
+    let picture = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+    let mut encoder = png::Encoder::new(picture.as_file(), 2560, 1440);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_compression(png::Compression::Fast);
+    let data: Vec<u8> = (0..2560 * 1440 * 3u32).map(|i| (i / 7) as u8).collect();
+    encoder.write_header().unwrap().write_image_data(&data).unwrap();
+    let settings = velox::renderer::background::BackgroundSettings::new(
+        picture.path(),
+        0.5,
+        BackgroundImageMode::StretchAndFill,
+        (BackgroundAlign::Center, BackgroundAlign::Center),
+    );
+    for (name, background) in [("none", None), ("image", Some(settings))] {
+        renderer.set_background(background);
+        for (kind, iters, full) in [("full", 50u32, true), ("one row", 2000, false)] {
+            let mut draw = |grid: &Grid| {
+                renderer.render(
+                    &grid.cells,
+                    grid,
+                    &theme,
+                    0.0,
+                    0.0,
+                    true,
+                    velox::screen::cursor::CursorShape::Block,
+                    grid.cursor.x,
+                    true,
+                    0.8,
+                    &mut target,
+                );
+            };
+            draw(&cb_grid);
+            let start = Instant::now();
+            for _ in 0..iters {
+                cb_grid.damage.clear();
+                if full {
+                    cb_grid.damage.mark_all();
+                } else {
+                    cb_grid.damage.mark_dirty(3);
+                }
+                draw(&cb_grid);
+            }
+            println!("7c. Background {name}, {kind}: {:?} per frame", start.elapsed() / iters);
+        }
+    }
+    renderer.set_background(None);
+
     // 8. CSD Titlebar Rendering and Hit-Testing Throughput
     let csd_palette = velox::window::csd::CsdPalette::dark();
     let button_layout = velox::window::csd::CsdButtonLayout::default();
